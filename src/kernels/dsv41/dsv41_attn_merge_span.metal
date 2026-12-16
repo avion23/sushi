@@ -7,6 +7,7 @@ const int c0 = int(tid) * 2;
 const float sk_raw = sushi_fc_ld(sink, h, ST_DT);
 const bool sk_fin = metal::isfinite(sk_raw);
 const float sk = sk_fin ? sk_raw : -INFINITY;
+constexpr float LOG2E = 1.4426950408889634f;
 float total;
 float2 o2 = float2(0.0f);
 if (S <= 32) {
@@ -16,9 +17,9 @@ if (S <= 32) {
   const float pj = live ? pmj : -INFINITY;
   const float M = metal::max(sk, metal::simd_max(pj));
   const bool m_fin = metal::isfinite(M);
-  const float wj = (live && m_fin) ? metal::precise::exp(pj - M) : 0.0f;
+  const float wj = (live && m_fin) ? metal::exp2((pj - M) * LOG2E) : 0.0f;
   const float ljwj = (wj > 0.0f) ? (lj * wj) : 0.0f;
-  total = (sk_fin && m_fin) ? metal::precise::exp(sk - M) : 0.0f;
+  total = (sk_fin && m_fin) ? metal::exp2((sk - M) * LOG2E) : 0.0f;
   auto add_split = [&](int j) {
     const float w = metal::simd_shuffle(wj, ushort(j));
     total += metal::simd_shuffle(ljwj, ushort(j));
@@ -38,12 +39,12 @@ if (S <= 32) {
     if (lj > 0.0f && metal::isfinite(pmj)) M = metal::max(M, pmj);
   }
   const bool m_fin = metal::isfinite(M);
-  total = (sk_fin && m_fin) ? metal::precise::exp(sk - M) : 0.0f;
+  total = (sk_fin && m_fin) ? metal::exp2((sk - M) * LOG2E) : 0.0f;
   for (int j = 0; j < S; ++j) {
     const float lj = pl[base + j];
     const float pmj = pm[base + j];
     if (!(lj > 0.0f) || !metal::isfinite(pmj)) continue;
-    const float w = m_fin ? metal::precise::exp(pmj - M) : 0.0f;
+    const float w = m_fin ? metal::exp2((pmj - M) * LOG2E) : 0.0f;
     if (w > 0.0f) {
       total += lj * w;
       if (c0 < D) o2 += dsv41_ld2(pacc + (base + j) * D + c0) * w;

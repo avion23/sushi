@@ -62,10 +62,22 @@ const int pos = p0 + i;
 const int lo = metal::max(0, pos - window + 1);
 const int nw = pos - lo + 1;
 float qv[V_CAP], acc[V_CAP];
-#pragma clang loop unroll(full)
-for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; qv[v] = sushi_fc_ld(q, (size_t(i) * H + h) * D + lane * V + v, QT_DT); acc[v] = 0.0f; }
+const size_t q_off = (size_t(i) * H + h) * D + lane * V;
+if (V % 4 == 0) {
+  #pragma clang loop unroll(full)
+  for (int v = 0; v + 4 <= V_CAP; v += 4) {
+    if (v + 4 > V) break;
+    const float4 u = sushi_fc_ld4(q, q_off + v, QT_DT);
+    qv[v] = u.x; qv[v + 1] = u.y; qv[v + 2] = u.z; qv[v + 3] = u.w;
+    acc[v] = 0.0f; acc[v + 1] = 0.0f; acc[v + 2] = 0.0f; acc[v + 3] = 0.0f;
+  }
+} else {
+  #pragma clang loop unroll(full)
+  for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; qv[v] = sushi_fc_ld(q, q_off + v, QT_DT); acc[v] = 0.0f; }
+}
+constexpr float LOG2E = 1.4426950408889634f;
 float mx = -INFINITY, den = 0.0f;
-const float scale = scal[0];
+const float scale = scal[0] * LOG2E;
 const int Ki = meta[6] > 0 ? metal::min(K, (pos + 1) / meta[6]) : K;
 const int S = int(threadgroups_per_grid.z), sp = threadgroup_position_in_grid.z, chunk = (nw + Ki + S - 1) / S;
 const int t_lo = sp * chunk, t_hi = metal::min(nw + Ki, t_lo + chunk);
@@ -123,27 +135,33 @@ for (int t = t_lo + sg; t < t_hi; t += NSG) {
     for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; dot += qv[v] * kv[v]; }
   }
   const float s = metal::simd_sum(dot) * scale;
-  const float nm = metal::max(mx, s);
-  const float corr = metal::precise::exp(mx - nm), p = metal::precise::exp(s - nm);
-  den = den * corr + p;
-  #pragma clang loop unroll(full)
-  for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; acc[v] = acc[v] * corr + p * kv[v]; }
-  mx = nm;
+  if (s > mx) {
+    const float corr = (mx > -INFINITY) ? metal::exp2(mx - s) : 0.0f;
+    den = den * corr + 1.0f;
+    #pragma clang loop unroll(full)
+    for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; acc[v] = acc[v] * corr + kv[v]; }
+    mx = s;
+  } else if (s > -INFINITY) {
+    const float p = metal::exp2(s - mx);
+    den += p;
+    #pragma clang loop unroll(full)
+    for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; acc[v] += p * kv[v]; }
+  }
 }
 threadgroup float t_acc[NSG * D_CAP];
 threadgroup float t_mx[NSG], t_den[NSG];
 #pragma clang loop unroll(full)
 for (int v = 0; v < V_CAP; ++v) { if (v >= V) break; t_acc[sg * D + lane * V + v] = acc[v]; }
 if (lane == 0) { t_mx[sg] = mx; t_den[sg] = den; }
-threadgroup_barrier(metal::mem_flags::mem_threadgroup);const float sk_raw = sushi_fc_ld(sink, h, ST_DT);
+threadgroup_barrier(metal::mem_flags::mem_threadgroup);const float sk_raw = sushi_fc_ld(sink, h, ST_DT) * LOG2E;
 const bool sk_fin = metal::isfinite(sk_raw);
 float M = sk_fin ? sk_raw : -INFINITY;
 for (int g = 0; g < NSG; ++g) if (t_den[g] > 0.0f && metal::isfinite(t_mx[g])) M = metal::max(M, t_mx[g]);
 const bool m_fin = metal::isfinite(M);
-float total = (sk_fin && m_fin) ? metal::precise::exp(sk_raw - M) : 0.0f;
+float total = (sk_fin && m_fin) ? metal::exp2(sk_raw - M) : 0.0f;
 float w[NSG];
 for (int g = 0; g < NSG; ++g) {
-  w[g] = (t_den[g] > 0.0f && m_fin && metal::isfinite(t_mx[g])) ? metal::precise::exp(t_mx[g] - M) : 0.0f;
+  w[g] = (t_den[g] > 0.0f && m_fin && metal::isfinite(t_mx[g])) ? metal::exp2(t_mx[g] - M) : 0.0f;
   if (w[g] > 0.0f) total += t_den[g] * w[g];
 }
 for (int d = sg * 32 + lane; d < D; d += NSG * 32) {
