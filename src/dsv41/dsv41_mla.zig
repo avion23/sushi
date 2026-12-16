@@ -3031,7 +3031,8 @@ fn tryHoistFp4Comp(
     const hd = c.head_dim;
     // Offload-backed rows have no local packed store to hoist (`comp.buf` is `.none`).
     if (st.offload_rt != null) return none;
-    if (!one_pass or !ctx.attn_nax or !kernels.attnQtileOn() or ly.ratio == 0 or !kernels.attnNaxFits(H, hd) or n_spans <= 1) return none;
+    const fits = if (ctx.attn_nax) (kernels.attnQtileOn() and kernels.attnNaxFits(H, hd)) else kernels.attnFusedFits(H, hd);
+    if (!one_pass or !fits or ly.ratio == 0 or n_spans <= 1) return none;
     if (sh.loop_window > 0 and sh.loop_window <= c.window) return none;
     const comp_ref = &(st.layers[c.latest(li, Config.isKvSource)].comp orelse return none);
     const pk = comp_ref.pack orelse return none;
