@@ -3218,6 +3218,7 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
     );
 }
 
+pub const ATTN_DSPARK_SIMD_EPI_HEADER = ATTN_EPI_HEADER ++ "\n" ++ HEAD_AT_HEADER;
 pub const ATTN_DEC_NAX_EPI_HEADER = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER ++ "\n" ++ HEAD_AT_HEADER;
 pub const ATTN_DEC_NAX_SOURCE = attnDecNaxSource(false, false, false);
 pub const ATTN_SPLIT_NAX_SOURCE = attnDecNaxSource(false, true, false);
@@ -3389,11 +3390,17 @@ pub const ATTN_DSPARK_NAX_SOURCE = attnDsparkNaxSource(false);
 pub const ATTN_DSPARK_NAX_RIDE_SOURCE = attnDsparkNaxSource(true);
 var attn_dspark_nax_def = Def{ .name = "dsv41_attn_dspark_nax", .ins = &.{ "q", "win", "blk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DSPARK_NAX_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };
 var attn_dspark_nax_ride_def = Def{ .name = "dsv41_attn_dspark_nax_ride", .ins = &.{ "q", "win", "blk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = ATTN_DSPARK_NAX_RIDE_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };
+var attn_dspark_simd_def = Def{ .name = "dsv41_attn_dspark_simd", .ins = &.{ "q", "win", "blk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = @embedFile("../kernels/dsv41/dsv41_attn_dspark_simd.metal"), .header = ATTN_DSPARK_SIMD_EPI_HEADER };
+var attn_dspark_simd_ride_def = Def{ .name = "dsv41_attn_dspark_simd_ride", .ins = &.{ "q", "win", "blk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_dspark_simd_ride.metal"), .header = ATTN_DSPARK_SIMD_EPI_HEADER };
 
-/// Non-causal DSpark draft attention on the NAX matrix units: `q` `[B, H, D]`, `win` `[W, D]` (may have W=0), `blk` `[B, D]`,
-/// returning grouped `[og, B, H / og * D]` (or `[B, H, D]` when `og == 0`) with fused inverse RoPE and optional FP8 QAT.
-pub fn attnDsparkNax(
+pub fn attnDsparkSimdFits(H: usize, D: usize, dt: mlx.mlx_dtype) bool {
+    return dt == .bfloat16 and H > 0 and H % 16 == 0 and (D == 256 or D == 512);
+}
+
+fn attnDsparkLaunch(
     sc: *Scope,
+    plain_def: *Def,
+    ride_def: *Def,
     q: A,
     win: A,
     blk: A,
@@ -3445,12 +3452,51 @@ pub fn attnDsparkNax(
             .{ .shape = &.{ ci(B), ci(r.hc) }, .dt = .float32 },
             .{ .shape = &.{ ci(B), ci(r.hc), ci(r.hc) }, .dt = .float32 },
         };
-        try launch(sc, &attn_dspark_nax_ride_def, &.{ q, win_in, blk, sink, meta, scal, fr, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ rides), dts, &o);
+        try launch(sc, ride_def, &.{ q, win_in, blk, sink, meta, scal, fr, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ rides), dts, &o);
         if (split_out) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
     } else {
-        try launch(sc, &attn_dspark_nax_def, &.{ q, win_in, blk, sink, meta, scal, fr }, &out, grid, tg, &tm, dts, o[0..1]);
+        try launch(sc, plain_def, &.{ q, win_in, blk, sink, meta, scal, fr }, &out, grid, tg, &tm, dts, o[0..1]);
     }
     return o[0];
+}
+
+/// Non-causal DSpark draft attention on the NAX matrix units: `q` `[B, H, D]`, `win` `[W, D]` (may have W=0), `blk` `[B, D]`,
+/// returning grouped `[og, B, H / og * D]` (or `[B, H, D]` when `og == 0`) with fused inverse RoPE and optional FP8 QAT.
+pub fn attnDsparkNax(
+    sc: *Scope,
+    q: A,
+    win: A,
+    blk: A,
+    sink: A,
+    p0: usize,
+    scale: f32,
+    freqs: A,
+    rd: usize,
+    qat_fp8: bool,
+    og: usize,
+    mixes: ?StageMixes,
+    split_out: ?*?HcSplit,
+) !A {
+    return attnDsparkLaunch(sc, &attn_dspark_nax_def, &attn_dspark_nax_ride_def, q, win, blk, sink, p0, scale, freqs, rd, qat_fp8, og, mixes, split_out);
+}
+
+/// Non-causal DSpark draft attention on SIMD `simdgroup_matrix<bfloat, 8, 8>` (Apple M1..M4, `nax off`).
+pub fn attnDsparkSimd(
+    sc: *Scope,
+    q: A,
+    win: A,
+    blk: A,
+    sink: A,
+    p0: usize,
+    scale: f32,
+    freqs: A,
+    rd: usize,
+    qat_fp8: bool,
+    og: usize,
+    mixes: ?StageMixes,
+    split_out: ?*?HcSplit,
+) !A {
+    return attnDsparkLaunch(sc, &attn_dspark_simd_def, &attn_dspark_simd_ride_def, q, win, blk, sink, p0, scale, freqs, rd, qat_fp8, og, mixes, split_out);
 }
 
 var attn_dec_nax_def = Def{ .name = "dsv41_attn_dec_nax", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };

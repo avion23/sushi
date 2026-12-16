@@ -1753,6 +1753,75 @@ test "dsv41 draft: attnDsparkNax matches attnCore + inverse RoPE + QAT + grouped
     }
 }
 
+test "dsv41 draft: attnDsparkSimd matches attnCore + inverse RoPE + QAT + grouped layout (W=0 and W>0, plain and ride)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const H: usize = 64;
+    const D: usize = 512;
+    const rd: usize = 64;
+    const og: usize = 8;
+    const B: usize = 5;
+    const p0: usize = 19;
+    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x201);
+    const r = prng.random();
+    const fill = struct {
+        fn make(a: std.mem.Allocator, rng: std.Random, n: usize, sd: f32) ![]f32 {
+            const buf = try a.alloc(f32, n);
+            for (buf) |*v| v.* = rng.floatNorm(f32) * sd;
+            return buf;
+        }
+    }.make;
+    const freqs = try ropeFreqs(&sc);
+    const pos = try positions(&sc, @intCast(p0), B, 1);
+    const sink_h = try fill(testing.allocator, r, H, 1.0);
+    defer testing.allocator.free(sink_h);
+    const q_h = try fill(testing.allocator, r, B * H * D, 0.5);
+    defer testing.allocator.free(q_h);
+    const blk_h = try fill(testing.allocator, r, B * D, 0.5);
+    defer testing.allocator.free(blk_h);
+    const z_h = try fill(testing.allocator, r, B * 24, 0.5);
+    defer testing.allocator.free(z_h);
+    const win_h = try fill(testing.allocator, r, 37 * D, 0.5);
+    defer testing.allocator.free(win_h);
+    const sink = try sc.floats(sink_h, &.{ 1, ci(H), 1 });
+    const q = try sc.astype(try sc.floats(q_h, &.{ ci(B), ci(H), ci(D) }), .bfloat16);
+    const blk = try sc.astype(try sc.floats(blk_h, &.{ ci(B), ci(D) }), .bfloat16);
+    const z = try sc.floats(z_h, &.{ ci(B), 24 });
+    const eps = try hcEps(&sc, 1e-6, 1e-6);
+    for ([_]usize{ 0, 37 }) |W| {
+        const win = if (W == 0) try sc.zeros(&.{ 0, ci(D) }, .bfloat16) else try sc.astype(try sc.floats(win_h, &.{ ci(W), ci(D) }), .bfloat16);
+        const keys = if (W == 0) blk else try sc.concat(&.{ win, blk }, 0);
+        const band = try sc.ge(try sc.zeros(&.{ ci(B), ci(W + B) }, .float32), try sc.f(0));
+        const ref_heads = try mla_mod.attnCore(&sc, sink, q, keys, band, sc_mod.none, sc_mod.none, scale, .bfloat16);
+        const ref_rot = try ropeTail(&sc, ref_heads, freqs, pos, rd, true, .none, null);
+        const ref_g = try sc.transpose(try sc.reshape(ref_rot, &.{ ci(B), ci(og), ci(H * D / og) }), &.{ 1, 0, 2 });
+        const got_plain = try kernels.attnDsparkSimd(&sc, q, win, blk, sink, p0, scale, freqs, rd, false, og, null, null);
+        var sp: ?HcSplit = null;
+        const got = try kernels.attnDsparkSimd(&sc, q, win, blk, sink, p0, scale, freqs, rd, false, og, .{ .z = z, .hc = 4, .iters = 20, .eps = eps }, &sp);
+        try testing.expect(sp != null);
+        const want_h = try hostOf(&sc, ref_g);
+        const gp_h = try hostOf(&sc, got_plain);
+        const got_h = try hostOf(&sc, got);
+        try expectLe("dspark simd plain", relErrF(gp_h, want_h), 1.0 / 64.0);
+        try expectLe("dspark simd attn", relErrF(got_h, want_h), 1.0 / 64.0);
+        const got_qat = try kernels.attnDsparkSimd(&sc, q, win, blk, sink, p0, scale, freqs, rd, true, og, null, null);
+        const ref_qat = try qat_mod.qat(&sc, got, .fp8_ue8m0, 32);
+        try expectBitEqual("dspark simd qat", try hostOf(&sc, got_qat), try hostOf(&sc, ref_qat));
+        const ref_sp = try hcSplitZ(&sc, z, 4, 20, eps);
+        try expectBitEqual("dspark simd ride pre", try hostOf(&sc, sp.?.pre), try hostOf(&sc, ref_sp.pre));
+        try expectBitEqual("dspark simd ride post", try hostOf(&sc, sp.?.post), try hostOf(&sc, ref_sp.post));
+        try expectBitEqual("dspark simd ride comb", try hostOf(&sc, sp.?.comb), try hostOf(&sc, ref_sp.comb));
+    }
+}
+
 test "dsv41 kernels: a new row count, pick count, split count or context width compiles no new Metal library" {
     try mlx.requireGpu();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());

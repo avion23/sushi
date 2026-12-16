@@ -551,7 +551,7 @@ fn warmOwnFills(m: *Model, t1: u32) !void {
     if (limit <= 1) return;
     const was = dsv41_model.ownBegin(m);
     defer dsv41_model.ownEnd(m, was);
-    if (mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused)) {
+    if (mla.dsparkFusedFits(&m.cfg, m.act, m.attn_nax, m.fused)) {
         const fills = [_]usize{ 1, @min(@as(usize, 8), limit - 1) };
         for (fills, 0..) |fill, fi| {
             if (fi > 0 and fill == fills[0]) continue;

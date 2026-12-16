@@ -2559,7 +2559,7 @@ pub const GroupTicks = struct {
             if (!hit_uneven and self.joined >= 3 and self.draftMax(2) >= 2) {
                 try self.drafts(&.{ 2, 1 }, deep, sink);
             }
-            const dspark_nax = mla.dsparkNaxFits(&self.m.cfg, self.m.act, self.m.attn_nax, self.m.fused);
+            const dspark_nax = mla.dsparkFusedFits(&self.m.cfg, self.m.act, self.m.attn_nax, self.m.fused);
             for (ds[1..]) |depth| {
                 const at = depth orelse continue;
                 if (at >= self.m.cfg.window and dspark_nax) continue;

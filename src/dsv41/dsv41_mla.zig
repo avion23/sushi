@@ -2165,6 +2165,20 @@ pub fn dsparkNaxFits(c: *const Config, act: mlx.mlx_dtype, attn_nax: bool, fused
         kernels.kvRowFits(c.head_dim);
 }
 
+/// Whether `dsparkAttention` takes the SIMD `simdgroup_matrix<bfloat, 8, 8>` kernel (`attnDsparkSimd`) off-NAX.
+pub fn dsparkSimdFits(c: *const Config, act: mlx.mlx_dtype, fused: bool) bool {
+    return fused and c.rope_dim > 0 and act == .bfloat16 and
+        kernels.attnDsparkSimdFits(c.heads, c.head_dim, act) and
+        kernels.attnEpilogueFits(c.heads, c.head_dim, c.o_groups) and
+        kernels.kvRowFits(c.head_dim);
+}
+
+/// Whether `dsparkAttention` takes either fused kernel (`attnDsparkNax` on NAX or `attnDsparkSimd` on SIMD),
+/// both of which accept `B` and `nw` as runtime `meta` args.
+pub fn dsparkFusedFits(c: *const Config, act: mlx.mlx_dtype, attn_nax: bool, fused: bool) bool {
+    return dsparkNaxFits(c, act, attn_nax, fused) or dsparkSimdFits(c, act, fused);
+}
+
 /// A DSpark stage's attention for the draft block `h` `[B, dim]`: every row sees the stage's window of committed main
 /// rows and every row of the block, its own too (there is no causal mask). With `ds.batch`, hoists `attnQuery`,
 /// `wq_b`, RoPE, `windowRow`, and `attnOut` once across all requests' draft blocks.
@@ -2186,10 +2200,11 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
                 break;
             }
         };
-        const can_nax_b = ctx.tap == null and ctx.trace == null and
+        const can_fused_b = ctx.tap == null and ctx.trace == null and
             mlx.engine.isStream(sc.s) and all_bf16 and
-            dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
-        if (can_nax_b) {
+            dsparkFusedFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
+        if (can_fused_b) {
+            const use_nax = dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
             const q_flat = if (ly.wq_b.stq) |qb|
                 (if (try exl3.linear.linearRope(sc.s, qr, qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = batch.pos, .hd = ci(hd), .rd = ci(c.rope_dim) })) |y| try sc.keep(y) else null)
             else
@@ -2204,7 +2219,10 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
             var r0: usize = 0;
             for (batch.rows, batch.keys, batch.p0s, 0..) |br, win_k, p0_i, i| {
                 const r1 = r0 + br;
-                heads_g[i] = try kernels.attnDsparkNax(sc, try sc.slice(q_all, 0, r0, r1), win_k, try sc.slice(kv_all, 0, r0, r1), ly.sink, p0_i, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, null, null);
+                heads_g[i] = if (use_nax)
+                    try kernels.attnDsparkNax(sc, try sc.slice(q_all, 0, r0, r1), win_k, try sc.slice(kv_all, 0, r0, r1), ly.sink, p0_i, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, null, null)
+                else
+                    try kernels.attnDsparkSimd(sc, try sc.slice(q_all, 0, r0, r1), win_k, try sc.slice(kv_all, 0, r0, r1), ly.sink, p0_i, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, null, null);
                 r0 = r1;
             }
             const joined_g = if (n == 1) heads_g[0] else try sc.concat(heads_g, 1);
@@ -2229,10 +2247,11 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
     const qr = in[0];
     try tapInput(ctx, li, .q_lora, qr);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    const can_nax = ds.pos.ctx == null and ds.band.ctx == null and ctx.tap == null and ctx.trace == null and
+    const can_fused = ds.pos.ctx == null and ds.band.ctx == null and ctx.tap == null and ctx.trace == null and
         mlx.engine.isStream(sc.s) and mlx.mlx_array_dtype(ds.keys) == .bfloat16 and
-        dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
-    if (can_nax) {
+        dsparkFusedFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
+    if (can_fused) {
+        const use_nax = dsparkNaxFits(c, ctx.act, ctx.attn_nax, ctx.fusedOn(sc));
         const q_flat = if (ly.wq_b.stq) |qb|
             (if (try exl3.linear.linearRope(sc.s, qr, qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = pos, .hd = ci(hd), .rd = ci(c.rope_dim) })) |y| try sc.keep(y) else null)
         else
@@ -2244,7 +2263,10 @@ pub fn dsparkAttention(sc: *Scope, ctx: AttnCtx, li: usize, h: A, ds: DsKeys, p0
         const kv_blk = try kernels.kvRow(sc, in[1], ly.kv_norm, rope, pos, c.rope_dim, c.eps, ctx.qat_on);
         const mixes: ?kernels.StageMixes = if (ride) |rs| .{ .z = rs.z, .hc = c.hc_mult, .iters = c.hc_iters, .eps = try kernels.hcEps(sc, c.eps, c.hc_eps) } else null;
         var sp: ?kernels.HcSplit = null;
-        const heads_g = try kernels.attnDsparkNax(sc, q, ds.keys, kv_blk, ly.sink, p0, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, mixes, &sp);
+        const heads_g = if (use_nax)
+            try kernels.attnDsparkNax(sc, q, ds.keys, kv_blk, ly.sink, p0, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, mixes, &sp)
+        else
+            try kernels.attnDsparkSimd(sc, q, ds.keys, kv_blk, ly.sink, p0, scale, rope, c.rope_dim, ctx.qat_on, c.o_groups, mixes, &sp);
         if (ride) |rs| if (sp) |s| {
             rs.out.* = .{ .pre = s.pre, .post = s.post, .comb = s.comb };
             if (!tp.on()) {
