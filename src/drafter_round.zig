@@ -602,7 +602,7 @@ pub fn Rounds(comptime A: type) type {
             st.rows_hist[rows] += 1;
             st.drafted += rows - 1;
             st.accepted += accepted;
-            const copy_round = copied > 0 or (blind_replaced and rows > 1);
+            const copy_round = rows > 1 and (copied > 0 or blind_replaced);
             st.copy_rounds += @intFromBool(copy_round);
             st.copy_drafted += if (copy_round) rows - 1 else 0;
             st.copy_accepted += if (copy_round) accepted else 0;
@@ -634,8 +634,8 @@ pub fn Rounds(comptime A: type) type {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
                     self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
                 } else if (copy_extended) {
-                    // Copy-extended stage rounds widen past the neural block; account copy cost without poisoning SoloPolicy/EpisodeGate or the resident stage baseline.
-                    self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
+                    // Copy-extended stage rounds widen past the neural block; update neural calibration on the prefix
+                    // without polluting either SoloPolicy/EpisodeGate or pure-copy CopyBackoff statistics.
                     if (block != null and stage_conf_len > 0) {
                         const stage_verified: usize = @min(rows - 1, stage_conf_len);
                         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(stage_verified)));
