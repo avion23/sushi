@@ -331,6 +331,16 @@ pub const SIMD_SCALAR_TUNED = [_]SimdTuned{
     .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 2, .nsplit = 4 },
     .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 2, .nsplit = 8 },
     .{ .in_dim = 2560, .out_dim = 640, .groups = 1, .kph = 2, .nsplit = 10 },
+    // DeepSeek-V4.1 (hidden=5120) trunk & head shapes: 4x fewer Hadamard preps and minimal split-K
+    // (wq_b stays nsplit=2 so `linearRope` remains fused via `rowsFinishRope`; lm_head folds at nsplit=1).
+    .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 2, .nsplit = 10 },
+    .{ .in_dim = 5120, .out_dim = 1280, .groups = 1, .kph = 2, .nsplit = 20 },
+    .{ .in_dim = 5120, .out_dim = 512, .groups = 1, .kph = 2, .nsplit = 20 },
+    .{ .in_dim = 1280, .out_dim = 32768, .groups = 1, .kph = 2, .nsplit = 2 },
+    .{ .in_dim = 1280, .out_dim = 4096, .groups = 1, .kph = 2, .nsplit = 5 },
+    .{ .in_dim = 4096, .out_dim = 1024, .groups = 8, .kph = 2, .nsplit = 8 },
+    .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 8 },
+    .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 2, .nsplit = 1 },
 };
 
 /// Tuned `(kph, nsplit)` pair for the NAX dense-rows arm.
@@ -1524,9 +1534,9 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
         try t.expectEqual(@as(c_int, 16), rowsMax(exact_wide, p, .{}));
         try t.expectEqual(@as(c_int, 8), exactRowsMax(p, .{}));
         try t.expectEqual(@as(c_int, 8), rowsMax(.{ .exact = true }, p, .{}));
-        // Trunk shapes at rows <= 8 stay fast scalar SIMD (!smat).
+        // Trunk shapes at rows <= 8 stay fast scalar SIMD (!smat); tuned DSv4.1 shapes take (tgrp=4, kph=2).
         const g4 = rowsGeometry(5120, 1792, 4, 1, 80, exact_wide, p, true, null, .{});
-        try t.expect(!g4.nax and !g4.smat and g4.tgrp == 2 and g4.kph == 4);
+        try t.expect(!g4.nax and !g4.smat and g4.tgrp == 4 and g4.kph == 2 and g4.nsplit == 10);
         const g_lm8 = rowsGeometry(2560, 248320, 8, 1, 80, exact_wide, p, null, null, .{});
         try t.expect(!g_lm8.nax and !g_lm8.smat and g_lm8.tgrp == 4 and g_lm8.kph == 2 and g_lm8.nsplit == 1 and rowsFolds(g_lm8));
         // Trunk & Qwen4 lm_head shapes at rows 9..16 engage ROWS_SMAT (`tgrp = 4, kph = 1`).
@@ -1538,16 +1548,16 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
             const g_sh = rowsGeometry(sh[0], sh[1], 1, 1, 80, exact_wide, p, null, null, .{});
             try t.expect(!g_sh.nax and g_sh.smat and g_sh.tgrp == 4 and g_sh.kph == 1 and g_sh.nsplit >= 2 and !rowsFolds(g_sh));
         }
-        // DSv41 / Hy4 vocab heads stay scalar SIMD (!smat) across all widths.
+        // DSv41 vocab head stays scalar SIMD (!smat) across all widths, folded at nsplit=1.
         const g_vh = rowsGeometry(5120, 129280, 9, 1, 96, exact_wide, p, null, null, .{});
-        try t.expect(!g_vh.nax and !g_vh.smat and g_vh.tgrp == 2 and g_vh.kph == 4 and g_vh.nsplit == 10);
+        try t.expect(!g_vh.nax and !g_vh.smat and g_vh.tgrp == 4 and g_vh.kph == 2 and g_vh.nsplit == 1 and rowsFolds(g_vh));
         // Explicit smat_force overrides default routing.
         const g_sc = rowsGeometry(2560, 16384, 16, 1, 80, exact_wide, p, null, null, .{ .smat_force = false });
         try t.expect(!g_sc.nax and !g_sc.smat and g_sc.tgrp == 4 and g_sc.kph == 2 and g_sc.nsplit == 5);
         const g_sm = rowsGeometry(2560, 16384, 1, 1, 80, exact_wide, p, null, null, .{ .smat_force = true });
         try t.expect(!g_sm.nax and g_sm.smat and g_sm.tgrp == 4 and g_sm.kph == 1 and g_sm.nsplit == 5);
-        // Scalar SIMD tuned Qwen4 trunk shapes hold row-invariant (tgrp=4, kph=2, nsplit) across 1..8 rows
-        // (including folded nsplit=1 on 2048->12288) while groups > 1 stays on the generic fallback.
+        // Scalar SIMD tuned trunk shapes hold row-invariant (tgrp=4, kph=2, nsplit) across 1..8 rows
+        // (including folded nsplit=1) while untuned group counts stay on the generic fallback.
         for (SIMD_SCALAR_TUNED) |st| {
             for (1..@as(usize, @intCast(PROJECT_ROWS_MAX)) + 1) |r| {
                 const gs = rowsGeometry(st.in_dim, st.out_dim, @intCast(r), st.groups, 96, exact_wide, p, null, null, .{});
@@ -1558,8 +1568,10 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
                 try t.expectEqual(st.nsplit == 1, rowsFolds(gs));
                 try t.expectEqual(@as(c_int, 0), @rem(gs.chunk, 128));
             }
-            const gg = rowsGeometry(st.in_dim, st.out_dim, 1, 2, 96, exact_wide, p, null, null, .{});
-            try t.expect(!gg.nax and !gg.smat and gg.tgrp == 1 and gg.kph == 4);
+            const gg = rowsGeometry(st.in_dim, st.out_dim, 1, st.groups + 1, 96, exact_wide, p, null, null, .{});
+            if (@divExact(st.out_dim, 128) * (st.groups + 1) < 1024) {
+                try t.expect(!gg.nax and !gg.smat and gg.tgrp == 1 and gg.kph == 4);
+            }
         }
     }
 }

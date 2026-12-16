@@ -41,6 +41,7 @@ pub const tests = .{
     @import("dsv41_scope.zig"),
     @import("dsv41_generate_test.zig"),
     @import("dsv41_mla.zig"),
+    @import("dsv41_dspark.zig"),
     @import("dsv41_offload_test.zig"),
 };
 

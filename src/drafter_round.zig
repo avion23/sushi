@@ -512,6 +512,7 @@ pub fn Rounds(comptime A: type) type {
             var wanted: usize = stage_rows;
             var stage_conf_len: usize = block_len - 1;
             var blind_replaced: bool = false;
+            var copy_extended: bool = false;
             // Under stochastic rejection sampling, `ids_buf[1..block_len]` must stay paired 1:1 with `block.logits_gpu`.
             if (forced == null and !stochastic_on) {
                 const assist = try blindZoneAssist(self, allocator, &ids_buf, conf_buf[0 .. block_len - 1], stage_rows, block_len, think_room, copy_backoff_skipped);
@@ -519,9 +520,13 @@ pub fn Rounds(comptime A: type) type {
                     wanted = assist.rows;
                     stage_conf_len = assist.neural_drafts;
                     blind_replaced = assist.replaced;
+                    copy_extended = !assist.replaced and assist.rows > stage_rows;
                 } else {
                     wanted = try extendStageWithRoom(self, allocator, &ids_buf, stage_rows, block_len, think_room);
-                    if (wanted > stage_rows) stage_conf_len = @min(block_len - 1, stage_rows - 1);
+                    if (wanted > stage_rows) {
+                        stage_conf_len = @min(block_len - 1, stage_rows - 1);
+                        copy_extended = true;
+                    }
                 }
             }
             const turn = ids_buf[0..roundRows(self, &ids_buf, wanted)];
@@ -630,6 +635,14 @@ pub fn Rounds(comptime A: type) type {
                 } else if (copy_round) {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
                     self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
+                } else if (copy_extended) {
+                    // Copy-extended stage rounds widen past the neural block; keep backoff updated without poisoning SoloPolicy/EpisodeGate.
+                    self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
+                    if (block != null and stage_conf_len > 0) {
+                        const stage_verified: usize = @min(rows - 1, stage_conf_len);
+                        const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(stage_verified)));
+                        policy.observeGroupedRound(conf_buf[0..stage_verified], @intCast(1 + stage_verified), stage_accepted);
+                    }
                 } else {
                     self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
                     if (block == null) policy.observePlain(verify_ms) else policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, verify_ms);

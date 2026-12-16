@@ -42,10 +42,20 @@ pub const Hooks = struct {
         return dsv41_drafter.stageBlock(xfm);
     }
 
+    /// Caps copy/extend verify width on tight streamed caches so multi-row PLD copies do not
+    /// overflow per-rate-group expert cache pools into SSD-bound union thrashing.
+    pub fn streamedCopyRowsCap(resident: bool, experts: u32, top_k: u32, slots: u32, exact_rows: usize) usize {
+        if (resident or slots == 0 or experts == 0 or top_k == 0 or slots >= experts) return exact_rows;
+        return @min(exact_rows, @as(usize, slots / (2 * top_k)));
+    }
+
     pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         if (!m.widthExact()) return null;
-        return .{ .exact_rows = m.exactVerifyRows(), .block = m.cfg.dspark.block };
+        const top_k: u32 = if (m.layers.len > 0) @intCast(m.layers[0].top_k) else @intCast(m.cfg.top_k);
+        const cap = streamedCopyRowsCap(xfm.config.expert_resident, @intCast(m.cfg.experts), top_k, xfm.config.expert_cache_slots, m.exactVerifyRows());
+        if (cap < 2) return null;
+        return .{ .exact_rows = cap, .block = m.cfg.dspark.block };
     }
 
     pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
@@ -104,4 +114,13 @@ pub fn groupEligible(gen: *const @import("../generate.zig").Generator) bool {
     if (gen.max_tokens <= gen.completion_tokens + 1) return false;
     if (!@import("../mtp.zig").mtpCtxWithinLimit(gen.opts.max_mtp_ctx, gen.mtpKvLen())) return false;
     return !gen.samplesSync();
+}
+
+test "dsv41_dspark: streamedCopyRowsCap bounds tight streamed caches and preserves roomy/resident" {
+    const t = @import("std").testing;
+    try t.expectEqual(@as(usize, 8), Hooks.streamedCopyRowsCap(true, 384, 6, 35, 8));
+    try t.expectEqual(@as(usize, 8), Hooks.streamedCopyRowsCap(false, 384, 6, 0, 8));
+    try t.expectEqual(@as(usize, 8), Hooks.streamedCopyRowsCap(false, 384, 6, 120, 8));
+    try t.expectEqual(@as(usize, 5), Hooks.streamedCopyRowsCap(false, 384, 6, 65, 8));
+    try t.expectEqual(@as(usize, 2), Hooks.streamedCopyRowsCap(false, 384, 6, 35, 8));
 }
