@@ -40,6 +40,8 @@ pub fn parseCount(raw: []const u8) ?u16 {
 pub const Usage = struct {
     allocator: std.mem.Allocator,
     source: []u8,
+    /// Optional `top_k` from `expert_usage.json` (0 when omitted).
+    top_k: u16 = 0,
     /// `[routed layer][expert id]`.
     counts: [][]u64,
 
@@ -79,7 +81,11 @@ pub fn parse(allocator: std.mem.Allocator, raw: []const u8, layers: usize, exper
             c.* = @intCast(v.integer);
         }
     }
-    return .{ .allocator = allocator, .source = source, .counts = counts };
+    const top_k: u16 = if (obj.get("top_k")) |tk|
+        (if (tk == .integer and tk.integer > 0 and tk.integer <= @as(i64, @intCast(experts))) @intCast(tk.integer) else 0)
+    else
+        0;
+    return .{ .allocator = allocator, .source = source, .top_k = top_k, .counts = counts };
 }
 
 /// The experts of `counts` from least to most used, ties by expert id.

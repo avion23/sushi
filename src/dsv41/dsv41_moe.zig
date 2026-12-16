@@ -1296,7 +1296,7 @@ pub fn prefetchLeadOverrideFor(rows: usize, cache_bias_on: bool, tight_residency
         return if (n >= 1 and n <= 12) n else null;
     }
     if (rows == 1 and prefetchRow1OnFor(cache_bias_on, tight_residency)) return if (exl3.kernels.gemmNaxOn()) 6 else 7;
-    if (!exl3.kernels.gemmNaxOn() and tight_residency and rows >= 2 and rows <= 4) return 5;
+    if (!exl3.kernels.gemmNaxOn() and tight_residency and rows >= 2 and rows <= 8) return 5;
     return null;
 }
 

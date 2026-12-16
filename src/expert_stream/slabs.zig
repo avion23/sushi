@@ -261,9 +261,28 @@ pub const GroupedLayer = struct {
     source_tile_major: bool = false,
 
     pub fn init(allocator: std.mem.Allocator, groups: quant.LayerGroups, hidden: u32, inter: u32, allot_bytes: u64, tile_major: bool, source_tile_major: bool) !GroupedLayer {
+        return initWeighted(allocator, groups, hidden, inter, allot_bytes, tile_major, source_tile_major, null, 0, null);
+    }
+
+    pub fn initWeighted(
+        allocator: std.mem.Allocator,
+        groups: quant.LayerGroups,
+        hidden: u32,
+        inter: u32,
+        allot_bytes: u64,
+        tile_major: bool,
+        source_tile_major: bool,
+        usage: ?[]const u64,
+        top_k: u16,
+        dropped_mask: ?[]const bool,
+    ) !GroupedLayer {
         var self: GroupedLayer = .{ .groups = groups, .hidden = hidden, .inter = inter, .tile_major = tile_major, .source_tile_major = source_tile_major };
         errdefer self.deinitCaches();
-        try self.sizePools(allot_bytes);
+        if (usage) |u| {
+            try self.sizePoolsWeighted(allocator, allot_bytes, u, top_k, dropped_mask);
+        } else {
+            try self.sizePools(allot_bytes);
+        }
         var union_at: [3]u64 = @splat(0);
         var cache_at: [3]u64 = @splat(0);
         var union_slots: u32 = 0;
@@ -332,6 +351,109 @@ pub const GroupedLayer = struct {
                 } else self.slots[g] = @intCast(@min(fit, self.groups.keptOf(g)));
             }
             if (!changed) return;
+        }
+    }
+
+    /// Splits `allot_bytes` across rate-group pools using per-expert routing counts (`usage`), maximizing expected
+    /// SSD bytes saved per RAM byte: since marginal gain is `p_{g,s} * B_g` and marginal RAM cost is `B_g`, the
+    /// ratio simplifies identically to `p_{g,s}` (convex greedy optimum). Seeds each group with 1 mandatory slot,
+    /// then prioritizes filling each group to `min(keptOf(g), top_k)` to eliminate single-row union overflows, then
+    /// greedily awards remaining bytes by highest marginal expert usage.
+    pub fn sizePoolsWeighted(
+        self: *GroupedLayer,
+        allocator: std.mem.Allocator,
+        allot_bytes: u64,
+        usage: []const u64,
+        top_k: u16,
+        dropped_mask: ?[]const bool,
+    ) !void {
+        const count: usize = self.groups.count;
+        if (count <= 1 or usage.len < self.expertCount()) return self.sizePools(allot_bytes);
+        const pad = self.groups.padBytes();
+        var spare = std.math.sub(u64, allot_bytes, pad) catch return error.ExpertCacheTooSmall;
+
+        var total_kept: usize = 0;
+        var ebytes: [quant.rate_group_limit]u64 = @splat(0);
+        for (0..count) |g| {
+            const kept = self.groups.keptOf(g);
+            ebytes[g] = self.expertBytes(g);
+            if (kept == 0) {
+                self.slots[g] = 0;
+                continue;
+            }
+            self.slots[g] = 1;
+            spare = std.math.sub(u64, spare, ebytes[g]) catch return error.ExpertCacheTooSmall;
+            total_kept += kept;
+        }
+        if (total_kept == 0) return;
+
+        const sorted_buf = try allocator.alloc(u64, total_kept);
+        defer allocator.free(sorted_buf);
+        var g_counts: [quant.rate_group_limit][]u64 = @splat(&.{});
+        var cursor: usize = 0;
+        var any_nonzero = false;
+        for (0..count) |g| {
+            const kept = self.groups.keptOf(g);
+            const slice = sorted_buf[cursor .. cursor + kept];
+            cursor += kept;
+            var filled: usize = 0;
+            const base = self.groups.base[g];
+            const n_exp = self.groups.experts[g];
+            for (0..n_exp) |off| {
+                const e = base + off;
+                if (dropped_mask) |dm| if (e < dm.len and dm[e]) continue;
+                if (filled >= kept) break;
+                const c = usage[e];
+                if (c != 0) any_nonzero = true;
+                slice[filled] = c;
+                filled += 1;
+            }
+            while (filled < kept) : (filled += 1) slice[filled] = 0;
+            std.mem.sort(u64, slice, {}, std.sort.desc(u64));
+            g_counts[g] = slice;
+        }
+        if (!any_nonzero) return self.sizePools(allot_bytes);
+
+        // Phase 1: raise each group up to `min(keptOf(g), top_k)` so single-row decode cannot overflow into union.
+        if (top_k > 1) {
+            while (true) {
+                var best_g: ?usize = null;
+                var best_u: u64 = 0;
+                var best_b: u64 = std.math.maxInt(u64);
+                for (0..count) |g| {
+                    const floor = @min(self.groups.keptOf(g), @as(u32, top_k));
+                    if (self.slots[g] >= floor or ebytes[g] > spare) continue;
+                    const u = g_counts[g][self.slots[g]];
+                    if (best_g == null or u > best_u or (u == best_u and ebytes[g] < best_b)) {
+                        best_g = g;
+                        best_u = u;
+                        best_b = ebytes[g];
+                    }
+                }
+                const g = best_g orelse break;
+                self.slots[g] += 1;
+                spare -= ebytes[g];
+            }
+        }
+
+        // Phase 2: greedy marginal-usage allocation across all groups.
+        while (true) {
+            var best_g: ?usize = null;
+            var best_u: u64 = 0;
+            var best_b: u64 = std.math.maxInt(u64);
+            for (0..count) |g| {
+                const kept = self.groups.keptOf(g);
+                if (self.slots[g] >= kept or ebytes[g] > spare) continue;
+                const u = g_counts[g][self.slots[g]];
+                if (best_g == null or u > best_u or (u == best_u and ebytes[g] < best_b)) {
+                    best_g = g;
+                    best_u = u;
+                    best_b = ebytes[g];
+                }
+            }
+            const g = best_g orelse break;
+            self.slots[g] += 1;
+            spare -= ebytes[g];
         }
     }
 
@@ -1155,4 +1277,39 @@ test "SlabOperand.createShapedWithSlab handles 2^64 - 4096 witness without inter
     } else {
         try t.expectError(error.Overflow, res);
     }
+}
+
+test "GroupedLayer sizePoolsWeighted honors budget, top_k floor, and favors hot high-rate group" {
+    const t = std.testing;
+    var groups: quant.LayerGroups = .{ .count = 3, .align_bytes = 4096 };
+    groups.base = .{ 0, 20, 60, 0, 0, 0, 0, 0 };
+    groups.experts = .{ 20, 40, 100, 0, 0, 0, 0, 0 };
+    groups.n = .{
+        .{ 56, 56, 56 },
+        .{ 48, 48, 48 },
+        .{ 40, 40, 40 },
+        .{ 0, 0, 0 },
+        .{ 0, 0, 0 },
+        .{ 0, 0, 0 },
+        .{ 0, 0, 0 },
+        .{ 0, 0, 0 },
+    };
+    var usage: [160]u64 = undefined;
+    for (0..20) |i| usage[i] = 1000 - i * 10;
+    for (20..60) |i| usage[i] = 300 - (i - 20) * 5;
+    for (60..160) |i| usage[i] = 50 - @min(@as(u64, 49), (i - 60) / 2);
+
+    var prop: GroupedLayer = .{ .groups = groups, .hidden = 256, .inter = 128 };
+    const budget = groups.padBytes() + 30 * prop.expertBytes(1);
+    try prop.sizePools(budget);
+
+    var weighted: GroupedLayer = .{ .groups = groups, .hidden = 256, .inter = 128 };
+    try weighted.sizePoolsWeighted(t.allocator, budget, &usage, 6, null);
+
+    var used = groups.padBytes();
+    for (0..3) |g| used += @as(u64, weighted.slots[g]) * weighted.expertBytes(g);
+    try t.expect(used <= budget);
+
+    for (0..3) |g| try t.expect(weighted.slots[g] >= 6);
+    try t.expect(weighted.slots[0] > prop.slots[0]);
 }

@@ -443,16 +443,35 @@ pub const Engine = struct {
         }
         const allot = if (plan.resident) null else try store_mod.profiledAllotForVisits(allocator, model_dir, &engine.store, geometry, plan, opts.visit_layers);
         defer if (allot) |bytes| allocator.free(bytes);
+        if (!plan.resident) engine.warm_usage = plan_mod.readWarmUsage(allocator, model_dir, plan_mod.moeLayerCount(geometry), geometry.experts);
+        errdefer if (engine.warm_usage) |*u| {
+            u.deinit();
+            engine.warm_usage = null;
+        };
+        const drop_mask = if (geometry.drop != null) try allocator.alloc(bool, geometry.experts) else null;
+        defer if (drop_mask) |dm| allocator.free(dm);
+        const group_floor_k: u16 = if (engine.warm_usage) |u| u.top_k else 0;
         var any_uniform = false;
+        var routed_idx: usize = 0;
         for (layers, 0..) |*layer, layer_index| {
             initialized += 1;
             if (!engine.store.hasExpertLayer(@intCast(layer_index))) continue;
+            const this_routed = routed_idx;
+            routed_idx += 1;
             if (engine.store.quantized) |*q| if (q.groupsOf(@intCast(layer_index))) |groups| {
                 const grouped = try allocator.create(GroupedLayer);
                 const layer_allot = if (plan.resident)
                     groups.allBytes(geometry.hidden, geometry.intermediate)
                 else if (allot) |bytes| bytes[layer_index] else @as(u64, plan.slots_per_layer) * plan.expert_bytes;
-                grouped.* = GroupedLayer.init(allocator, groups.*, geometry.hidden, geometry.intermediate, layer_allot, opts.tile_major, q.tile_order == .pair_major) catch |err| {
+                const usage_row: ?[]const u64 = if (!plan.resident)
+                    (if (engine.warm_usage) |u| (if (this_routed < u.counts.len) u.counts[this_routed] else null) else null)
+                else
+                    null;
+                if (drop_mask) |dm| {
+                    const d = geometry.drop.?;
+                    for (dm, 0..) |*flag, ei| flag.* = d.isDropped(@intCast(layer_index), @intCast(ei));
+                }
+                grouped.* = GroupedLayer.initWeighted(allocator, groups.*, geometry.hidden, geometry.intermediate, layer_allot, opts.tile_major, q.tile_order == .pair_major, usage_row, group_floor_k, drop_mask) catch |err| {
                     allocator.destroy(grouped);
                     return err;
                 };
@@ -524,7 +543,6 @@ pub const Engine = struct {
             });
             if (d.moved != 0) log.info("[expert-drop] {d} experts kept to leave each rate group one, a less-used expert dropped in each place\n", .{d.moved});
         } else engine.drop_owned = opts.drop_owned;
-        if (!plan.resident) engine.warm_usage = plan_mod.readWarmUsage(allocator, model_dir, plan_mod.moeLayerCount(geometry), geometry.experts);
         log.info("[expert-stream] cache {d:.3} GB, {d} slots/layer, workspace {d:.3} GB, bounce {d:.3} GB, fallback_imports={d}\n", .{
             @as(f64, @floatFromInt(plan.cache_bytes)) / 1e9,
             plan.slots_per_layer,

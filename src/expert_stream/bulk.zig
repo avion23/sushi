@@ -134,6 +134,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 k.read += 1;
             }
             self.kept_scales_preloaded = true;
+            if (self.prefetcher) |pf| pf.setKeptPreloaded(k);
         }
 
         /// Keeps the scales `reads` name, which have landed.
