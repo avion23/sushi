@@ -638,13 +638,21 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\      p[3] = smat_pair_fc<Scaled>(lo, 0u, 0u, N);
     \\    } else {
     \\      const uint W = N / 2u;
-    \\      const uint E = exl3_end(N, 5u);
-    \\      const uint lo = uint(exl3_window(words, W * g + E, W, false));
-    \\      const uint hi = uint(exl3_window(words, W * g + W, W, false));
-    \\      p[0] = smat_pair_fc<Scaled>(lo, 0u, E - exl3_end(N, 1u), N);
-    \\      p[1] = smat_pair_fc<Scaled>(lo, 0u, E - exl3_end(N, 3u), N);
-    \\      p[2] = smat_pair_fc<Scaled>(lo, 0u, 0u, N);
-    \\      p[3] = smat_pair_fc<Scaled>(hi, 0u, 0u, N);
+    \\      const uint end = W * g + W;
+    \\      const uint last = (end - 1u) >> 5u;
+    \\      const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\      const uint s = (0u - end) & 31u;
+    \\      const uint a = words[last], b = words[prev];
+    \\      const uint w0 = smat_funnel(a, b, s);
+    \\      const uint sh0 = W - exl3_end(N, 1u);
+    \\      const uint sh1 = W - exl3_end(N, 3u);
+    \\      const uint low = W & (0u - W);
+    \\      const bool need_third = sh0 + 16u > 32u + (low < 32u ? low : 32u);
+    \\      const uint w1 = need_third ? smat_funnel(b, words[prev == 0u ? W - 1u : prev - 1u], s) : (b >> s);
+    \\      p[0] = smat_pairh_fc<Scaled>(uint2(0u, smat_funnel(w0, w1, sh0)), N);
+    \\      p[1] = smat_pairh_fc<Scaled>(uint2(0u, (sh1 <= 16u) ? (w0 >> sh1) : smat_funnel(w0, w1, sh1)), N);
+    \\      p[2] = smat_pair_fc<Scaled>(w0, 0u, W - exl3_end(N, 5u), N);
+    \\      p[3] = smat_pair_fc<Scaled>(w0, 0u, 0u, N);
     \\    }
     \\    return;
     \\  }

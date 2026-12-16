@@ -173,13 +173,21 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\      p[3] = smat_pair<N, Scaled>(lo, 0u, 0u);
     \\    } else {
     \\      constexpr uint W = N / 2u;
-    \\      constexpr uint E = exl3_end(N, 5u);
-    \\      const uint lo = uint(exl3_window(words, W * g + E, W, false));
-    \\      const uint hi = uint(exl3_window(words, W * g + W, W, false));
-    \\      p[0] = smat_pair<N, Scaled>(lo, 0u, E - exl3_end(N, 1u));
-    \\      p[1] = smat_pair<N, Scaled>(lo, 0u, E - exl3_end(N, 3u));
-    \\      p[2] = smat_pair<N, Scaled>(lo, 0u, 0u);
-    \\      p[3] = smat_pair<N, Scaled>(hi, 0u, 0u);
+    \\      const uint end = W * g + W;
+    \\      const uint last = (end - 1u) >> 5u;
+    \\      const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\      const uint s = (0u - end) & 31u;
+    \\      const uint a = words[last], b = words[prev];
+    \\      const uint w0 = smat_funnel(a, b, s);
+    \\      constexpr uint sh0 = W - exl3_end(N, 1u);
+    \\      constexpr uint sh1 = W - exl3_end(N, 3u);
+    \\      constexpr uint low = W & (0u - W);
+    \\      constexpr bool need_third = sh0 + 16u > 32u + (low < 32u ? low : 32u);
+    \\      const uint w1 = need_third ? smat_funnel(b, words[prev == 0u ? W - 1u : prev - 1u], s) : (b >> s);
+    \\      p[0] = smat_pairh<N, Scaled>(uint2(0u, smat_funnel(w0, w1, sh0)));
+    \\      p[1] = smat_pairh<N, Scaled>(uint2(0u, (sh1 <= 16u) ? (w0 >> sh1) : smat_funnel(w0, w1, sh1)));
+    \\      p[2] = smat_pair<N, Scaled>(w0, 0u, W - exl3_end(N, 5u));
+    \\      p[3] = smat_pair<N, Scaled>(w0, 0u, 0u);
     \\    }
     \\    return;
     \\  }
@@ -266,25 +274,20 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\const ushort fn = (qid & 2) * 2 + (lane & 1) * 2;
     \\const uint g = uint(fm) * 4u + uint(fn >> 1);
     \\constexpr uint MB = (uint(WIN) + 7u) / 8u;
+    \\threadgroup half xs[2u][32u * 16u];
+    \\const uint tid = sg * 32u + uint(lane);
+    \\const uint xr = tid >> 2u;
+    \\const uint xc = (tid & 3u) * 4u;
     \\#define SMAT_RUN(MB_R) do { \
-    \\  const uint fn_off = uint(fn) * uint(IDIM); \
-    \\  const uint r0_last = min(((MB_R) - 1u) * 8u + uint(fn), nlive - 1u) * uint(IDIM); \
-    \\  const uint r1_last = min(((MB_R) - 1u) * 8u + uint(fn) + 1u, nlive - 1u) * uint(IDIM); \
+    \\  const bool x_active = xr < ((MB_R) * 8u); \
+    \\  const size_t x_row_off = (size_t)(run0 + min(xr, nlive - 1u)) * (size_t)(IDIM) + xc; \
     \\  simdgroup_matrix<float, 8, 8> acc[4][(MB_R)]; \
     \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
     \\  } \
     \\  for (uint tk = 0u; tk < IT; tk++) { \
-    \\    const device half *xb = xrun + tk * TILE; \
-    \\    simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
-    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\      const uint r0 = (mb + 1u < (MB_R)) ? (fn_off + (mb * 8u) * uint(IDIM)) : r0_last; \
-    \\      const uint r1 = (mb + 1u < (MB_R)) ? (r0 + uint(IDIM)) : r1_last; \
-    \\      b[0][mb].thread_elements()[0] = xb[r0]; \
-    \\      b[0][mb].thread_elements()[1] = xb[r1]; \
-    \\      b[1][mb].thread_elements()[0] = xb[r0 + 8u]; \
-    \\      b[1][mb].thread_elements()[1] = xb[r1 + 8u]; \
-    \\    } \
+    \\    const uint buf = tk & 1u; \
+    \\    if (x_active) *(threadgroup half4 *)(&xs[buf][xr * 16u + xc]) = *(const device half4 *)(x + x_row_off + tk * TILE); \
     \\    const device uint *words = tiles + (size_t)tk * (size_t)OT * (size_t)PACKED_W; \
     \\    simdgroup_matrix<half, 8, 8> a[4][2]; \
     \\    SMAT_UNROLL for (uint t = 0u; t < 2u; t++) { \
@@ -294,6 +297,12 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\        a[2u * t + (j >> 1u)][j & 1u].thread_elements()[0] = p[j].x; \
     \\        a[2u * t + (j >> 1u)][j & 1u].thread_elements()[1] = p[j].y; \
     \\      } \
+    \\    } \
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\    simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
+    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
+    \\      simdgroup_load(b[0][mb], &xs[buf][mb * 8u * 16u], 16u, ulong2(0, 0), true); \
+    \\      simdgroup_load(b[1][mb], &xs[buf][mb * 8u * 16u + 8u], 16u, ulong2(0, 0), true); \
     \\    } \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
     \\      SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) { \
@@ -313,12 +322,12 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\uint row = start;
     \\const uint end = start + n;
     \\while (row < end) {
+    \\if (row > start) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\const uint run0 = row;
     \\const uint eid = uint(eids[row]);
     \\uint run_end = row + 1u;
     \\while (run_end < end && uint(eids[run_end]) == eid) run_end++;
     \\const uint nlive = run_end - row;
-    \\const device half *xrun = x + (size_t)run0 * (size_t)(IDIM) + uint(fm);
     \\const device uint *tiles = (const device uint *)(trellis + (size_t)eid * (size_t)IT * (size_t)OT * (size_t)N) + (col0 / TILE) * PACKED_W;
     \\if constexpr (MB <= 2u) {
     \\  if (nlive <= 8u) { SMAT_RUN(1u); } else { SMAT_RUN(2u); }

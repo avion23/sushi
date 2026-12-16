@@ -1772,9 +1772,17 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
         }
         {
             const saved_ds = m.dspark;
-            defer m.dspark = saved_ds;
+            const saved_targets = m.cfg.dspark;
+            defer {
+                m.dspark = saved_ds;
+                m.cfg.dspark = saved_targets;
+            }
             m.dspark = @as(@typeInfo(@TypeOf(m.dspark)).optional.child, undefined);
+            m.cfg.dspark.n_targets = 1;
+            m.cfg.dspark.targets[0] = 0;
             try testing.expect(!dsv41_macro.staticEligible(m, engine));
+            m.cfg.dspark.targets[0] = @intCast(split);
+            try testing.expect(dsv41_macro.staticEligible(m, engine));
         }
         {
             const saved_al = engine.layers[0].aliased;
