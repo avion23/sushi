@@ -44,9 +44,13 @@ pub const Hooks = struct {
 
     /// Caps copy/extend verify width on tight streamed caches so multi-row PLD copies do not
     /// overflow per-rate-group expert cache pools into SSD-bound union thrashing.
+    /// Bounds expected single-pass churn M(R) ~= 0.75 * R * K * (1 - S/E) <= 0.45 * S,
+    /// yielding R_max = floor(3 * S * E / (5 * K * (E - S))).
     pub fn streamedCopyRowsCap(resident: bool, experts: u32, top_k: u32, slots: u32, exact_rows: usize) usize {
         if (resident or slots == 0 or experts == 0 or top_k == 0 or slots >= experts) return exact_rows;
-        return @min(exact_rows, @as(usize, slots / (2 * top_k)));
+        const num: u64 = 3 * @as(u64, slots) * @as(u64, experts);
+        const den: u64 = 5 * @as(u64, top_k) * @as(u64, experts - slots);
+        return @min(exact_rows, @as(usize, @intCast(num / den)));
     }
 
     pub fn copyArm(xfm: *Trunk) ?drafter_round.CopyArm {
@@ -121,6 +125,7 @@ test "dsv41_dspark: streamedCopyRowsCap bounds tight streamed caches and preserv
     try t.expectEqual(@as(usize, 8), Hooks.streamedCopyRowsCap(true, 384, 6, 35, 8));
     try t.expectEqual(@as(usize, 8), Hooks.streamedCopyRowsCap(false, 384, 6, 0, 8));
     try t.expectEqual(@as(usize, 8), Hooks.streamedCopyRowsCap(false, 384, 6, 120, 8));
-    try t.expectEqual(@as(usize, 5), Hooks.streamedCopyRowsCap(false, 384, 6, 65, 8));
-    try t.expectEqual(@as(usize, 2), Hooks.streamedCopyRowsCap(false, 384, 6, 35, 8));
+    try t.expectEqual(@as(usize, 8), Hooks.streamedCopyRowsCap(false, 384, 6, 70, 8));
+    try t.expectEqual(@as(usize, 7), Hooks.streamedCopyRowsCap(false, 384, 6, 65, 8));
+    try t.expectEqual(@as(usize, 3), Hooks.streamedCopyRowsCap(false, 384, 6, 35, 8));
 }

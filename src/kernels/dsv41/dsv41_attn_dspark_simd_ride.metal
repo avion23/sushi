@@ -65,13 +65,19 @@ constexpr int D_CAP = D, DT_CAP = DT;
 const int d0 = int(sg) * DS;
 const short qid = short(lane) / 4;
 const short fm = (qid & 4) + ((short(lane) / 2) % 4), fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
-threadgroup T kt[KT * D_CAP];
+alignas(16) threadgroup T kt[KT * D_CAP];
 threadgroup float sp[NSG * HB * SP_STRIDE];
 threadgroup T ph[HB * PH_STRIDE], pl[HB * PH_STRIDE];
 threadgroup float cr[HB], rl[HB];
 const int hh = int(tid) / TPH, sub = int(tid) % TPH;
 constexpr float LOG2E = 1.4426950408889634f;
-float m = sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E, lsum = 1.0f;
+#ifdef SUSHI_METALLIB
+const float sink_val = float(sushi_fc_ld(sink, h0 + hh, ST_DT)) * LOG2E;
+#else
+const float sink_val = float(sink[h0 + hh]) * LOG2E;
+#endif
+const bool sink_fin = metal::isfinite(sink_val);
+float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
 const float scale = scal[0] * LOG2E;
 metal::simdgroup_matrix<T, 8, 8> qf[RT][DT_CAP];
 metal::simdgroup_matrix<float, 8, 8> o[RT][DT_CAP];

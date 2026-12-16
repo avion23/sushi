@@ -307,7 +307,13 @@ pub fn run(m: *Model, ids: []const u32, want_opt: ?Want, engine: *expert_stream.
     const p = dsv41_plan.forwardPlans(m) orelse return error.Dsv41NoCedSplit;
     const sub_max = p.region_rows;
     const N = ids.len;
-    if (sub_max == 0 or N <= sub_max or N <= c.window) return error.Dsv41NoCedSplit;
+    if (want_opt == .all or sub_max == 0 or sub_max < c.window or N <= sub_max or N <= c.window) return error.Dsv41NoCedSplit;
+    if (m.dspark != null) {
+        if (c.dspark.n_targets == 0) return error.Dsv41NoCedSplit;
+        for (c.dspark.targets[0..c.dspark.n_targets]) |tl| {
+            if (tl < split) return error.Dsv41NoCedSplit;
+        }
+    }
     const rem = N % sub_max;
     if (rem != 0 and rem <= exl3.kernels.DECODE_ROWS_MAX) return error.Dsv41NoCedSplit;
     const K = (N + sub_max - 1) / sub_max;
