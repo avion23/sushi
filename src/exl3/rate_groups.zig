@@ -2813,7 +2813,9 @@ fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     return gemmPlaneOn(s, x, rb, pi, g, w, win, null);
 }
 
-/// Test seam: force unified single-launch mixed-rate `GEMM_SIMDMAT_RG` on/off (`null` = auto on non-NAX).
+/// Test seam: force unified single-launch mixed-rate `GEMM_SIMDMAT_RG` on/off (`null` = off by default;
+/// per-group `GEMM_SIMDMAT` via `gemmPlaneOn` already emits zero `combine` on Cooler and avoids
+/// runtime-rate `smat_group_rg_call` overhead, measuring 10-25% faster on M4 Max).
 pub var unified_simdmat_rg_force: ?bool = null;
 
 /// Count of unified `GEMM_SIMDMAT_RG` dispatches executed (test seam).
@@ -2875,8 +2877,10 @@ fn rgRateMaskForProj(rb: *const Ragged, pi: usize, is_pair1: bool, win: exl3.Win
 }
 
 /// Whether non-NAX prefill can serve all rate groups of `rb` in one `GEMM_SIMDMAT_RG` launch per projection.
+/// Opt-in only (`unified_simdmat_rg_force == true`): per-group `GEMM_SIMDMAT` via `gemmPlaneOn` is 10-25%
+/// faster on M4 Max and preserves `.staged` SSD-vs-GPU group overlap.
 pub fn canUseUnifiedSimdmatRg(rb: *const Ragged, dec: exl3.Decode) bool {
-    if (unified_simdmat_rg_force == false) return false;
+    if (unified_simdmat_rg_force != true) return false;
     if (kernels.gemmNaxOn()) return false;
     if (!(kernels.gemm_simdmat_force orelse true)) return false;
     if (rb.count <= 1 or rb.prefill_only or rb.inter_lo != null) return false;

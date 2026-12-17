@@ -5850,9 +5850,13 @@ test "exl3 rate groups: unified single-launch GEMM_SIMDMAT_RG matches per-group 
         defer _ = mlx.mlx_array_free(ref);
         try t.expectEqual(calls_before_ref, rg.unified_simdmat_rg_calls);
 
-        // Unified single-launch mixed-rate GEMM_SIMDMAT_RG: MUST engage (3 launches: gate/up/down),
-        // MUST emit zero combines (even on MLX!), and MUST match per-group reference bit-for-bit.
+        // Default (`null`) stays on per-group GEMM_SIMDMAT (empirically 10-25% faster than unified RG on M4 Max).
         rg.unified_simdmat_rg_force = null;
+        try t.expect(!rg.canUseUnifiedSimdmatRg(rb_ptr, c.dec));
+
+        // Opt-in unified single-launch mixed-rate GEMM_SIMDMAT_RG: MUST engage (3 launches: gate/up/down),
+        // MUST emit zero combines (even on MLX!), and MUST match per-group reference bit-for-bit.
+        rg.unified_simdmat_rg_force = true;
         try t.expect(rg.canUseUnifiedSimdmatRg(rb_ptr, c.dec));
         const calls_before = rg.unified_simdmat_rg_calls;
         const combines_before = rg.combineCount();
