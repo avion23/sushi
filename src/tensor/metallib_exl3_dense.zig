@@ -22,6 +22,32 @@ fn srcRows(comptime raw: []const u8, comptime kind: common.RowsSourceKind, compt
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             var tr = try common.transformRowsSource(a, raw, kind, is_counted);
+            if (kind == .simd) {
+                // Tier static TG SRAM by ROW_CAP (`1 KiB` at `ROW_CAP=1`, `4 KiB` at `ROW_CAP=4`, `8 KiB` at
+                // `ROW_CAP=8`) instead of reserving 8 KiB for every cap, raising occupancy on M4 Max.
+                // `EFF_CHUNK` clamps `CHUNK` to the exact 128-aligned prefix that fits `2 * PREP_F` halves
+                // across `ROWS` rows (always >= 512 and a multiple of `2 * KPH * 16`, so 0 ULP and zero OOB).
+                tr = try common.replaceOnceAlloc(
+                    a,
+                    tr,
+                    std.fmt.comptimePrint("const uint CT = uint(CHUNK) / TILE;\nconstexpr uint PREP_F = {d}u;", .{@divExact(common.tg_caps.rows_prep_halves, 2)}),
+                    "constexpr uint PREP_F = (ROW_CAP == 1) ? 256u : ((ROW_CAP == 4) ? 1024u : 2048u);\n" ++
+                        "const uint EFF_CHUNK = min(uint(CHUNK), (2u * PREP_F / uint(ROWS)) & ~127u);\n" ++
+                        "const uint CT = EFF_CHUNK / TILE;",
+                );
+                tr = try common.replaceAllAlloc(a, tr, "* uint(CHUNK)", "* EFF_CHUNK");
+            } else if (kind == .smat and is_counted) {
+                // Tier `sushi_exl3_rows_smat_thru_counted` (`ROW_CAP=4`, `PART_F=512f`) from 8 KiB to 4 KiB TG SRAM.
+                tr = try common.replaceOnceAlloc(
+                    a,
+                    tr,
+                    std.fmt.comptimePrint("const uint CT = uint(CHUNK) / TILE;\nconstexpr uint PREP_F = {d}u;", .{@divExact(common.tg_caps.rows_prep_halves, 2)}),
+                    "constexpr uint PREP_F = (ROW_CAP == 4) ? 1024u : 2048u;\n" ++
+                        "const uint EFF_CHUNK = min(uint(CHUNK), (2u * PREP_F / uint(ROWS)) & ~127u);\n" ++
+                        "const uint CT = EFF_CHUNK / TILE;",
+                );
+                tr = try common.replaceAllAlloc(a, tr, "* uint(CHUNK)", "* EFF_CHUNK");
+            }
             if (std.mem.eql(u8, raw, project_rows.ROWS_NAX_SOURCE) or
                 std.mem.eql(u8, raw, project_rows.ROWS_NAX_PEND_SOURCE))
             {

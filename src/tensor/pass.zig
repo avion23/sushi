@@ -19,13 +19,14 @@ const Range = storage.Range;
 const Refusal = storage.Refusal;
 const Stats = storage.Stats;
 const Store = storage.Store;
-const Stores = storage.Stores;
 const Tensor = storage.Tensor;
 const gpa = storage.gpa;
 const phases = storage.phases;
 
 /// The first early hand-over of a burst comes after this many dispatches; each one after takes twice as many.
-pub const kick_first = 4;
+/// 16 dispatches (~1 transformer layer) avoids tiny 4- and 8-dispatch CB submission stalls on every decode token
+/// while still kicking Layer 1 onto the GPU immediately so host encoding overlaps execution.
+pub const kick_first = 16;
 const wide_max_dispatches: u32 = 512;
 
 /// Bytes the open pass may free yet still bind before it is handed over: the pool cannot hand them out again until
@@ -255,6 +256,25 @@ pub const KernelStat = struct {
     site: [site_frames]usize = undefined,
     site_n: u8 = 0,
 };
+
+/// Compact inter-pass write hazard record stored in `Scheduler.writers` (16 B vs ~512 B `Flying`).
+pub const WriterMark = struct {
+    fence: metal.Fence,
+    seq: u64,
+};
+
+const StorePtrContext = struct {
+    pub fn hash(_: @This(), k: *Store) u64 {
+        // Heap-aligned `*Store` pointer: Fibonacci multiply mixes bits in ~2 cycles (vs full Wyhash).
+        return (@intFromPtr(k) >> 3) *% 0x9e3779b97f4a7c15;
+    }
+    pub fn eql(_: @This(), a: *Store, b: *Store) bool {
+        return a == b;
+    }
+};
+
+pub const PassWriteSet = std.HashMapUnmanaged(*Store, void, StorePtrContext, std.hash_map.default_max_load_percentage);
+pub const WriterMap = std.HashMapUnmanaged(*Store, WriterMark, StorePtrContext, std.hash_map.default_max_load_percentage);
 
 /// A submitted pass: its command buffer, the fence it reaches when it has run, and its number.
 pub const Flying = struct {
@@ -840,11 +860,11 @@ pub const Scheduler = struct {
     /// and those it writes. No buffer of ours is hazard-tracked, so a pass waits for the fence of each earlier
     /// pass, not yet run, that wrote a store it binds (MLX's rule).
     pass_binds: std.ArrayList(*Store) = .empty,
-    pass_writes: Stores = .empty,
+    pass_writes: PassWriteSet = .empty,
     /// The byte ranges the open pass binds of mappings the engine wraps: a slab's views share its one store, and a
     /// host fill of one part of it must not refuse a pass that reads another (`refuseFillingReads`).
     pass_mapped: std.ArrayList(Range) = .empty,
-    writers: std.AutoHashMapUnmanaged(*Store, Flying) = .empty,
+    writers: WriterMap = .empty,
     /// Dispatches in the open pass, and how many an early hand-over waits for (`openPass`).
     pass_dispatches: u32 = 0,
     kick_after: u32 = kick_first,
@@ -1445,6 +1465,12 @@ pub const Scheduler = struct {
                 self.pass_waited_n = 1;
             }
         }
+        // Fast path: if no pass is flying or no active writer exists, no store can have a flying writer.
+        if (self.flying.items.len == 0 or self.writers.count() == 0) return;
+        // On Metal 4, every flying pass uses a null MTLFence (`acquireFence` returns `.raw = null`) and
+        // `waitFence(prev)` above already encoded a queue-wide `barrierAfterQueueStages:` covering all
+        // prior CBs on the queue; scanning `pass_binds` against `writers` would only match `null == null`.
+        if (open_pass.isMetal4() and self.pass_waited_n > 0 and self.pass_waited[0].raw == null) return;
         for (self.pass_binds.items) |store| {
             const writer = self.writers.get(store) orelse continue;
             if (writer.seq <= self.done) continue;
@@ -1517,11 +1543,11 @@ pub const Scheduler = struct {
         if (env.rdma_cfg != null and rdma_sig != 0) noteTestEvent(.encode_signal);
         self.clearHazards();
         const t0 = nowNs();
-        const flying: Flying = .{ .cmd = undefined, .fence = fence, .seq = self.seq };
+        const mark: WriterMark = .{ .fence = fence, .seq = self.seq };
         const kernels = self.pass_kernels;
         self.pass_kernels = .{};
         var writes = self.pass_writes.keyIterator();
-        while (writes.next()) |store| self.writers.putAssumeCapacity(store.*, flying);
+        while (writes.next()) |store| self.writers.putAssumeCapacity(store.*, mark);
         open_pass.updateFence(fence);
         noteTestEvent(.update_fence);
         self.clearPassBinds();
@@ -1777,7 +1803,7 @@ pub const Scheduler = struct {
         var kept: usize = 0;
         var freed_any = false;
         const WriterRemover = struct {
-            writers: *std.AutoHashMapUnmanaged(*Store, Flying),
+            writers: *WriterMap,
             release_tail_borrow_fn: ?*const fn (*storage.ArenaHandle) void,
             pub fn removeWriter(r: @This(), st: *Store) void {
                 _ = r.writers.remove(st);
@@ -3246,4 +3272,125 @@ test "pass Scheduler recovers a stalled wait, drains timing, and switches to Met
     try t.expect(sched.flying.items[0].fence.raw != null);
     try sched.syncState(env);
     try t.expectEqual(@as(usize, 1), sched.free_fences_n);
+}
+
+test "pass Scheduler WriterMark tracks RAW/WAR/WAW hazards across passes and Metal 4 skips redundant pass_binds fence scan" {
+    const t = std.testing;
+    const dev = metal.device() catch return error.SkipZigTest;
+
+    // Verify compact WriterMark layout (16 B vs ~512 B Flying).
+    try t.expectEqual(@as(usize, 16), @sizeOf(WriterMark));
+    try t.expect(@sizeOf(WriterMark) * 16 <= @sizeOf(Flying));
+
+    var sched: Scheduler = .{};
+    var stats: Stats = .{};
+    var profiler: KernelProfiler = .{};
+    var refused_fill: RefusedFill = .{};
+    var retired: std.ArrayList(*Store) = .empty;
+    var mapped_counters: storage.MappedCounters = .{};
+    const Ctx = struct {
+        fn takeBack() void {}
+    };
+    const env: ExecEnv = .{
+        .dev = dev,
+        .stats = &stats,
+        .narrow_mode = false,
+        .pass_bounds = .{},
+        .phase = 0,
+        .rdma_cfg = null,
+        .use_input_coherent = false,
+        .rdma_cb_stride = 0,
+        .refused_fill = &refused_fill,
+        .counters = null,
+        .profiler = &profiler,
+        .retired = &retired,
+        .mapped_counters = &mapped_counters,
+        .take_back_fn = Ctx.takeBack,
+    };
+    defer {
+        sched.syncState(env) catch {};
+        sched.releaseFencePool();
+        for (sched.untimed.items) |u| u.cmd.release();
+        sched.untimed.deinit(gpa);
+        sched.flying.deinit(gpa);
+        sched.next_in.deinit(gpa);
+        sched.next_out.deinit(gpa);
+        sched.pass_binds.deinit(gpa);
+        sched.pass_writes.deinit(gpa);
+        sched.pass_mapped.deinit(gpa);
+        sched.writers.deinit(gpa);
+        sched.rec.cmds.deinit(std.heap.c_allocator);
+        sched.rec.binds.deinit(std.heap.c_allocator);
+        sched.rec.byte_recs.deinit(std.heap.c_allocator);
+        sched.rec.arena.deinit(std.heap.c_allocator);
+        sched.rec.order.deinit(std.heap.c_allocator);
+        sched.rec.counts.deinit(std.heap.c_allocator);
+        retired.deinit(gpa);
+    }
+
+    const b0 = try dev.alloc(64);
+    defer b0.release();
+    const b1 = try dev.alloc(64);
+    defer b1.release();
+    var s0: Store = .{ .buffer = b0, .at = 0, .ptr = b0.bytes().ptr, .len = 64, .origin = .held };
+    var s1: Store = .{ .buffer = b1, .at = 0, .ptr = b1.bytes().ptr, .len = 64, .origin = .held };
+    const t0: Tensor = .{ .store = &s0, .offset = 0, .dtype = .float32, .ndim = 1, .shape = .{ 16, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    const t1: Tensor = .{ .store = &s1, .offset = 0, .dtype = .float32, .ndim = 1, .shape = .{ 16, 0, 0, 0, 0, 0, 0, 0 }, .strides = .{ 1, 0, 0, 0, 0, 0, 0, 0 } };
+    var dry_rec: metal.Recorder = .{};
+
+    // Pass 1 writes s0 (seq=1).
+    const p1 = try sched.openPass(env, false);
+    sched.bindOut(p1, &t0, 0, false, false, null);
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    try sched.submit(env);
+    try t.expectEqual(@as(u64, 1), sched.writers.get(&s0).?.seq);
+    try t.expect(sched.writers.get(&s1) == null);
+
+    // Pass 2 reads s0 (RAW on Pass 1) and writes s1 (seq=2).
+    var events: std.ArrayList(TestPassEvent) = .empty;
+    defer events.deinit(std.heap.c_allocator);
+    test_pass_events = &events;
+    defer test_pass_events = null;
+
+    const p2 = try sched.openPass(env, false);
+    sched.bind(p2, &t0, 0, false, false, null);
+    sched.bindOut(p2, &t1, 1, false, false, null);
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    try sched.submit(env);
+    // Exactly 1 wait_fence emitted (prev pass fence / M4 queue-stage barrier) before replay.
+    var wait_fences: usize = 0;
+    for (events.items) |ev| if (ev == .wait_fence) {
+        wait_fences += 1;
+    };
+    try t.expectEqual(@as(usize, 1), wait_fences);
+    // s0 still records Pass 1 as its writer (Pass 2 only read it); s1 records Pass 2.
+    try t.expectEqual(@as(u64, 1), sched.writers.get(&s0).?.seq);
+    try t.expectEqual(@as(u64, 2), sched.writers.get(&s1).?.seq);
+
+    // Pass 3 overwrites s0 (WAW on Pass 1, WAR on Pass 2) and reads s1 (RAW on Pass 2).
+    events.clearRetainingCapacity();
+    const p3 = try sched.openPass(env, false);
+    sched.bind(p3, &t1, 0, false, false, null);
+    sched.bindOut(p3, &t0, 1, false, false, null);
+    sched.beforeDispatch(&stats, false, &dry_rec, null, false, 0, false, &profiler);
+    try sched.submit(env);
+    wait_fences = 0;
+    for (events.items) |ev| if (ev == .wait_fence) {
+        wait_fences += 1;
+    };
+    if (dev.metal4Active()) {
+        // Metal 4: single queue-stage barrier covers Pass 1 & Pass 2 without scanning pass_binds.
+        try t.expectEqual(@as(usize, 1), wait_fences);
+    } else {
+        // Metal 3: waits on Pass 2 (prev) AND Pass 1 (writer of s0, distinct MTLFence).
+        try t.expectEqual(@as(usize, 2), wait_fences);
+    }
+    try t.expectEqual(@as(u64, 3), sched.writers.get(&s0).?.seq);
+    try t.expectEqual(@as(u64, 2), sched.writers.get(&s1).?.seq);
+
+    // waitWritten(t1) waits only through Pass 2, leaving Pass 3 still flying (or drained if GPU finished fast).
+    try sched.waitWritten(&t1, env);
+    try t.expect(sched.done >= 2);
+    try sched.syncState(env);
+    try t.expectEqual(@as(usize, 0), sched.writers.count());
 }

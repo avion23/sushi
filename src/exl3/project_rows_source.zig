@@ -1073,18 +1073,27 @@ pub const COUNTED_STORE: [:0]const u8 =
 ;
 
 /// A counted launch's count-in: every threadgroup counts itself in at its 128-wide output block's counter in the
-/// counter page `ctr`, fenced at device scope either side; all but the block's last of `ARRIVALS` return.
-/// The last-threadgroup flag aliases dead `tgm[0]` (after a threadgroup+device barrier, followed by a post-read
-/// threadgroup barrier before `COUNTED_SUM` writes `tgm`) so static threadgroup memory stays <= 8,192 B (4 TG/core).
+/// counter page `ctr`; all but the block's last of `ARRIVALS` return.
+/// Memory-ordering proof (MSL device-scope release-acquire):
+///   1. Every thread in arriving TG `g` finishes `exl3_store_part` (relaxed atomic_float stores to `PB`) and
+///      executes a device-scope `seq_cst` release fence, then hits `threadgroup_barrier(mem_threadgroup)`.
+///   2. Because the TG barrier orders every thread's release fence (and prior `tgm` reads) strictly before
+///      `lid == 0`, `lid == 0`'s `atomic_fetch_add_explicit(ctr + blk, 1, relaxed)` publishes all partials
+///      of TG `g` at device scope without a second pre-atomic fence.
+///   3. Non-winning TGs read no device memory after `fetch_add` and return immediately after broadcasting
+///      `tgm[0]` (no post-atomic fence on the `ARRIVALS - 1` returning TGs).
+///   4. The single winning TG observes `ARRIVALS - 1` (after every other TG's `fetch_add` in `ctr[blk]`'s
+///      modification order), synchronizes all threads past `tgm[0]`, and executes one device-scope `seq_cst`
+///      acquire fence on all threads before `COUNTED_SUM` loads partials from `PB`.
+/// The last-threadgroup flag aliases dead `tgm[0]` (guarded by barriers before write and before `COUNTED_SUM`
+/// overwrites `tgm`) so static threadgroup memory stays compact.
 const COUNTED_ENTER: [:0]const u8 =
     \\  constexpr uint BT = 128u / (TGT * TILE);
     \\  const uint blk = uint(threadgroup_position_in_grid.x) / BT;
     \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\  threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  if (lid == 0u) {
-    \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\    ((threadgroup uint *)tgm)[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + blk, 1u, metal::memory_order_relaxed) == ARRIVALS - 1u ? 1u : 0u;
-    \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  const bool t_is_last = ((threadgroup uint *)tgm)[0] != 0u;
@@ -1161,12 +1170,11 @@ const COUNTED_NORM: [:0]const u8 =
     \\    static_assert(NB <= 32u, "a row's block sums are one simdgroup's lanes");
     \\    threadgroup float t_sums[uint(ROWS) * 32u];
     \\    threadgroup float t_inv[ROWS];
+    \\    // Same minimal release-acquire fence pair as `COUNTED_ENTER` over `exl3_fin_atomic` writes to `fin`.
     \\    metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-    \\    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    if (lid == 0u) {
-    \\      metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\      ((threadgroup uint *)tgm)[0] = metal::atomic_fetch_add_explicit((device metal::atomic_uint *)ctr + NB, 1u, metal::memory_order_relaxed) == NB - 1u ? 1u : 0u;
-    \\      metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
     \\    }
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    const bool t_norm_last = ((threadgroup uint *)tgm)[0] != 0u;

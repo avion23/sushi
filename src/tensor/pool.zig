@@ -214,11 +214,71 @@ pub const PeakTracker = struct {
 
 pub const Pool = struct {
     free: [classes]std.ArrayList(*Store) = @splat(.empty),
+    /// Per-class in-place 2-region partition over `free[class]`: while `ready_seq[c] == sched.seq`
+    /// and `sched.pass != null`, `free[c].items[0..ready_end[c]]` holds stores with `store.seq != sched.seq`
+    /// (eligible for O(1) GPU checkout) and `free[c].items[ready_end[c]..len]` holds open-pass stores
+    /// (`store.seq == sched.seq`). When `sched.seq` advances or `sched.pass == null`, all tail stores
+    /// promote to ready in O(1) without copying.
+    ready_end: [classes]usize = @splat(0),
+    ready_seq: [classes]u64 = @splat(0),
     /// The most `pool_bytes` may be (`budget`); null before the first budget.
     pool_limit: ?u64 = null,
     /// Whether an ask outside a wide phase may reach the pool (`closePool`), and how many wide phases are open.
     pool_gate: PoolGate = .open,
     wide: u32 = 0,
+
+    fn syncReadyPartition(self: *Pool, class: usize, sched: *const Scheduler) void {
+        const list = &self.free[class];
+        if (sched.pass == null or self.ready_seq[class] != sched.seq) {
+            self.ready_seq[class] = sched.seq;
+            self.ready_end[class] = list.items.len;
+            return;
+        }
+        if (self.ready_end[class] > list.items.len) {
+            self.ready_end[class] = list.items.len;
+        }
+        // Handle `discardOpenPass` rolling back `store.seq` from `sched.seq` to `sched.seq - 1`
+        // while `sched.seq` stays unchanged and a new pass opens immediately at the same seq.
+        if (self.ready_end[class] < list.items.len and list.items[self.ready_end[class]].seq != sched.seq) {
+            var i = self.ready_end[class];
+            while (i < list.items.len) : (i += 1) {
+                if (list.items[i].seq != sched.seq) {
+                    const tmp = list.items[self.ready_end[class]];
+                    list.items[self.ready_end[class]] = list.items[i];
+                    list.items[i] = tmp;
+                    self.ready_end[class] += 1;
+                }
+            }
+        }
+    }
+
+    fn pushFree(self: *Pool, class: usize, store: *Store, sched: *const Scheduler) !void {
+        self.syncReadyPartition(class, sched);
+        const list = &self.free[class];
+        try list.append(gpa, store);
+        if (!(store.seq == sched.seq and sched.pass != null)) {
+            const idx = list.items.len - 1;
+            const r = self.ready_end[class];
+            if (r < idx) {
+                list.items[idx] = list.items[r];
+                list.items[r] = store;
+            }
+            self.ready_end[class] = r + 1;
+        }
+    }
+
+    fn removeFreeAt(self: *Pool, class: usize, at: usize) void {
+        const list = &self.free[class];
+        if (at < self.ready_end[class]) {
+            self.ready_end[class] -= 1;
+            const last_ready = self.ready_end[class];
+            list.items[at] = list.items[last_ready];
+            _ = list.swapRemove(last_ready);
+        } else {
+            _ = list.swapRemove(at);
+            if (self.ready_end[class] > list.items.len) self.ready_end[class] = list.items.len;
+        }
+    }
 
     pub fn gateAsk(self: *const Pool, len: usize, stats: *Stats) Error!void {
         if (self.pool_gate == .open or self.wide > 0) return;
@@ -284,17 +344,32 @@ pub const Pool = struct {
         if (class >= classes) return error.TensorShape;
         const bytes = classBytes(class);
         const list = &self.free[class];
+        self.syncReadyPartition(class, sched);
         const found: ?usize = find: {
-            var at = list.items.len;
-            while (at > 0) {
-                at -= 1;
-                const store = list.items[at];
-                const rseq = store.rdma.get().last();
-                if (for_host and store.seq > sched.done) continue;
-                if (for_host and rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
-                // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
-                if (store.seq == sched.seq and sched.pass != null) continue;
-                break :find at;
+            const ready = self.ready_end[class];
+            if (!for_host) {
+                // O(1) GPU scratch fast path: `list.items[0..ready]` contains only stores not bound by
+                // the currently open pass, so the tail of the ready prefix is immediately eligible.
+                var at = ready;
+                while (at > 0) {
+                    at -= 1;
+                    const store = list.items[at];
+                    if (store.seq == sched.seq and sched.pass != null) continue;
+                    break :find at;
+                }
+            } else {
+                // Host-write checkout requires `store.seq <= sched.done`; every open-pass store in
+                // `[ready..len]` has `store.seq == sched.seq > sched.done`, so scan only `[0..ready]`.
+                var at = ready;
+                while (at > 0) {
+                    at -= 1;
+                    const store = list.items[at];
+                    const rseq = store.rdma.get().last();
+                    if (store.seq > sched.done) continue;
+                    if (rseq > 0 and rseq > RdmaState.doneCached(env.rdma_cfg)) continue;
+                    if (store.seq == sched.seq and sched.pass != null) continue;
+                    break :find at;
+                }
             }
             var reuse: Reuse = .{ .class = class };
             if (self.pool_limit) |limit| {
@@ -312,10 +387,10 @@ pub const Pool = struct {
             const rseq = store.rdma.get().last();
             // Remove from the free list BEFORE `poisonHandOut` waits: `waitFor` runs `takeBack`, which can
             // re-enter `dropPoolStore` -> `evict` and destroy any idle store still sitting in `self.free`.
-            _ = list.swapRemove(at);
+            self.removeFreeAt(class, at);
             env.stats.pool_free -= bytes;
             if (comptime builtin.is_test) poisonHandOut(poison_byte, poison_skipped, sched, env, store, bytes) catch |e| {
-                if (list.append(gpa, store)) |_| {
+                if (self.pushFree(class, store, sched)) |_| {
                     env.stats.pool_free += bytes;
                 } else |_| {
                     _ = sched.writers.remove(store);
@@ -452,7 +527,7 @@ pub const Pool = struct {
                         break :scan;
                     }
                 }
-                _ = list.swapRemove(at);
+                self.removeFreeAt(class, at);
                 _ = sched.writers.remove(store);
                 store.buffer.release();
                 gpa.destroy(store);
@@ -478,7 +553,7 @@ pub const Pool = struct {
     ) void {
         peaks.removeLive(peak_trace_hook, store);
         env.stats.pool_asked -= store.len;
-        if (self.free[class].append(gpa, store)) |_| {
+        if (self.pushFree(class, store, sched)) |_| {
             env.stats.pool_free += classBytes(class);
             if (store.seq == sched.seq and sched.pass != null) sched.pass_freed += classBytes(class);
             if (free_cap) |cap| if (env.stats.pool_free > cap) {
@@ -604,4 +679,56 @@ test "tensor budget eviction reuses only a completed matching store" {
     try std.testing.expectEqual(bytes, stats.pool_bytes);
     try std.testing.expectEqual(bytes, stats.pool_free);
     try std.testing.expectEqual(0, stats.pool_evictions);
+}
+
+test "Pool.free ready partition gives O(1) pop behind open-pass stores, promotes on pass advance, and handles discard rollback" {
+    const t = std.testing;
+    var pool: Pool = .{};
+    defer pool.free[0].deinit(gpa);
+
+    const open_pass: metal.Pass = .{ .pool = null, .cmd = null, .encoder = null };
+    var sched: Scheduler = .{ .seq = 10, .done = 8, .pass = open_pass };
+
+    var ready_store: Store = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 64, .origin = .{ .pool = 0 }, .seq = 9, .refs = 0 };
+    var open_stores: [32]Store = undefined;
+    for (&open_stores) |*s| {
+        s.* = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 64, .origin = .{ .pool = 0 }, .seq = 10, .refs = 0 };
+    }
+
+    // Push 16 open-pass stores first, then 1 ready store, then 16 more open-pass stores.
+    for (open_stores[0..16]) |*s| try pool.pushFree(0, s, &sched);
+    try t.expectEqual(@as(usize, 0), pool.ready_end[0]);
+    try pool.pushFree(0, &ready_store, &sched);
+    try t.expectEqual(@as(usize, 1), pool.ready_end[0]);
+    for (open_stores[16..32]) |*s| try pool.pushFree(0, s, &sched);
+    try t.expectEqual(@as(usize, 33), pool.free[0].items.len);
+    try t.expectEqual(@as(usize, 1), pool.ready_end[0]);
+
+    // Ready store sits directly at index `ready_end - 1` (0) for O(1) checkout without scanning the 32 open-pass stores.
+    pool.syncReadyPartition(0, &sched);
+    try t.expectEqual(@as(usize, 1), pool.ready_end[0]);
+    try t.expect(pool.free[0].items[pool.ready_end[0] - 1] == &ready_store);
+
+    // Removing the ready store shrinks ready_end to 0 while keeping all 32 open-pass stores intact.
+    pool.removeFreeAt(0, 0);
+    try t.expectEqual(@as(usize, 0), pool.ready_end[0]);
+    try t.expectEqual(@as(usize, 32), pool.free[0].items.len);
+    for (pool.free[0].items) |s| try t.expectEqual(@as(u64, 10), s.seq);
+
+    // Discard rollback: stores have `seq` rolled back to 9 while `sched.seq` stays 10 and a new pass opens.
+    for (pool.free[0].items) |s| s.seq = 9;
+    pool.syncReadyPartition(0, &sched);
+    try t.expectEqual(@as(usize, 32), pool.ready_end[0]);
+
+    // Mark half open-pass again on seq=11, then advance to seq=12: instant O(1) full promotion.
+    sched.seq = 11;
+    pool.syncReadyPartition(0, &sched);
+    try t.expectEqual(@as(usize, 32), pool.ready_end[0]);
+    var s_new: Store = .{ .buffer = undefined, .ptr = undefined, .at = 0, .len = 64, .origin = .{ .pool = 0 }, .seq = 11, .refs = 0 };
+    try pool.pushFree(0, &s_new, &sched);
+    try t.expectEqual(@as(usize, 32), pool.ready_end[0]);
+    try t.expectEqual(@as(usize, 33), pool.free[0].items.len);
+    sched.seq = 12;
+    pool.syncReadyPartition(0, &sched);
+    try t.expectEqual(@as(usize, 33), pool.ready_end[0]);
 }

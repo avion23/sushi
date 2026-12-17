@@ -134,8 +134,23 @@ const ReplaySels = struct {
     dispatch_groups: NonNullSEL,
     dispatch_threads: NonNullSEL,
     m4_barrier_encoder: NonNullSEL,
+    m4_barrier_queue: NonNullSEL,
     gpu_address: NonNullSEL,
     m4_set_address: NonNullSEL,
+    m4_reset: NonNullSEL,
+    m4_begin_cb: NonNullSEL,
+    m4_end_cb: NonNullSEL,
+    m4_compute_enc: NonNullSEL,
+    m4_set_arg_table: NonNullSEL,
+    m4_end_encoding: NonNullSEL,
+    m4_commit: NonNullSEL,
+    m4_commit_opts: NonNullSEL,
+    m4_signal_event: NonNullSEL,
+    m4_wait_event: NonNullSEL,
+    m4_alloc: NonNullSEL,
+    m4_init: NonNullSEL,
+    m4_release: NonNullSEL,
+    m4_add_fb: NonNullSEL,
     m4_write_timestamp: ?NonNullSEL,
 
     fn init() Error!ReplaySels {
@@ -148,8 +163,23 @@ const ReplaySels = struct {
             .dispatch_groups = sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:") orelse return error.MetalUnavailable,
             .dispatch_threads = sel_registerName("dispatchThreads:threadsPerThreadgroup:") orelse return error.MetalUnavailable,
             .m4_barrier_encoder = sel_registerName("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:") orelse return error.MetalUnavailable,
+            .m4_barrier_queue = sel_registerName("barrierAfterQueueStages:beforeStages:visibilityOptions:") orelse return error.MetalUnavailable,
             .gpu_address = sel_registerName("gpuAddress") orelse return error.MetalUnavailable,
             .m4_set_address = sel_registerName("setAddress:atIndex:") orelse return error.MetalUnavailable,
+            .m4_reset = sel_registerName("reset") orelse return error.MetalUnavailable,
+            .m4_begin_cb = sel_registerName("beginCommandBufferWithAllocator:") orelse return error.MetalUnavailable,
+            .m4_end_cb = sel_registerName("endCommandBuffer") orelse return error.MetalUnavailable,
+            .m4_compute_enc = sel_registerName("computeCommandEncoder") orelse return error.MetalUnavailable,
+            .m4_set_arg_table = sel_registerName("setArgumentTable:") orelse return error.MetalUnavailable,
+            .m4_end_encoding = sel_registerName("endEncoding") orelse return error.MetalUnavailable,
+            .m4_commit = sel_registerName("commit:count:") orelse return error.MetalUnavailable,
+            .m4_commit_opts = sel_registerName("commit:count:options:") orelse return error.MetalUnavailable,
+            .m4_signal_event = sel_registerName("signalEvent:value:") orelse return error.MetalUnavailable,
+            .m4_wait_event = sel_registerName("waitForEvent:value:") orelse return error.MetalUnavailable,
+            .m4_alloc = sel_registerName("alloc") orelse return error.MetalUnavailable,
+            .m4_init = sel_registerName("init") orelse return error.MetalUnavailable,
+            .m4_release = sel_registerName("release") orelse return error.MetalUnavailable,
+            .m4_add_fb = sel_registerName("addFeedbackHandler:") orelse return error.MetalUnavailable,
             .m4_write_timestamp = sel_registerName("writeTimestampWithGranularity:intoHeap:atIndex:"),
         };
     }
@@ -538,14 +568,16 @@ pub fn metal4TimingEnabled() bool {
 
 var metal4_err_feedback_cached: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
 
-/// Whether untimed Metal 4 commits attach a lightweight zero-allocation error-only `MTL4CommitOptions`
-/// feedback handler so non-hanging GPU faults (OOM, page fault, internal error) are latched into
-/// `M4State` and surfaced by `Committed.failed()` / `Committed.wait()`. Enabled by default; set
-/// `SUSHI_METAL4_ERR_FEEDBACK=0` to disable for A/B overhead measurement.
+/// Whether untimed Metal 4 commits attach a per-commit `MTL4CommitOptions` error feedback handler so
+/// non-hanging GPU faults (OOM, page fault, internal error) are latched into `M4State` and surfaced by
+/// `Committed.failed()` / `Committed.wait()`. Opt-in via `SUSHI_METAL4_ERR_FEEDBACK=1` (matching
+/// `SUSHI_METAL4_TIMING=1`) so the hot steady-state decode path uses zero-allocation `commit:count:`
+/// without per-CB ObjC `MTL4CommitOptions`/`_Block_copy` allocation or `waitFeedback()` condvar stalls.
+/// Health probes (`touch`/`touchSync`/`canary`), profiled commits, and timeout stall recovery remain active.
 pub fn metal4ErrorFeedbackEnabled() bool {
     const cur = metal4_err_feedback_cached.load(.acquire);
     if (cur != 0) return cur == 2;
-    const on = parseMetal4Env(std.c.getenv("SUSHI_METAL4_ERR_FEEDBACK")) != .force_off;
+    const on = parseMetal4Env(std.c.getenv("SUSHI_METAL4_ERR_FEEDBACK")) == .force_on;
     metal4_err_feedback_cached.store(if (on) 2 else 1, .release);
     return on;
 }
@@ -590,16 +622,37 @@ const FeedbackBox = struct {
     err_buf: [2048]u8 = undefined,
     state: ?*M4State = null,
     ev_val: u64 = 0,
+    /// When true, `release()` recycles this box into `state.free_fb_boxes` (preserving `mu`/`cond`
+    /// without per-commit `malloc`/`free`/`pthread_*_destroy`) instead of freeing immediately.
+    /// Safety invariant: `state` is guaranteed alive on every `release()` because (1) a disposing
+    /// ObjC block calls `box.release()` strictly BEFORE `state.in_flight_fb.fetchSub(1, .acq_rel)`,
+    /// (2) `recycleSlot` calls `box.release()` while `slot.checked_out == true`, and (3) `M4State.destroy`
+    /// destroys all slots before draining `free_fb_boxes` and destroying `slot_mu`.
+    pooled: bool = false,
+    next_free: ?*FeedbackBox = null,
 
     fn retain(self: *FeedbackBox) void {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
 
+    fn destroyRaw(self: *FeedbackBox) void {
+        _ = std.c.pthread_cond_destroy(&self.cond);
+        _ = std.c.pthread_mutex_destroy(&self.mu);
+        std.heap.c_allocator.destroy(self);
+    }
+
     fn release(self: *FeedbackBox) void {
         if (self.refs.fetchSub(1, .acq_rel) == 1) {
-            _ = std.c.pthread_cond_destroy(&self.cond);
-            _ = std.c.pthread_mutex_destroy(&self.mu);
-            std.heap.c_allocator.destroy(self);
+            if (self.pooled) {
+                if (self.state) |st| {
+                    _ = std.c.pthread_mutex_lock(&st.slot_mu);
+                    self.next_free = st.free_fb_boxes;
+                    st.free_fb_boxes = self;
+                    _ = std.c.pthread_mutex_unlock(&st.slot_mu);
+                    return;
+                }
+            }
+            self.destroyRaw();
         }
     }
 
@@ -1029,6 +1082,8 @@ const M4State = struct {
     cal_gpu_ticks: u64 = 0,
     cal_last_ns: u64 = 0,
     free_slots: ?*M4Slot = null,
+    free_fb_boxes: ?*FeedbackBox = null,
+    commit_opts_cls: id = null,
     all_slots: std.ArrayList(*M4Slot) = .empty,
     next_retired: ?*M4State = null,
     quarantined: ?*M4Slot = null,
@@ -1036,9 +1091,39 @@ const M4State = struct {
     const fb_ring_len: usize = 1024;
     const fb_ring_mask: usize = fb_ring_len - 1;
 
+    fn acquireFeedbackBox(self: *M4State, ev_val: u64) *FeedbackBox {
+        const box: *FeedbackBox = blk: {
+            _ = std.c.pthread_mutex_lock(&self.slot_mu);
+            defer _ = std.c.pthread_mutex_unlock(&self.slot_mu);
+            if (self.free_fb_boxes) |b| {
+                self.free_fb_boxes = b.next_free;
+                b.next_free = null;
+                break :blk b;
+            }
+            const fresh = std.heap.c_allocator.create(FeedbackBox) catch @panic("metal: out of memory allocating Metal 4 feedback box");
+            fresh.* = .{ .pooled = true };
+            break :blk fresh;
+        };
+        box.refs.store(1, .monotonic);
+        box.ready.store(false, .monotonic);
+        box.start_s = 0;
+        box.end_s = 0;
+        box.had_error = false;
+        box.err_len = 0;
+        box.state = self;
+        box.ev_val = ev_val;
+        box.pooled = true;
+        box.next_free = null;
+        return box;
+    }
+
     fn commitWithErrorFeedback(self: *M4State, cmd: id, ev_val: u64) void {
         var raw_cb = cmd;
-        const co = send(id, send(id, objc_getClass("MTL4CommitOptions"), "alloc", .{}), "init", .{});
+        const cls = self.commit_opts_cls orelse objc_getClass("MTL4CommitOptions");
+        const co = if (replay_sels_ready)
+            sendSel(id, sendSel(id, cls, replay_sels.m4_alloc, .{}), replay_sels.m4_init, .{})
+        else
+            send(id, send(id, cls, "alloc", .{}), "init", .{});
         var blk: ErrorFeedbackBlock = .{
             .isa = @ptrCast(&_NSConcreteStackBlock),
             .flags = block_has_copy_dispose | block_has_signature,
@@ -1047,9 +1132,15 @@ const M4State = struct {
             .state = self,
             .ev_val = ev_val,
         };
-        send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
-        send(void, self.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
-        send(void, co, "release", .{});
+        if (replay_sels_ready) {
+            sendSel(void, co, replay_sels.m4_add_fb, .{@as(id, @ptrCast(&blk))});
+            sendSel(void, self.queue, replay_sels.m4_commit_opts, .{ @as(*const id, &raw_cb), @as(usize, 1), co });
+            sendSel(void, co, replay_sels.m4_release, .{});
+        } else {
+            send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
+            send(void, self.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
+            send(void, co, "release", .{});
+        }
     }
 
     fn waitEvent(self: *M4State, ev: u64, box: ?*FeedbackBox, timeout_ms: u64) bool {
@@ -1245,8 +1336,13 @@ const M4State = struct {
             self.all_slots.append(std.heap.c_allocator, fresh) catch @panic("metal: out of memory tracking Metal 4 slots");
             break :blk fresh;
         };
-        send(void, slot.allocator, "reset", .{});
-        send(void, slot.cmd, "beginCommandBufferWithAllocator:", .{slot.allocator});
+        if (replay_sels_ready) {
+            sendSel(void, slot.allocator, replay_sels.m4_reset, .{});
+            sendSel(void, slot.cmd, replay_sels.m4_begin_cb, .{slot.allocator});
+        } else {
+            send(void, slot.allocator, "reset", .{});
+            send(void, slot.cmd, "beginCommandBufferWithAllocator:", .{slot.allocator});
+        }
         slot.param_used = 0;
         slot.wait_event_n = 0;
         slot.cur_pipe = null;
@@ -1373,6 +1469,10 @@ const M4State = struct {
     fn destroy(self: *M4State) void {
         for (self.all_slots.items) |slot| slot.destroy();
         self.all_slots.deinit(std.heap.c_allocator);
+        while (self.free_fb_boxes) |box| {
+            self.free_fb_boxes = box.next_free;
+            box.destroyRaw();
+        }
         for (self.errors) |msg| if (msg) |bytes| std.heap.c_allocator.free(bytes);
         commitSets();
         send(void, self.touch_cb, "release", .{});
@@ -1526,7 +1626,8 @@ fn probeMetal4Inner(raw: id) error{ MetalUnavailable, OutOfMemory }!*M4State {
     defer send(void, probe_at, "release", .{});
     if (!verifyObjcMethod(probe_at, sel("setAddress:atIndex:"), "v@:QQ", false)) return error.MetalUnavailable;
 
-    const probe_co = send(id, send(id, objc_getClass("MTL4CommitOptions"), "alloc", .{}), "init", .{}) orelse return error.MetalUnavailable;
+    const commit_opts_cls = objc_getClass("MTL4CommitOptions");
+    const probe_co = send(id, send(id, commit_opts_cls, "alloc", .{}), "init", .{}) orelse return error.MetalUnavailable;
     defer send(void, probe_co, "release", .{});
     if (!verifyObjcMethod(probe_co, sel("addFeedbackHandler:"), "v@:@?", false)) return error.MetalUnavailable;
 
@@ -1596,6 +1697,7 @@ fn probeMetal4Inner(raw: id) error{ MetalUnavailable, OutOfMemory }!*M4State {
         .done_event = .{ .raw = done_ev_raw },
         .touch_alloc = touch_alloc,
         .touch_cb = touch_cb,
+        .commit_opts_cls = commit_opts_cls,
         .counter_heap_ok = counter_heap_ok,
         .has_sample_timestamps = has_sample_timestamps,
         .ts_freq = ts_freq,
@@ -2960,8 +3062,13 @@ pub const Pass = struct {
     pub fn ensureEncoder(p: *Pass) void {
         if (p.encoder == null) {
             if (p.m4) |slot| {
-                p.encoder = send(id, p.cmd, "computeCommandEncoder", .{});
-                send(void, p.encoder, "setArgumentTable:", .{slot.arg_table});
+                if (replay_sels_ready) {
+                    p.encoder = sendSel(id, p.cmd, replay_sels.m4_compute_enc, .{});
+                    sendSel(void, p.encoder, replay_sels.m4_set_arg_table, .{slot.arg_table});
+                } else {
+                    p.encoder = send(id, p.cmd, "computeCommandEncoder", .{});
+                    send(void, p.encoder, "setArgumentTable:", .{slot.arg_table});
+                }
                 return;
             }
             p.encoder = if (p.rec != null)
@@ -2990,11 +3097,19 @@ pub const Pass = struct {
                 send(void, p.encoder, "waitForFence:beforeEncoderStages:", .{ raw, mtl_stage_dispatch });
             } else if (!slot.queue_barrier_done) {
                 slot.queue_barrier_done = true;
-                send(void, p.encoder, "barrierAfterQueueStages:beforeStages:visibilityOptions:", .{
-                    mtl_stage_dispatch,
-                    mtl_stage_dispatch,
-                    mtl4_visibility_device,
-                });
+                if (replay_sels_ready) {
+                    sendSel(void, p.encoder, replay_sels.m4_barrier_queue, .{
+                        mtl_stage_dispatch,
+                        mtl_stage_dispatch,
+                        mtl4_visibility_device,
+                    });
+                } else {
+                    send(void, p.encoder, "barrierAfterQueueStages:beforeStages:visibilityOptions:", .{
+                        mtl_stage_dispatch,
+                        mtl_stage_dispatch,
+                        mtl4_visibility_device,
+                    });
+                }
             }
             return;
         }
@@ -3108,15 +3223,21 @@ pub const Pass = struct {
     pub fn commitSignalWithTiming(p: Pass, sig: ?EventPoint, want_timing: bool) Committed {
         if (p.queue) |q| q.syncSets();
         if (p.m4) |slot| {
-            if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
+            const fast_sel = replay_sels_ready;
+            if (p.encoder) |enc| {
+                if (fast_sel) sendSel(void, enc, replay_sels.m4_end_encoding, .{}) else send(void, enc, "endEncoding", .{});
+            }
             slot.attachExternalResidency();
-            send(void, slot.cmd, "endCommandBuffer", .{});
+            if (fast_sel) sendSel(void, slot.cmd, replay_sels.m4_end_cb, .{}) else send(void, slot.cmd, "endCommandBuffer", .{});
             commitSets();
 
             const m4 = slot.state;
             _ = std.c.pthread_mutex_lock(&m4.commit_mu);
             for (slot.wait_events[0..slot.wait_event_n]) |we| {
-                send(void, m4.queue, "waitForEvent:value:", .{ we.ev.raw, we.val });
+                if (fast_sel)
+                    sendSel(void, m4.queue, replay_sels.m4_wait_event, .{ we.ev.raw, we.val })
+                else
+                    send(void, m4.queue, "waitForEvent:value:", .{ we.ev.raw, we.val });
             }
             m4.ev_val += 1;
             const ev_val = m4.ev_val;
@@ -3125,9 +3246,12 @@ pub const Pass = struct {
             // CRITICAL: Always commit each CB individually (count=1) to preserve host-GPU overlap,
             // and never reuse an MTL4CommitOptions across commits (macOS 27.2 drops feedback on commit #2+).
             if (want_timing) {
-                const box = std.heap.c_allocator.create(FeedbackBox) catch @panic("metal: out of memory allocating Metal 4 feedback box");
-                box.* = .{ .state = m4, .ev_val = ev_val };
-                const co = send(id, send(id, objc_getClass("MTL4CommitOptions"), "alloc", .{}), "init", .{});
+                const box = m4.acquireFeedbackBox(ev_val);
+                const cls = m4.commit_opts_cls orelse objc_getClass("MTL4CommitOptions");
+                const co = if (fast_sel)
+                    sendSel(id, sendSel(id, cls, replay_sels.m4_alloc, .{}), replay_sels.m4_init, .{})
+                else
+                    send(id, send(id, cls, "alloc", .{}), "init", .{});
                 var blk: FeedbackBlock = .{
                     .isa = @ptrCast(&_NSConcreteStackBlock),
                     .flags = block_has_copy_dispose | block_has_signature,
@@ -3135,18 +3259,36 @@ pub const Pass = struct {
                     .descriptor = &feedback_block_descriptor,
                     .box = box,
                 };
-                send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
-                slot.fb = box;
-                send(void, m4.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
-                send(void, co, "release", .{});
+                if (fast_sel) {
+                    sendSel(void, co, replay_sels.m4_add_fb, .{@as(id, @ptrCast(&blk))});
+                    slot.fb = box;
+                    sendSel(void, m4.queue, replay_sels.m4_commit_opts, .{ @as(*const id, &raw_cb), @as(usize, 1), co });
+                    sendSel(void, co, replay_sels.m4_release, .{});
+                } else {
+                    send(void, co, "addFeedbackHandler:", .{@as(id, @ptrCast(&blk))});
+                    slot.fb = box;
+                    send(void, m4.queue, "commit:count:options:", .{ @as(*const id, &raw_cb), @as(usize, 1), co });
+                    send(void, co, "release", .{});
+                }
             } else if (metal4ErrorFeedbackEnabled()) {
                 slot.has_err_fb = true;
                 m4.commitWithErrorFeedback(raw_cb, ev_val);
             } else {
-                send(void, m4.queue, "commit:count:", .{ @as(*const id, &raw_cb), @as(usize, 1) });
+                if (fast_sel)
+                    sendSel(void, m4.queue, replay_sels.m4_commit, .{ @as(*const id, &raw_cb), @as(usize, 1) })
+                else
+                    send(void, m4.queue, "commit:count:", .{ @as(*const id, &raw_cb), @as(usize, 1) });
             }
-            if (sig) |s| send(void, m4.queue, "signalEvent:value:", .{ s.ev.raw, s.val });
-            send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, ev_val });
+            if (sig) |s| {
+                if (fast_sel)
+                    sendSel(void, m4.queue, replay_sels.m4_signal_event, .{ s.ev.raw, s.val })
+                else
+                    send(void, m4.queue, "signalEvent:value:", .{ s.ev.raw, s.val });
+            }
+            if (fast_sel)
+                sendSel(void, m4.queue, replay_sels.m4_signal_event, .{ m4.done_event.raw, ev_val })
+            else
+                send(void, m4.queue, "signalEvent:value:", .{ m4.done_event.raw, ev_val });
             _ = std.c.pthread_mutex_unlock(&m4.commit_mu);
 
             objc_autoreleasePoolPop(p.pool);
@@ -4085,8 +4227,104 @@ test "metal: ReplaySels pre-registered non-null in Device.open and matches sel()
     try t.expectEqual(sel("dispatchThreadgroups:threadsPerThreadgroup:").?, replay_sels.dispatch_groups);
     try t.expectEqual(sel("dispatchThreads:threadsPerThreadgroup:").?, replay_sels.dispatch_threads);
     try t.expectEqual(sel("barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:").?, replay_sels.m4_barrier_encoder);
+    try t.expectEqual(sel("barrierAfterQueueStages:beforeStages:visibilityOptions:").?, replay_sels.m4_barrier_queue);
     try t.expectEqual(sel("gpuAddress").?, replay_sels.gpu_address);
     try t.expectEqual(sel("setAddress:atIndex:").?, replay_sels.m4_set_address);
+    try t.expectEqual(sel("reset").?, replay_sels.m4_reset);
+    try t.expectEqual(sel("beginCommandBufferWithAllocator:").?, replay_sels.m4_begin_cb);
+    try t.expectEqual(sel("endCommandBuffer").?, replay_sels.m4_end_cb);
+    try t.expectEqual(sel("computeCommandEncoder").?, replay_sels.m4_compute_enc);
+    try t.expectEqual(sel("setArgumentTable:").?, replay_sels.m4_set_arg_table);
+    try t.expectEqual(sel("endEncoding").?, replay_sels.m4_end_encoding);
+    try t.expectEqual(sel("commit:count:").?, replay_sels.m4_commit);
+    try t.expectEqual(sel("commit:count:options:").?, replay_sels.m4_commit_opts);
+    try t.expectEqual(sel("signalEvent:value:").?, replay_sels.m4_signal_event);
+    try t.expectEqual(sel("waitForEvent:value:").?, replay_sels.m4_wait_event);
+    try t.expectEqual(sel("alloc").?, replay_sels.m4_alloc);
+    try t.expectEqual(sel("init").?, replay_sels.m4_init);
+    try t.expectEqual(sel("release").?, replay_sels.m4_release);
+    try t.expectEqual(sel("addFeedbackHandler:").?, replay_sels.m4_add_fb);
+}
+
+test "metal: Metal 4 steady-state untimed commits avoid options/feedback and pooled FeedbackBox recycles leak-free" {
+    const t = std.testing;
+    const live = device() catch return error.SkipZigTest;
+    if (!live.metal4Active()) return error.SkipZigTest;
+    const isolated = probeMetal4(live.raw) orelse return error.SkipZigTest;
+    var dev: Device = .{ .raw = live.raw, .queue = null, .m4 = isolated };
+    dev.attachSets();
+    defer {
+        if (dev.m4) |st| st.deinit();
+        reapRetired();
+    }
+    try t.expect(isolated.commit_opts_cls != null);
+
+    // 1. 128 steady-state untimed commits: zero FeedbackBox allocations, single reused slot, zero in_flight_fb.
+    const err_fb_on = metal4ErrorFeedbackEnabled();
+    for (0..128) |_| {
+        const p = dev.begin();
+        const c = p.commit();
+        try t.expect(!c.hasTiming());
+        try t.expectEqual(err_fb_on, c.m4.?.has_err_fb);
+        try t.expect(c.m4.?.fb == null);
+        try c.wait();
+    }
+    try t.expectEqual(@as(usize, 1), isolated.all_slots.items.len);
+    try t.expect(isolated.free_fb_boxes == null);
+
+    // 2. 32 sequential timed commits: FeedbackBox is pooled and reused across commits without commit #2+ drop.
+    var first_box: ?*FeedbackBox = null;
+    for (0..32) |i| {
+        const p = dev.begin();
+        const c = p.commitWithTiming(true);
+        try t.expect(c.hasTiming());
+        const box = c.m4.?.fb.?;
+        try t.expect(box.pooled);
+        if (i == 0) first_box = box;
+        c.waitDone();
+        try t.expect(!c.failed());
+        const span = c.gpuSpan();
+        try t.expect(span[0] > 0 and span[1] >= span[0]);
+        c.release();
+    }
+    // Wait briefly for any final ObjC block dispose to recycle the box back to free_fb_boxes.
+    const deadline = timeline.nowNs() + 2 * std.time.ns_per_s;
+    while (isolated.in_flight_fb.load(.acquire) != 0 and timeline.nowNs() < deadline) {
+        const nap: std.c.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_us };
+        _ = std.c.nanosleep(&nap, null);
+    }
+    try t.expectEqual(@as(u32, 0), isolated.in_flight_fb.load(.acquire));
+    try t.expect(isolated.free_fb_boxes != null);
+    // Count pooled boxes: sequential reuse stays bounded well below 32.
+    var pooled_count: usize = 0;
+    var cur = isolated.free_fb_boxes;
+    while (cur) |b| : (cur = b.next_free) pooled_count += 1;
+    try t.expect(pooled_count >= 1 and pooled_count <= 4);
+
+    // 3. Late feedbackBlockDispose dropping final ref on a retired M4State recycles box safely while
+    //    in_flight_fb > 0 and reapRetired() destroys all pooled boxes cleanly once in_flight_fb == 0.
+    const late_box = isolated.acquireFeedbackBox(999);
+    var blk: FeedbackBlock = .{
+        .isa = @ptrCast(&_NSConcreteStackBlock),
+        .flags = block_has_copy_dispose | block_has_signature,
+        .invoke = &feedbackBlockInvoke,
+        .descriptor = &feedback_block_descriptor,
+        .box = late_box,
+    };
+    var copy: FeedbackBlock = undefined;
+    feedbackBlockCopy(&copy, &blk); // refs: 1 -> 2, in_flight_fb: 0 -> 1
+    late_box.release(); // caller drops its ref (refs: 2 -> 1); block still owns it
+    dev.m4 = null;
+    isolated.retireState();
+    // Cannot destroy while block still holds in_flight_fb == 1.
+    try t.expect(!isolated.canDestroy());
+    // Dispose drops refs 1 -> 0 (pushes late_box onto isolated.free_fb_boxes while in_flight_fb == 1),
+    // then decrements in_flight_fb 1 -> 0.
+    feedbackBlockDispose(&copy);
+    try t.expect(isolated.canDestroy());
+    reapRetired();
+    var r = retired_states;
+    while (r) |st| : (r = st.next_retired) try t.expect(st != isolated);
 }
 
 test "metal: Metal 4 MTL4CounterHeap emits per-dispatch timestamps with live function constants" {
