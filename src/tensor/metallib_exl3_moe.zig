@@ -1044,6 +1044,34 @@ const static_simd_specs_base = [_]KernelSpec{
         .outputs = &.{ common.outSlot("yd", common.fix(.float16)), common.outSlot("s_yd", common.fix(.int8)), common.outSlot("s_yd_s", common.fix(.float32)) },
         .params = &.{ common.fcInt("ODIM"), common.fcInt("CLAMP_LIMIT"), common.fcInt("S_ODIM"), common.fcInt("S_CLAMP_LIMIT") },
     },
+    .{
+        .name = "sushi_exl3_gemm_simdmat_rg",
+        .header_fn = custom.codegenFn(common.exl3HeaderFn),
+        .source_arg = common.hdr_rg_codec_smat,
+        .source_fn = common.srcClean(rg_kernels.GEMM_SIMDMAT_RG_SOURCE),
+        .inputs = &.{
+            common.inSlot("x", common.fix(.float16)),
+            common.inSlot("trellis", common.fix(.uint16)),
+            common.idxSlot("eids"),
+            common.inSlot("wstarts", common.fix(.uint32)),
+            common.inSlot("wnlive", common.fix(.uint32)),
+            common.inSlot("meta", common.fix(.uint32)),
+        },
+        .outputs = &.{common.outSlot("y", common.fix(.float16))},
+        .params = &.{
+            common.fcInt("IDIM"),
+            common.fcInt("ODIM"),
+            common.fcInt("WIN"),
+            common.fcInt("PROJ"),
+            .{ .name = "CB_KIND", .kind = .fc_int, .slot = common.fc_cb_kind },
+            .{ .name = "WIN_MASK", .kind = .fc_int, .slot = common.fc_win_mask },
+            .{ .name = "TABLE_ID", .kind = .fc_int, .slot = common.fc_table_id },
+            .{ .name = "RATE_MASK", .kind = .fc_int, .slot = common.fc_rate_mask_g },
+            .{ .name = "IS_PAIR1", .kind = .fc_bool, .slot = common.fc_a_is_pair1 },
+            .{ .name = "FOLD_OUT", .kind = .fc_bool, .slot = common.fc_fold_out },
+            .{ .name = "TILE_MAJOR", .kind = .fc_bool, .slot = common.fc_tile_major },
+        },
+    },
 };
 
 const gemm_smat_p = common.gemm_sorted_p;

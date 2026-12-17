@@ -8,6 +8,491 @@ const src_fused = @import("kernels_source_fused.zig");
 /// Maximum rate groups per layer (comptime-checked against `layout.max_groups`).
 pub const max_groups: usize = 32;
 
+/// Served rate table for unified mixed-rate kernels (comptime-checked against `metallib_exl3_common.served_scalar_rates`).
+pub const SERVED_RATES = [_]u32{
+    16,  18,  20, 22,
+    24,  26,  28, 30,
+    32,  34,  36, 38,
+    40,  42,  44, 46,
+    48,  50,  52, 54,
+    56,  58,  60, 62,
+    64,  72,  80, 96,
+    112, 128,
+};
+
+pub fn rateIndex(n: u32) ?u5 {
+    for (SERVED_RATES, 0..) |r, i| {
+        if (r == n) return @intCast(i);
+    }
+    return null;
+}
+
+/// Emits `smat_group_rg_call` using hoisted per-expert codec context (`exl3_rg_ctx`) and compact
+/// structural leaf arms (NO 30-way template switch inlining!), pruned by `rmask` at PSO creation.
+pub const SMAT_GROUP_RG_COMMON: [:0]const u8 =
+    \\#define SMAT_UNROLL _Pragma("clang loop unroll(full)")
+    \\struct exl3_rg_ctx { uint mult; uint mask0; uint rot; uint mask1; uint win_mask; uint width; };
+    \\__attribute__((always_inline)) static inline uint smat_rg_funnel(uint late, uint early, uint s) {
+    \\  return uint(((ulong(early) << 32u) | ulong(late)) >> s);
+    \\}
+    \\static inline constexpr uint smat_rg_split(uint N, uint max_span) {
+    \\  return exl3_end(N, 7u) - exl3_end(N, 0u) <= max_span ? 7u : exl3_end(N, 5u) - exl3_end(N, 0u) <= max_span ? 5u : 3u;
+    \\}
+    \\__attribute__((always_inline)) static inline exl3_rg_ctx exl3_rg_make_ctx(
+    \\    uint N, int cb_k, uint wm, int tid, bool is_p1) {
+    \\  exl3_rg_ctx ctx;
+    \\  if (is_p1) {
+    \\    const exl3_pair_row r = exl3_pair_row_at(N);
+    \\    ctx.mult = r.mult; ctx.mask0 = r.mask0; ctx.rot = r.rot; ctx.mask1 = r.mask1;
+    \\    ctx.win_mask = (wm == 0x40000u) ? (N >= 48u ? 0x3ffffu : 0xffffu) : wm;
+    \\  } else {
+    \\    if (cb_k == 2) {
+    \\      const exl3_hash_row r = exl3_hash_row_at(tid, N);
+    \\      ctx.mult = r.mult; ctx.mask0 = r.mask; ctx.rot = 0u; ctx.mask1 = 0u;
+    \\    } else {
+    \\      ctx.mult = 0u; ctx.mask0 = 0u; ctx.rot = 0u; ctx.mask1 = 0u;
+    \\    }
+    \\    ctx.win_mask = wm;
+    \\  }
+    \\  ctx.width = exl3_mask_width(ctx.win_mask);
+    \\  return ctx;
+    \\}
+    \\__attribute__((always_inline)) static inline half2 smat_rg_pairh(
+    \\    uint2 cw, exl3_rg_ctx ctx, int cb_k, bool is_p1, bool fold) {
+    \\  half2 u;
+    \\  if (is_p1) {
+    \\    const uint c = cw.y & ctx.win_mask;
+    \\    const uint p = c * ctx.mult;
+    \\    const half4 h = as_type<half4>(uint2(p & ctx.mask0, rotate(p, ctx.rot) & ctx.mask1));
+    \\    u = h.xz + h.yw;
+    \\  } else {
+    \\    cw &= uint2(ctx.win_mask);
+    \\    if (cb_k == 2) {
+    \\      const half4 h = as_type<half4>((cw * uint2(ctx.mult)) & uint2(ctx.mask0));
+    \\      u = half2(h.x + h.y, h.z + h.w);
+    \\    } else if (cb_k == 1) {
+    \\      const uint2 r = ((cw * uint2(0xCBAC1FEDu)) & uint2(0x8FFF8FFFu)) ^ uint2(0x3B603B60u);
+    \\      const half4 h = as_type<half4>(r);
+    \\      u = half2(h.x + h.y, h.z + h.w);
+    \\    } else {
+    \\      const uint2 mixed = cw * uint2(0x83DCD12Du);
+    \\      const uint2 pair_sums = (mixed & uint2(0x00FF00FFu)) + ((mixed >> uint2(8u)) & uint2(0x00FF00FFu));
+    \\      const uint2 byte_sum = uint2(0x6400u) + (pair_sums & uint2(0xFFFFu)) + (pair_sums >> uint2(16u));
+    \\      const half2 h = as_type<half2>(ushort2(byte_sum));
+    \\      u = fma(h, as_type<half2>(ushort2(0x1EEEu)), as_type<half2>(ushort2(0xC931u)));
+    \\    }
+    \\  }
+    \\  return ((is_p1 || cb_k == 2) && !fold) ? (u * half2(4096.0h)) : u;
+    \\}
+    \\__attribute__((always_inline)) static inline half2 smat_rg_pair(
+    \\    uint f, uint s0, uint s1, exl3_rg_ctx ctx, int cb_k, bool is_p1, bool fold) {
+    \\  return smat_rg_pairh(uint2(f >> s0, f >> s1), ctx, cb_k, is_p1, fold);
+    \\}
+    \\__attribute__((always_inline)) static inline float exl3_out_rg_call(float v, int cb_k, bool is_p1, bool fold) {
+    \\  return ((is_p1 || cb_k == 2) && fold) ? (v * 4096.0f) : v;
+    \\}
+    \\static inline void smat_group_rg_call(
+    \\    uint N, const device uint *words, uint g, thread half2 *p, uint rmask,
+    \\    exl3_rg_ctx ctx, int cb_k, bool is_p1, bool fold) {
+    \\  if (is_p1) {
+    \\    if (ctx.width == 18u) {
+    \\      if (((rmask & (1u << 24u)) != 0u) && N == 64u) {
+    \\        const uint even = g & ~1u;
+    \\        const uint2 pr = *(const device uint2 *)(words + even);
+    \\        const bool odd = (g & 1u) != 0u;
+    \\        const uint curr = odd ? pr.y : pr.x;
+    \\        const uint prev = odd ? pr.x : words[(g + 31u) & 31u];
+    \\        p[0] = smat_rg_pairh(uint2(0u, (prev << 8u) | (curr >> 24u)), ctx, cb_k, true, fold);
+    \\        p[1] = smat_rg_pairh(uint2(0u, (prev << 16u) | (curr >> 16u)), ctx, cb_k, true, fold);
+    \\        p[2] = smat_rg_pairh(uint2(0u, curr >> 8u), ctx, cb_k, true, fold);
+    \\        p[3] = smat_rg_pairh(uint2(0u, curr), ctx, cb_k, true, fold);
+    \\      } else {
+    \\        const uint W = N / 2u;
+    \\        const uint low = W & (0u - W);
+    \\        const bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
+    \\        ulong bits;
+    \\        if (full && (N & 3u) == 0u) {
+    \\          const uint end = W * g + W;
+    \\          const uint last = (end - 1u) >> 5u;
+    \\          const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\          const uint s = (0u - end) & 31u;
+    \\          const uint even = prev & ~1u;
+    \\          const bool odd = (prev & 1u) != 0u;
+    \\          const uint2 pr = *(const device uint2 *)(words + even);
+    \\          const uint c = odd ? pr.x : words[prev == 0u ? W - 1u : prev - 1u];
+    \\          const uint b = odd ? pr.y : pr.x;
+    \\          const uint a = odd ? words[last] : pr.y;
+    \\          bits = as_type<ulong>(uint2(smat_rg_funnel(a, b, s), smat_rg_funnel(b, c, s)));
+    \\        } else {
+    \\          bits = exl3_window(words, (g + 1u) * W, W, full);
+    \\        }
+    \\        SMAT_UNROLL for (uint j = 0u; j < 4u; ++j) p[j] = smat_rg_pairh(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u * j + 1u))), ctx, cb_k, true, fold);
+    \\      }
+    \\    } else if (((rmask & (1u << 24u)) != 0u) && N == 64u) {
+    \\      const uint even = g & ~1u;
+    \\      const uint2 pr = *(const device uint2 *)(words + even);
+    \\      const bool odd = (g & 1u) != 0u;
+    \\      const uint curr = odd ? pr.y : pr.x;
+    \\      const uint prev = odd ? pr.x : words[(g + 31u) & 31u];
+    \\      p[0] = smat_rg_pairh(uint2(0u, (prev << 8u) | (curr >> 24u)), ctx, cb_k, true, fold);
+    \\      p[1] = smat_rg_pairh(uint2(0u, curr >> 16u), ctx, cb_k, true, fold);
+    \\      p[2] = smat_rg_pairh(uint2(0u, curr >> 8u), ctx, cb_k, true, fold);
+    \\      p[3] = smat_rg_pairh(uint2(0u, curr), ctx, cb_k, true, fold);
+    \\    } else if (((rmask & (1u << 8u)) != 0u) && N == 32u) {
+    \\      const uint w_idx = g >> 1u;
+    \\      const uint even = w_idx & ~1u;
+    \\      const uint2 pr = *(const device uint2 *)(words + even);
+    \\      const bool odd_w = (w_idx & 1u) != 0u;
+    \\      const uint cur = odd_w ? pr.y : pr.x;
+    \\      const uint lo = (g & 1u) ? cur : (((odd_w ? pr.x : words[(w_idx + 15u) & 15u]) << 16u) | (cur >> 16u));
+    \\      p[0] = smat_rg_pair(lo, 0u, 12u, ctx, cb_k, true, fold);
+    \\      p[1] = smat_rg_pair(lo, 0u, 8u, ctx, cb_k, true, fold);
+    \\      p[2] = smat_rg_pair(lo, 0u, 4u, ctx, cb_k, true, fold);
+    \\      p[3] = smat_rg_pair(lo, 0u, 0u, ctx, cb_k, true, fold);
+    \\    } else if (((rmask & 0x3FFFu) != 0u) && N <= 42u) {
+    \\      const uint W = N / 2u;
+    \\      const uint lo = uint(exl3_window(words, W * g + W, W, false));
+    \\      p[0] = smat_rg_pair(lo, 0u, W - exl3_end(N, 1u), ctx, cb_k, true, fold);
+    \\      p[1] = smat_rg_pair(lo, 0u, W - exl3_end(N, 3u), ctx, cb_k, true, fold);
+    \\      p[2] = smat_rg_pair(lo, 0u, W - exl3_end(N, 5u), ctx, cb_k, true, fold);
+    \\      p[3] = smat_rg_pair(lo, 0u, 0u, ctx, cb_k, true, fold);
+    \\    } else {
+    \\      const uint W = N / 2u;
+    \\      const uint end = W * g + W;
+    \\      const uint last = (end - 1u) >> 5u;
+    \\      const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\      const uint s = (0u - end) & 31u;
+    \\      const uint sh0 = W - exl3_end(N, 1u);
+    \\      const uint sh1 = W - exl3_end(N, 3u);
+    \\      const uint low = W & (0u - W);
+    \\      const bool need_third = sh0 + 16u > 32u + (low < 32u ? low : 32u);
+    \\      uint a, b, w1;
+    \\      if (need_third && (N & 3u) == 0u) {
+    \\        const uint even = prev & ~1u;
+    \\        const bool odd = (prev & 1u) != 0u;
+    \\        const uint2 pr = *(const device uint2 *)(words + even);
+    \\        const uint c = odd ? pr.x : words[prev == 0u ? W - 1u : prev - 1u];
+    \\        b = odd ? pr.y : pr.x;
+    \\        a = odd ? words[last] : pr.y;
+    \\        w1 = smat_rg_funnel(b, c, s);
+    \\      } else {
+    \\        if ((N & 3u) == 0u) {
+    \\          if ((prev & 1u) == 0u) {
+    \\            const uint2 pr = *(const device uint2 *)(words + prev);
+    \\            b = pr.x; a = pr.y;
+    \\          } else {
+    \\            a = words[last]; b = words[prev];
+    \\          }
+    \\        } else {
+    \\          a = words[last]; b = words[prev];
+    \\        }
+    \\        w1 = need_third ? smat_rg_funnel(b, words[prev == 0u ? W - 1u : prev - 1u], s) : (b >> s);
+    \\      }
+    \\      const uint w0 = smat_rg_funnel(a, b, s);
+    \\      p[0] = smat_rg_pairh(uint2(0u, smat_rg_funnel(w0, w1, sh0)), ctx, cb_k, true, fold);
+    \\      p[1] = smat_rg_pairh(uint2(0u, (sh1 <= 16u) ? (w0 >> sh1) : smat_rg_funnel(w0, w1, sh1)), ctx, cb_k, true, fold);
+    \\      p[2] = smat_rg_pair(w0, 0u, W - exl3_end(N, 5u), ctx, cb_k, true, fold);
+    \\      p[3] = smat_rg_pair(w0, 0u, 0u, ctx, cb_k, true, fold);
+    \\    }
+    \\    return;
+    \\  }
+    \\  if (((rmask & (1u << 8u)) != 0u) && N == 32u) {
+    \\    const uint w_idx = g >> 1u;
+    \\    const uint even = w_idx & ~1u;
+    \\    const uint2 pr = *(const device uint2 *)(words + even);
+    \\    const bool odd_w = (w_idx & 1u) != 0u;
+    \\    const uint cur = odd_w ? pr.y : pr.x;
+    \\    const uint lo = (g & 1u) ? cur : (((odd_w ? pr.x : words[(w_idx + 15u) & 15u]) << 16u) | (cur >> 16u));
+    \\    p[0] = smat_rg_pair(lo, 14u, 12u, ctx, cb_k, false, fold);
+    \\    p[1] = smat_rg_pair(lo, 10u, 8u, ctx, cb_k, false, fold);
+    \\    p[2] = smat_rg_pair(lo, 6u, 4u, ctx, cb_k, false, fold);
+    \\    p[3] = smat_rg_pair(lo, 2u, 0u, ctx, cb_k, false, fold);
+    \\  } else if (((rmask & (1u << 24u)) != 0u) && N == 64u) {
+    \\    const uint even = g & ~1u;
+    \\    const uint2 pr = *(const device uint2 *)(words + even);
+    \\    const bool odd = (g & 1u) != 0u;
+    \\    const uint cur = odd ? pr.y : pr.x;
+    \\    const uint prev = odd ? pr.x : words[(g + 31u) & 31u];
+    \\    const uint hi = (cur >> 16u) | (prev << 16u);
+    \\    p[0] = smat_rg_pair(hi, 12u, 8u, ctx, cb_k, false, fold);
+    \\    p[1] = smat_rg_pair(hi, 4u, 0u, ctx, cb_k, false, fold);
+    \\    p[2] = smat_rg_pair(cur, 12u, 8u, ctx, cb_k, false, fold);
+    \\    p[3] = smat_rg_pair(cur, 4u, 0u, ctx, cb_k, false, fold);
+    \\  } else if (((rmask & (1u << 26u)) != 0u) && N == 80u) {
+    \\    const uint end = 40u * g + 40u;
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last - 1u;
+    \\    const uint even = prev & ~1u;
+    \\    const bool odd = (prev & 1u) != 0u;
+    \\    const uint2 pr = *(const device uint2 *)(words + even);
+    \\    const uint c = odd ? pr.x : words[prev == 0u ? 39u : prev - 1u];
+    \\    const uint b = odd ? pr.y : pr.x;
+    \\    const uint a = odd ? words[last] : pr.y;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const ulong bits = as_type<ulong>(uint2(smat_rg_funnel(a, b, s), smat_rg_funnel(b, c, s)));
+    \\    p[0] = smat_rg_pairh(uint2(uint(bits >> 35u), uint(bits >> 30u)), ctx, cb_k, false, fold);
+    \\    p[1] = smat_rg_pairh(uint2(uint(bits >> 25u), uint(bits >> 20u)), ctx, cb_k, false, fold);
+    \\    p[2] = smat_rg_pairh(uint2(uint(bits >> 15u), uint(bits >> 10u)), ctx, cb_k, false, fold);
+    \\    p[3] = smat_rg_pairh(uint2(uint(bits >> 5u), uint(bits)), ctx, cb_k, false, fold);
+    \\  } else if (((rmask & (1u << 27u)) != 0u) && N == 96u) {
+    \\    const uint end = 48u * g + 48u;
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last - 1u;
+    \\    uint w0, w1;
+    \\    if ((g & 1u) != 0u) {
+    \\      if ((prev & 1u) == 0u) {
+    \\        const uint2 pr = *(const device uint2 *)(words + prev);
+    \\        w1 = pr.x; w0 = pr.y;
+    \\      } else {
+    \\        w1 = words[prev]; w0 = words[last];
+    \\      }
+    \\    } else {
+    \\      const uint even = prev & ~1u;
+    \\      const bool odd = (prev & 1u) != 0u;
+    \\      const uint2 pr = *(const device uint2 *)(words + even);
+    \\      const uint c = odd ? pr.x : words[prev == 0u ? 47u : prev - 1u];
+    \\      const uint b = odd ? pr.y : pr.x;
+    \\      const uint a = odd ? words[last] : pr.y;
+    \\      w0 = (b << 16u) | (a >> 16u);
+    \\      w1 = (c << 16u) | (b >> 16u);
+    \\    }
+    \\    const ulong bits = as_type<ulong>(uint2(w0, w1));
+    \\    p[0] = smat_rg_pairh(uint2(w1 >> 10u, w1 >> 4u), ctx, cb_k, false, fold);
+    \\    p[1] = smat_rg_pairh(uint2(uint(bits >> 30u), uint(bits >> 24u)), ctx, cb_k, false, fold);
+    \\    p[2] = smat_rg_pairh(uint2(uint(bits >> 18u), w0 >> 12u), ctx, cb_k, false, fold);
+    \\    p[3] = smat_rg_pair(w0, 6u, 0u, ctx, cb_k, false, fold);
+    \\  } else if (((rmask & (1u << 29u)) != 0u) && N == 128u) {
+    \\    const uint wbase = g << 1u;
+    \\    const uint4 v = *(const device uint4 *)(words + (wbase & ~3u));
+    \\    const bool odd = (g & 1u) != 0u;
+    \\    const uint w1 = odd ? v.z : v.x;
+    \\    const uint w0 = odd ? v.w : v.y;
+    \\    const uint prev = odd ? v.y : words[(wbase + 63u) & 63u];
+    \\    p[0] = smat_rg_pairh(uint2((prev << 8u) | (w1 >> 24u), w1 >> 16u), ctx, cb_k, false, fold);
+    \\    p[1] = smat_rg_pair(w1, 8u, 0u, ctx, cb_k, false, fold);
+    \\    p[2] = smat_rg_pairh(uint2((w1 << 8u) | (w0 >> 24u), w0 >> 16u), ctx, cb_k, false, fold);
+    \\    p[3] = smat_rg_pair(w0, 8u, 0u, ctx, cb_k, false, fold);
+    \\  } else if (exl3_end(N, 3u) - exl3_end(N, 0u) > 32u - ctx.width || N / 2u - exl3_end(N, 4u) > 32u - ctx.width) {
+    \\    const uint W = N / 2u;
+    \\    const uint end = W * g + W;
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\    const uint third = prev == 0u ? W - 1u : prev - 1u;
+    \\    const uint s = (0u - end) & 31u;
+    \\    const uint a = words[last], b = words[prev], c = words[third];
+    \\    const uint w0 = smat_rg_funnel(a, b, s);
+    \\    const uint w1 = smat_rg_funnel(b, c, s);
+    \\    if (exl3_lane_sh(N, 0u) + ctx.width <= 64u) {
+    \\      const ulong bits = as_type<ulong>(uint2(w0, w1));
+    \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
+    \\        p[j] = smat_rg_pairh(uint2(uint(bits >> exl3_lane_sh(N, 2u * j)), uint(bits >> exl3_lane_sh(N, 2u * j + 1u))), ctx, cb_k, false, fold);
+    \\      }
+    \\    } else {
+    \\      const uint low = W & (0u - W);
+    \\      const bool need4 = exl3_lane_sh(N, 0u) + ctx.width > 64u + (low < 32u ? low : 32u);
+    \\      const uint w2 = need4 ? smat_rg_funnel(c, words[third == 0u ? W - 1u : third - 1u], s) : (c >> s);
+    \\      const ulong b0 = as_type<ulong>(uint2(w0, w1));
+    \\      const ulong b1 = as_type<ulong>(uint2(w1, w2));
+    \\      SMAT_UNROLL for (uint j = 0u; j < 4u; j++) {
+    \\        const uint sh0 = exl3_lane_sh(N, 2u * j);
+    \\        const uint sh1 = exl3_lane_sh(N, 2u * j + 1u);
+    \\        const uint c0 = sh0 <= 64u - ctx.width ? uint(b0 >> sh0) : uint(b1 >> (sh0 - 32u));
+    \\        const uint c1 = sh1 <= 64u - ctx.width ? uint(b0 >> sh1) : uint(b1 >> (sh1 - 32u));
+    \\        p[j] = smat_rg_pairh(uint2(c0, c1), ctx, cb_k, false, fold);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    const uint W = N / 2u;
+    \\    const uint L = smat_rg_split(N, 32u - ctx.width);
+    \\    const uint lo = uint(exl3_window(words, W * g + exl3_end(N, L), W, false));
+    \\    const uint hi = (L < 7u) ? uint(exl3_window(words, W * g + W, W, false)) : 0u;
+    \\    const uint E = exl3_end(N, L);
+    \\    p[0] = smat_rg_pair(lo, E - exl3_end(N, 0u), E - exl3_end(N, 1u), ctx, cb_k, false, fold);
+    \\    p[1] = smat_rg_pair(lo, E - exl3_end(N, 2u), E - exl3_end(N, 3u), ctx, cb_k, false, fold);
+    \\    if (L >= 5u) p[2] = smat_rg_pair(lo, E - exl3_end(N, 4u), E - exl3_end(N, 5u), ctx, cb_k, false, fold);
+    \\    else p[2] = smat_rg_pair(hi, W - exl3_end(N, 4u), W - exl3_end(N, 5u), ctx, cb_k, false, fold);
+    \\    if (L == 7u) p[3] = smat_rg_pair(lo, E - exl3_end(N, 6u), 0u, ctx, cb_k, false, fold);
+    \\    else p[3] = smat_rg_pair(hi, W - exl3_end(N, 6u), 0u, ctx, cb_k, false, fold);
+    \\  }
+    \\}
+    \\
+;
+
+/// Unified single-launch mixed-rate `simdgroup_matrix` prefill GEMM (`GEMM_SIMDMAT_RG`):
+/// reads each expert's rate and flat-trellis offset from `meta`, stages K=64 double-buffered
+/// in 9 KiB padded TG SRAM (`XS_STRIDE = 72`), uses direct `b.thread_elements()` loads and
+/// TG-reused coalesced 16B stores (`YS_STRIDE = 136`), supports `WIN=16`/`32`, `grid_yx`
+/// (`WIN >= 65536`), and `.pack`/`.tile_major` (`TILE_MAJOR`).
+pub const GEMM_SIMDMAT_RG_SOURCE: [:0]const u8 =
+    \\const bool grid_yx = (WIN >= 65536);
+    \\const uint max_win = uint(WIN & 65535);
+    \\const uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const ushort lane = ushort(thread_index_in_simdgroup);
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint IT = uint(IDIM) / TILE;
+    \\constexpr uint OT = uint(ODIM) / TILE;
+    \\const uint start = wstarts[win];
+    \\const uint n = wnlive[win];
+    \\if (n == 0u || n > max_win) return;
+    \\const uint col_tg = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 128u;
+    \\const uint col0 = col_tg + sg * 32u;
+    \\const ushort qid = lane >> 2;
+    \\const ushort fm = (qid & 4) + ((lane >> 1) & 3);
+    \\const ushort fn = (qid & 2) * 2 + (lane & 1) * 2;
+    \\const uint g = uint(fm) * 4u + uint(fn >> 1);
+    \\constexpr uint XS_STRIDE = 72u;
+    \\constexpr uint XS_PLANE = 32u * XS_STRIDE;
+    \\constexpr uint YS_STRIDE = 136u;
+    \\alignas(16) threadgroup half smem[2u * XS_PLANE];
+    \\const uint tid = sg * 32u + uint(lane);
+    \\const uint xr0 = tid >> 3u;
+    \\const uint xc8 = (tid & 7u) * 8u;
+    \\const uint txr = tid >> 2u;
+    \\const uint txc = (tid & 3u) * 4u;
+    \\const uint yr0 = tid >> 4u;
+    \\const uint yc = (tid & 15u) * 8u;
+    \\const uint rmask = as_type<uint>(RATE_MASK);
+    \\#define SMAT_RG_MMA_P(MB_R, T_IDX, P_ARR) do { \
+    \\  simdgroup_matrix<half, 8, 8> a[2][2]; \
+    \\  SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
+    \\    a[j >> 1u][j & 1u].thread_elements()[0] = (P_ARR)[j].x; \
+    \\    a[j >> 1u][j & 1u].thread_elements()[1] = (P_ARR)[j].y; \
+    \\  } \
+    \\  SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
+    \\    SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) { \
+    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
+    \\        simdgroup_multiply_accumulate(acc[2u * (T_IDX) + nb][mb], a[nb][kb], b[kb][mb], acc[2u * (T_IDX) + nb][mb]); \
+    \\      } \
+    \\    } \
+    \\  } \
+    \\} while (0)
+    \\#define SMAT_RG_LOAD_B(MB_R, XSP, K_LOC) do { \
+    \\  SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
+    \\    const threadgroup half *r0 = (XSP) + (mb * 8u + uint(fn)) * XS_STRIDE + (K_LOC) + uint(fm); \
+    \\    const threadgroup half *r1 = r0 + XS_STRIDE; \
+    \\    b[0][mb].thread_elements()[0] = r0[0]; \
+    \\    b[0][mb].thread_elements()[1] = r1[0]; \
+    \\    b[1][mb].thread_elements()[0] = r0[8]; \
+    \\    b[1][mb].thread_elements()[1] = r1[8]; \
+    \\  } \
+    \\} while (0)
+    \\#define SMAT_RG_RUN(MB_R) do { \
+    \\  const size_t x_off0 = (size_t)(run0 + min(xr0, nlive - 1u)) * (size_t)(IDIM) + xc8; \
+    \\  const size_t x_off1 = (size_t)(run0 + min(xr0 + 16u, nlive - 1u)) * (size_t)(IDIM) + xc8; \
+    \\  simdgroup_matrix<float, 8, 8> acc[4][(MB_R)]; \
+    \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
+    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
+    \\  } \
+    \\  uint buf = 0u; \
+    \\  const uint it_main = IT & ~3u; \
+    \\  for (uint tk0 = 0u; tk0 < it_main; tk0 += 4u) { \
+    \\    threadgroup half *xsp = smem + buf * XS_PLANE; \
+    \\    const size_t kbase = (size_t)tk0 * TILE; \
+    \\    if constexpr ((MB_R) == 1u) { \
+    \\      if (xr0 < 8u) *(threadgroup ulong2 *)(xsp + xr0 * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off0 + kbase); \
+    \\    } else if constexpr ((MB_R) == 2u) { \
+    \\      *(threadgroup ulong2 *)(xsp + xr0 * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off0 + kbase); \
+    \\    } else if constexpr ((MB_R) == 3u) { \
+    \\      *(threadgroup ulong2 *)(xsp + xr0 * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off0 + kbase); \
+    \\      if (xr0 < 8u) *(threadgroup ulong2 *)(xsp + (xr0 + 16u) * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off1 + kbase); \
+    \\    } else { \
+    \\      *(threadgroup ulong2 *)(xsp + xr0 * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off0 + kbase); \
+    \\      *(threadgroup ulong2 *)(xsp + (xr0 + 16u) * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off1 + kbase); \
+    \\    } \
+    \\    const device uint *words0 = tiles + (size_t)tk0 * k_stride; \
+    \\    half2 p0_0[4], p0_1[4]; \
+    \\    smat_group_rg_call(rate_n, words0, g, p0_0, rmask, rg_ctx, CB_KIND, IS_PAIR1, FOLD_OUT); \
+    \\    smat_group_rg_call(rate_n, words0 + packed_w, g, p0_1, rmask, rg_ctx, CB_KIND, IS_PAIR1, FOLD_OUT); \
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\    { \
+    \\      simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
+    \\      SMAT_RG_LOAD_B(MB_R, xsp, 0u); \
+    \\      SMAT_RG_MMA_P(MB_R, 0u, p0_0); \
+    \\      SMAT_RG_MMA_P(MB_R, 1u, p0_1); \
+    \\    } \
+    \\    for (uint u = 1u; u < 4u; u++) { \
+    \\      simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
+    \\      SMAT_RG_LOAD_B(MB_R, xsp, u * TILE); \
+    \\      const device uint *wu = tiles + (size_t)(tk0 + u) * k_stride; \
+    \\      SMAT_UNROLL for (uint t = 0u; t < 2u; t++) { \
+    \\        half2 p[4]; \
+    \\        smat_group_rg_call(rate_n, wu + t * packed_w, g, p, rmask, rg_ctx, CB_KIND, IS_PAIR1, FOLD_OUT); \
+    \\        SMAT_RG_MMA_P(MB_R, t, p); \
+    \\      } \
+    \\    } \
+    \\    buf ^= 1u; \
+    \\  } \
+    \\  if (it_main < IT) { \
+    \\    const bool tx_active = txr < ((MB_R) * 8u); \
+    \\    const size_t tx_off = (size_t)(run0 + min(txr, nlive - 1u)) * (size_t)(IDIM) + txc; \
+    \\    for (uint tk = it_main; tk < IT; tk++) { \
+    \\      threadgroup half *xsp = smem + buf * XS_PLANE; \
+    \\      if (tx_active) *(threadgroup half4 *)(xsp + txr * XS_STRIDE + txc) = *(const device half4 *)(x + tx_off + (size_t)tk * TILE); \
+    \\      const device uint *words = tiles + (size_t)tk * k_stride; \
+    \\      half2 p0[4], p1[4]; \
+    \\      smat_group_rg_call(rate_n, words, g, p0, rmask, rg_ctx, CB_KIND, IS_PAIR1, FOLD_OUT); \
+    \\      smat_group_rg_call(rate_n, words + packed_w, g, p1, rmask, rg_ctx, CB_KIND, IS_PAIR1, FOLD_OUT); \
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\      simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
+    \\      SMAT_RG_LOAD_B(MB_R, xsp, 0u); \
+    \\      SMAT_RG_MMA_P(MB_R, 0u, p0); \
+    \\      SMAT_RG_MMA_P(MB_R, 1u, p1); \
+    \\      buf ^= 1u; \
+    \\    } \
+    \\  } \
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
+    \\    const uint c = sg * 32u + nb * 8u + uint(fm); \
+    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
+    \\      const uint r = mb * 8u + uint(fn); \
+    \\      smem[r * YS_STRIDE + c] = half(exl3_out_rg_call(acc[nb][mb].thread_elements()[0], CB_KIND, IS_PAIR1, FOLD_OUT)); \
+    \\      smem[(r + 1u) * YS_STRIDE + c] = half(exl3_out_rg_call(acc[nb][mb].thread_elements()[1], CB_KIND, IS_PAIR1, FOLD_OUT)); \
+    \\    } \
+    \\  } \
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\  SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
+    \\    const uint rr = mb * 8u + yr0; \
+    \\    if (rr < nlive) { \
+    \\      *(device ulong2 *)(y + (size_t)(run0 + rr) * (size_t)(ODIM) + col_tg + yc) = \
+    \\          *(const threadgroup ulong2 *)(smem + rr * YS_STRIDE + yc); \
+    \\    } \
+    \\  } \
+    \\} while (0)
+    \\uint row = start;
+    \\const uint end = start + n;
+    \\while (row < end) {
+    \\if (row > start) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const uint run0 = row;
+    \\const uint eid = uint(eids[row]);
+    \\uint run_end = row + 1u;
+    \\while (run_end < end && uint(eids[run_end]) == eid) run_end++;
+    \\const uint nlive = run_end - row;
+    \\const uint rate_n = meta[eid * 8u + uint(PROJ)];
+    \\const uint packed_w = rate_n >> 1u;
+    \\const exl3_rg_ctx rg_ctx = exl3_rg_make_ctx(rate_n, CB_KIND, as_type<uint>(WIN_MASK), TABLE_ID, IS_PAIR1);
+    \\const device uint *base_e = (const device uint *)trellis + (size_t)meta[eid * 8u + 4u + uint(PROJ)];
+    \\const device uint *tiles = TILE_MAJOR
+    \\    ? (base_e + (size_t)(col0 / (2u * TILE)) * (size_t)IT * 2u * (size_t)packed_w)
+    \\    : (base_e + (size_t)(col0 / TILE) * (size_t)packed_w);
+    \\const size_t k_stride = TILE_MAJOR ? (2u * (size_t)packed_w) : ((size_t)OT * (size_t)packed_w);
+    \\if (max_win <= 16u) {
+    \\  if (nlive <= 8u) { SMAT_RG_RUN(1u); } else { SMAT_RG_RUN(2u); }
+    \\} else {
+    \\  switch ((nlive - 1u) >> 3u) {
+    \\    case 0u: SMAT_RG_RUN(1u); break;
+    \\    case 1u: SMAT_RG_RUN(2u); break;
+    \\    case 2u: SMAT_RG_RUN(3u); break;
+    \\    default: SMAT_RG_RUN(4u); break;
+    \\  }
+    \\}
+    \\row = run_end;
+    \\}
+    \\#undef SMAT_RG_RUN
+    \\#undef SMAT_RG_LOAD_B
+    \\#undef SMAT_RG_MMA_P
+;
+
 /// Groups read directly by `MID_PLANES_*` and `PREFILL_REDUCE_PLANES_SOURCE` (comptime-checked against `rate_groups.DIRECT_PLANES`).
 pub const DIRECT_PLANES: usize = 6;
 
@@ -994,7 +1479,7 @@ pub const GROUP_WINDOW_SOURCE: [:0]const u8 =
     \\}
     \\if (tg != 0u) return;
     \\const uint C = (n + uint(WIN) - 1u) / uint(WIN);
-    \\const uint capacity = groups * C + experts;
+    \\const uint capacity = (groups == 0u ? 1u : groups) * C + experts;
     \\threadgroup uint counts[MAX_EXPERTS];
     \\for (uint i = tid; i < capacity; i += experts) { starts[i] = 0u; nlives[i] = 0u; }
     \\uint lo = 0u, hi = n;
@@ -1005,9 +1490,15 @@ pub const GROUP_WINDOW_SOURCE: [:0]const u8 =
     \\const uint length = lo - first;
     \\counts[tid] = (length + uint(WIN) - 1u) / uint(WIN);
     \\threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-    \\const uint group_first = tid - meta[tid * 8u + 7u];
-    \\uint offset = meta[tid * 8u + 3u] * C + group_first;
-    \\for (uint e = group_first; e < tid; e++) offset += counts[e];
+    \\uint offset;
+    \\if (groups == 0u) {
+    \\  offset = 0u;
+    \\  for (uint e = 0u; e < tid; e++) offset += counts[e];
+    \\} else {
+    \\  const uint group_first = tid - meta[tid * 8u + 7u];
+    \\  offset = meta[tid * 8u + 3u] * C + group_first;
+    \\  for (uint e = group_first; e < tid; e++) offset += counts[e];
+    \\}
     \\for (uint i = 0u; i < counts[tid]; i++) {
     \\  starts[offset + i] = first + i * uint(WIN);
     \\  nlives[offset + i] = min(uint(WIN), length - i * uint(WIN));
@@ -1052,7 +1543,7 @@ pub const SORT_SCAN_SOURCE: [:0]const u8 =
     \\const uint win = params[4];
     \\const uint stride = experts + 1u;
     \\const uint C = (n + win - 1u) / win;
-    \\const uint capacity = groups * C + experts;
+    \\const uint capacity = (groups == 0u ? 1u : groups) * C + experts;
     \\for (uint i = tid; i < capacity; i += 512u) { starts[i] = 0u; nlives[i] = 0u; }
     \\uint tot = 0u;
     \\if (tid < experts) {
@@ -1091,7 +1582,7 @@ pub const SORT_SCAN_SOURCE: [:0]const u8 =
     \\if (tid < experts) {
     \\  for (uint b = 0u; b < nblocks; b++) offsets[b * stride + tid] += first;
     \\  const uint group_first = tid - meta[tid * 8u + 7u];
-    \\  const uint woff = meta[tid * 8u + 3u] * C + group_first + (wprefix[tid] - wprefix[group_first]);
+    \\  const uint woff = (groups == 0u) ? wprefix[tid] : (meta[tid * 8u + 3u] * C + group_first + (wprefix[tid] - wprefix[group_first]));
     \\  for (uint i = 0u; i < my_wc; i++) {
     \\    starts[woff + i] = first + i * win;
     \\    nlives[woff + i] = min(win, my_len - i * win);

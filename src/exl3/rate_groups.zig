@@ -2278,6 +2278,7 @@ const GroupWindows = struct {
     local: mlx.mlx_array,
     per_all: c_int,
     n: c_int,
+    compact: bool = false,
     sparse_verify: bool = false,
     moe_i8_schedule: ?policy.MoeI8Schedule = null,
 
@@ -2302,6 +2303,10 @@ pub const SortedWindows = struct {
 /// Counting-sorts `slots` by expert id and builds `(sorted, order_i, starts, nlives, inverse, local)` in 3
 /// dispatches when `slots` is u32 and `rb.experts <= PREFILL_MAX_EXPERTS`, else falls back to `argsort + groupWindows`.
 pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array, n: c_int, win: c_int) !SortedWindows {
+    return sortAndWindowsCompact(s, rb, slots, n, win, false);
+}
+
+fn sortAndWindowsCompact(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array, n: c_int, win: c_int, compact: bool) !SortedWindows {
     if (win <= 0) return error.BadExl3Shape;
     const scope = host_side.enter(s);
     defer scope.end();
@@ -2315,7 +2320,7 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
         var sorted = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(sorted);
         try mlx.check(mlx.mlx_take_axis(&sorted, slots, order, 0, s));
-        const w = try groupWindows(s, rb, sorted, order_i, n, win);
+        const w = try groupWindowsCompact(s, rb, sorted, order_i, n, win, compact);
         return .{ .sorted = sorted, .order_i = order_i, .w = w };
     }
     const experts: c_int = @intCast(rb.experts);
@@ -2323,10 +2328,11 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
     const nblocks: c_int = @min(64, @max(1, @divTrunc(n + 1023, 1024)));
     const chunk: c_int = @divTrunc(n + nblocks - 1, nblocks);
     const per_all = @divTrunc(n + win - 1, win);
-    const capacity = @as(c_int, @intCast(rb.count)) * per_all + experts;
+    const seg_groups: c_int = if (compact) 1 else @intCast(rb.count);
+    const capacity = seg_groups * per_all + experts;
 
     const p1 = [4]u32{ @intCast(n), @intCast(experts), @intCast(nblocks), @intCast(chunk) };
-    const p2 = [5]u32{ @intCast(n), @intCast(experts), @intCast(nblocks), @intCast(rb.count), @intCast(win) };
+    const p2 = [5]u32{ @intCast(n), @intCast(experts), @intCast(nblocks), if (compact) 0 else @intCast(rb.count), @intCast(win) };
     const p1_arr = try host_side.made(mlx.mlx_array_new_data(&p1, &.{4}, 1, .uint32));
     defer _ = mlx.mlx_array_free(p1_arr);
     const p2_arr = try host_side.made(mlx.mlx_array_new_data(&p2, &.{5}, 1, .uint32));
@@ -2371,7 +2377,7 @@ pub fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array
     var out: SortedWindows = .{
         .sorted = .{ .ctx = null },
         .order_i = .{ .ctx = null },
-        .w = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n },
+        .w = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n, .compact = compact },
     };
     errdefer out.deinit();
     out.w.starts = try getOut(ov2, 1);
@@ -2420,9 +2426,14 @@ pub fn groupWindowGrid(n: c_int, e: c_int) c_int {
 }
 
 pub fn groupWindows(s: mlx.mlx_stream, rb: *const Ragged, sorted: mlx.mlx_array, order: mlx.mlx_array, n: c_int, win: c_int) !GroupWindows {
+    return groupWindowsCompact(s, rb, sorted, order, n, win, false);
+}
+
+fn groupWindowsCompact(s: mlx.mlx_stream, rb: *const Ragged, sorted: mlx.mlx_array, order: mlx.mlx_array, n: c_int, win: c_int, compact: bool) !GroupWindows {
     if (rb.experts > PREFILL_MAX_EXPERTS) return error.Exl3RaggedPrefillExperts;
     const per_all = @divTrunc(n + win - 1, win);
-    const capacity = @as(c_int, @intCast(rb.count)) * per_all + @as(c_int, @intCast(rb.experts));
+    const seg_groups: c_int = if (compact) 1 else @intCast(rb.count);
+    const capacity = seg_groups * per_all + @as(c_int, @intCast(rb.experts));
     const e: c_int = @intCast(rb.experts);
     const cfg_key: GroupWindowKey = .{ .n = n, .capacity = capacity, .e = e, .win = win };
     const cfg = group_window_cfgs.get(cfg_key) orelse blk: {
@@ -2438,13 +2449,13 @@ pub fn groupWindows(s: mlx.mlx_stream, rb: *const Ragged, sorted: mlx.mlx_array,
         group_window_cfgs.put(cfg_key, c);
         break :blk c;
     };
-    const nn = [2]u32{ @intCast(n), @intCast(rb.count) };
+    const nn = [2]u32{ @intCast(n), if (compact) 0 else @intCast(rb.count) };
     const count = try host_side.made(mlx.mlx_array_new_data(&nn, &.{2}, 1, .uint32));
     defer _ = mlx.mlx_array_free(count);
     const kernel = try kernels.getNamedKernel(&group_window_kernel, "sushi_exl3_rg_windows", &.{ "eids", "order", "count", "meta" }, &.{ "starts", "nlives", "inverse", "local" }, rg_kernels.GROUP_WINDOW_SOURCE, "");
     const ov = try kernels.applyOuts(s, kernel, &.{ sorted, order, count, rb.meta }, cfg, 4);
     defer _ = mlx.mlx_vector_array_free(ov);
-    var out: GroupWindows = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n };
+    var out: GroupWindows = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all, .n = n, .compact = compact };
     errdefer for ([_]mlx.mlx_array{ out.starts, out.nlives, out.inverse, out.local }) |a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
     };
@@ -2638,8 +2649,246 @@ fn gemmPlaneOf(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     return gemmPlaneOn(s, x, rb, pi, g, w, win, null);
 }
 
+/// Test seam: force unified single-launch mixed-rate `GEMM_SIMDMAT_RG` on/off (`null` = auto on non-NAX).
+pub var unified_simdmat_rg_force: ?bool = null;
+
+/// Count of unified `GEMM_SIMDMAT_RG` dispatches executed (test seam).
+pub var unified_simdmat_rg_calls: usize = 0;
+
+const RgCodecParams = struct {
+    cb_kind: c_int,
+    win_mask: u32,
+    table_id: c_int,
+    is_pair1: bool,
+    fold_out: bool,
+};
+
+fn rgCodecParams(dec: exl3.Decode) ?RgCodecParams {
+    if ((dec.window == .w18 or dec.window == .w16_18) and dec.codebook != .pair1) return null;
+    const table_id: c_int = switch (dec.codebook) {
+        .mul1, .mcg, .pair1, .alpha => 0,
+        .spec1 => blk: {
+            const idx = dec.table orelse return null;
+            const dig = codebook_tables.tables[idx].digest;
+            if (std.mem.eql(u8, dig, "37f72431")) break :blk 1;
+            if (std.mem.eql(u8, dig, "a8acacfc")) break :blk 2;
+            return null;
+        },
+        .std1 => blk: {
+            const idx = dec.table orelse return null;
+            const dig = codebook_tables.tables[idx].digest;
+            if (std.mem.eql(u8, dig, "c5dba171")) break :blk 3;
+            return null;
+        },
+    };
+    const cb_kind: c_int = switch (dec.codebook) {
+        .mul1, .pair1 => 0,
+        .mcg => 1,
+        .alpha, .spec1, .std1 => 2,
+    };
+    const win_mask: u32 = if (dec.window == .w16_18) 0x40000 else dec.window.mask();
+    return .{
+        .cb_kind = cb_kind,
+        .win_mask = win_mask,
+        .table_id = table_id,
+        .is_pair1 = dec.codebook == .pair1,
+        .fold_out = !kernels.unfolded_for_test,
+    };
+}
+
+fn rgRateMaskForProj(rb: *const Ragged, pi: usize, is_pair1: bool, win: exl3.Window) ?u32 {
+    var mask: u32 = 0;
+    for (0..rb.count) |g| {
+        const n = rb.rates[g][pi];
+        if (is_pair1) {
+            if (exl3.pair1Pair(.{ .n = n }) == null) return null;
+            if (win == .w18 and n < 44) return null;
+        }
+        const bit = rg_kernels.rateIndex(n) orelse return null;
+        mask |= @as(u32, 1) << bit;
+    }
+    return if (mask != 0) mask else null;
+}
+
+/// Whether non-NAX prefill can serve all rate groups of `rb` in one `GEMM_SIMDMAT_RG` launch per projection.
+pub fn canUseUnifiedSimdmatRg(rb: *const Ragged, dec: exl3.Decode) bool {
+    if (unified_simdmat_rg_force == false) return false;
+    if (kernels.gemmNaxOn()) return false;
+    if (!(kernels.gemm_simdmat_force orelse true)) return false;
+    if (rb.count <= 1 or rb.prefill_only or rb.inter_lo != null) return false;
+    if (rb.hidden <= 0 or rb.inter <= 0 or @rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0) return false;
+    const cp = rgCodecParams(dec) orelse return false;
+    for (0..3) |pi| {
+        if (rgRateMaskForProj(rb, pi, cp.is_pair1, dec.window) == null) return false;
+    }
+    return true;
+}
+
+const GemmSimdmatRgKey = struct {
+    in_dim: c_int,
+    out_dim: c_int,
+    rows: c_int,
+    win: c_int,
+    proj: c_int,
+    cb_kind: c_int,
+    win_mask: u32,
+    table_id: c_int,
+    rate_mask: u32,
+    is_pair1: bool,
+    fold_out: bool,
+    tile_major: bool,
+};
+
+var gemm_simdmat_rg_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var gemm_simdmat_rg_cfgs: kernel_src.CfgCache(GemmSimdmatRgKey, 16) = .{};
+
+fn buildGemmSimdmatRgJitHeader(a: std.mem.Allocator) ![:0]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.appendSlice(a,
+        \\struct exl3_pair_row { uint mult; uint rot; uint mask0; uint mask1; };
+        \\__attribute__((always_inline)) static inline constexpr exl3_pair_row exl3_pair_row_at(uint n) {
+        \\  switch (n) {
+        \\
+    );
+    var rn: u32 = exl3.Rate.min_n;
+    while (rn <= exl3.Rate.max_n) : (rn += 2) {
+        const p = exl3.pair1Pair(.{ .n = rn }) orelse continue;
+        try out.print(a, "    case {d}u: return {{0x{X}u, {d}u, 0x{X}u, 0x{X}u}};\n", .{ rn, p.mult, p.rot, p.mask0, p.mask1 });
+    }
+    try out.appendSlice(a, "  }\n  return {0u, 0u, 0u, 0u};\n}\n");
+
+    const alpha = exl3.Codebook.alpha.hashMask().?;
+    try out.print(a,
+        \\struct exl3_hash_row {{ uint mult; uint mask; }};
+        \\__attribute__((always_inline)) static inline exl3_hash_row exl3_hash_row_at(int tid, uint n) {{
+        \\  if (tid == 0) return {{0x{X}u, 0x{X}u}};
+        \\
+    , .{ alpha.mult, alpha.mask });
+    for ([_]struct { id: u32, name: []const u8 }{
+        .{ .id = 1, .name = "spec1-w15" },
+        .{ .id = 2, .name = "spec1-w16" },
+        .{ .id = 3, .name = "std1" },
+    }) |tn| {
+        const tbl = codebook_tables.lookup(tn.name).?;
+        try out.print(a, "  if (tid == {d}) {{\n    switch (n) {{\n", .{tn.id});
+        for (tbl.rows, 0..) |r, i| {
+            try out.print(a, "      case {d}u: return {{0x{X}u, 0x{X}u}};\n", .{ tbl.rateOf(i).n, r[0], r[1] });
+        }
+        try out.appendSlice(a, "      default: return {0u, 0u};\n    }\n  }\n");
+    }
+    try out.appendSlice(a,
+        \\  return {0u, 0u};
+        \\}
+        \\static inline constexpr uint exl3_end(uint N, uint j) { return ((j + 1u) * N) >> 4u; }
+        \\static inline constexpr uint exl3_lane_sh(uint N, uint j) { return N / 2u - exl3_end(N, j); }
+        \\static inline constexpr uint exl3_mask_width(uint m) {
+        \\  return m > 0xffffu ? 18u : m > 0x7fffu ? 16u : m > 0x3fffu ? 15u : m > 0x1fffu ? 14u : m > 0x0fffu ? 13u : m > 0x07ffu ? 12u : m > 0x03ffu ? 11u : m > 0x01ffu ? 10u : m > 0x00ffu ? 9u : 8u;
+        \\}
+        \\static inline constexpr uint exl3_win_mask_n(uint wm, uint N) {
+        \\  return wm == 0x40000u ? (N >= 48u ? 0x3ffffu : 0xffffu) : wm;
+        \\}
+        \\__attribute__((always_inline)) static inline ulong exl3_window(const device uint *words, uint end, uint nwords, bool full) {
+        \\  const uint last = (end - 1u) >> 5u;
+        \\  const uint prev = last == 0u ? nwords - 1u : last - 1u;
+        \\  const uint s = (0u - end) & 31u;
+        \\  ulong bits = (((ulong)words[prev] << 32u) | (ulong)words[last]) >> s;
+        \\  if (full) bits |= ((ulong)words[prev == 0u ? nwords - 1u : prev - 1u] << 32u) << (32u - s);
+        \\  return bits;
+        \\}
+        \\
+    );
+    try out.appendSlice(a, rg_kernels.SMAT_GROUP_RG_COMMON);
+    return out.toOwnedSliceSentinel(a, 0);
+}
+
+fn getGemmSimdmatRgKernel() !mlx.mlx_fast_metal_kernel {
+    if (gemm_simdmat_rg_kernel) |k| return k;
+    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer arena.deinit();
+    const head = try buildGemmSimdmatRgJitHeader(arena.allocator());
+    return kernels.getNamedKernel(
+        &gemm_simdmat_rg_kernel,
+        "sushi_exl3_gemm_simdmat_rg",
+        &.{ "x", "trellis", "eids", "wstarts", "wnlive", "meta" },
+        &.{"y"},
+        rg_kernels.GEMM_SIMDMAT_RG_SOURCE,
+        head,
+    );
+}
+
+fn unifiedSimdmatRgGemm(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    rb: *const Ragged,
+    pi: usize,
+    sorted: mlx.mlx_array,
+    w: *const GroupWindows,
+    win: c_int,
+) !mlx.mlx_array {
+    const dec = kernels.activeDecode();
+    const cp = rgCodecParams(dec) orelse return error.BadExl3Shape;
+    const rate_mask = rgRateMaskForProj(rb, pi, cp.is_pair1, dec.window) orelse return error.BadExl3Shape;
+    const xsh = mlx.getShape(x);
+    if (xsh.len != 2 or mlx.mlx_array_dtype(x) != .float16) return error.BadExl3Shape;
+    const rows = xsh[0];
+    const in_dim = xsh[1];
+    const out_dim: c_int = if (pi == 2) rb.hidden else rb.inter;
+    if (rows <= 0 or in_dim <= 0 or out_dim <= 0 or @rem(out_dim, 128) != 0) return error.BadExl3Shape;
+    const nwin = w.dispatchLen(rb.experts);
+    if (nwin <= 0) return error.BadExl3Shape;
+    const grid_yx = kernels.gemmGridYx(in_dim, out_dim, nwin, win);
+    const eff_win: c_int = if (grid_yx) win + 65536 else win;
+    const key: GemmSimdmatRgKey = .{
+        .in_dim = in_dim,
+        .out_dim = out_dim,
+        .rows = rows,
+        .win = eff_win,
+        .proj = @intCast(pi),
+        .cb_kind = cp.cb_kind,
+        .win_mask = cp.win_mask,
+        .table_id = cp.table_id,
+        .rate_mask = rate_mask,
+        .is_pair1 = cp.is_pair1,
+        .fold_out = cp.fold_out,
+        .tile_major = rb.tile_major,
+    };
+    const cfg = gemm_simdmat_rg_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ rows, out_dim }, 2, .float16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", out_dim));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WIN", eff_win));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "PROJ", @intCast(pi)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "CB_KIND", cp.cb_kind));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "WIN_MASK", @bitCast(cp.win_mask)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TABLE_ID", cp.table_id));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "RATE_MASK", @bitCast(rate_mask)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(c, "IS_PAIR1", cp.is_pair1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(c, "FOLD_OUT", cp.fold_out));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(c, "TILE_MAJOR", rb.tile_major));
+        gemm_simdmat_rg_cfgs.put(key, c);
+        break :blk c;
+    };
+    if (grid_yx) {
+        const gx = std.math.mul(c_int, 128, nwin) catch return error.BadExl3Shape;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, @divExact(out_dim, 128), 1));
+    } else {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim, nwin, 1));
+    }
+    const k = try getGemmSimdmatRgKernel();
+    const ov = try kernels.applyOuts(s, k, &.{ x, rb.trellis[pi], sorted, w.starts, w.nlives, rb.meta }, cfg, 1);
+    defer _ = mlx.mlx_vector_array_free(ov);
+    unified_simdmat_rg_calls += 1;
+    kernels.gemm_simdmat_engaged = true;
+    return getOut(ov, 0);
+}
+
 /// `gemmPlaneOf`, its rows written over `into` where one is given (the plane the groups before wrote).
 fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: usize, w: *const GroupWindows, win: c_int, into: ?mlx.mlx_array) !mlx.mlx_array {
+    std.debug.assert(!w.compact);
     const policy_dec = kernels.activeDecode();
     kernels.setDecodeParams(policy_dec.effectiveForRate(.{ .n = rb.rates[g][pi] }));
     defer kernels.setDecodeParams(policy_dec);
@@ -2730,13 +2979,20 @@ fn gemmPlaneOn(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, g: u
     };
 }
 
-/// One projection's GEMM, once per group. `keep` takes a handle to each group's plane.
+/// One projection's GEMM, once per group (or one unified mixed-rate `GEMM_SIMDMAT_RG` launch when `w.compact`).
+/// `keep` takes a handle to each group's plane.
 /// When `keep == null`, `kernels.prefillFastOn()`, `rb.count > 1`, and `x` lives on the engine,
 /// all groups write their disjoint rows into a single plane via `gemmPlaneOn` (saving `rb.count - 1`
 /// full planes and letting downstream `mid`/`reduce` read one contiguous plane).
-fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
+fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !GroupPlanes {
     var planes: GroupPlanes = .{};
     errdefer planes.deinit();
+    if (w.compact) {
+        std.debug.assert(keep == null and x == .f16);
+        planes.arr[0] = try unifiedSimdmatRgGemm(s, x.f16, rb, pi, sorted, w, win);
+        planes.made = 1;
+        return planes;
+    }
     if (keep == null and kernels.prefillFastOn() and rb.count > 1 and x.isOurs()) {
         var plane = try gemmPlaneOn(s, x, rb, pi, 0, w, win, .{ .ctx = null });
         errdefer _ = mlx.mlx_array_free(plane);
@@ -2760,9 +3016,13 @@ fn gemmPlanes(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, w: *c
     return planes;
 }
 
-/// `gemmPlanes` combined into one plane. On the engine each group writes its own rows over the first group's plane, so
-/// one plane is held, never a plane a group and a combine of them (`gemmPlaneOn`); the bytes are the combine's.
+/// `gemmPlanes` combined into one plane. On non-NAX with compact windows, `GEMM_SIMDMAT_RG` writes every group in one
+/// launch with zero `combine`; on the engine each group writes its own rows over the first group's plane (`gemmPlaneOn`).
 fn groupedGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int, keep: ?*[max_groups]mlx.mlx_array) !mlx.mlx_array {
+    if (w.compact) {
+        std.debug.assert(keep == null and x == .f16);
+        return unifiedSimdmatRgGemm(s, x.f16, rb, pi, sorted, w, win);
+    }
     if (keep == null and rb.count > 1 and x.isOurs()) {
         // The first group's plane is made as the others write it, so the groups' GEMMs run side by side.
         var plane = try gemmPlaneOn(s, x, rb, pi, 0, w, win, .{ .ctx = null });
@@ -2774,7 +3034,7 @@ fn groupedGemm(s: mlx.mlx_stream, x: PrepAct, rb: *const Ragged, pi: usize, sort
         }
         return plane;
     }
-    var planes = try gemmPlanes(s, x, rb, pi, w, win, keep);
+    var planes = try gemmPlanes(s, x, rb, pi, sorted, w, win, keep);
     defer planes.deinit();
     return combinedPlane(s, &planes, sorted, rb);
 }
@@ -2802,14 +3062,14 @@ const PlaneSource = union(enum) {
     }
 
     /// The gate and up planes of every pool, uncombined. Frees `xg`/`xu` as soon as each GEMM finishes.
-    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, w: *const GroupWindows, win: c_int) !GateUp {
+    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?PrepAct, xu: *?PrepAct, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int) !GateUp {
         switch (self) {
             .filled => |f| {
-                var gate = try gemmPlanes(s, xg.*.?, rb, 0, w, win, if (f.early) |e| &e.gate else null);
+                var gate = try gemmPlanes(s, xg.*.?, rb, 0, sorted, w, win, if (f.early) |e| &e.gate else null);
                 errdefer gate.deinit();
                 xg.*.?.deinit();
                 xg.* = null;
-                const up = try gemmPlanes(s, xu.*.?, rb, 1, w, win, if (f.early) |e| &e.up else null);
+                const up = try gemmPlanes(s, xu.*.?, rb, 1, sorted, w, win, if (f.early) |e| &e.up else null);
                 xu.*.?.deinit();
                 xu.* = null;
                 return .{ .gate = gate, .up = up };
@@ -2902,7 +3162,8 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     logEngaged(.prefill, rb, 0, 0);
     const use_i8 = !force_bf16 and rateGroupsInt8Serves(rb, kernels.activeDecode());
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
-    var sw = try sortAndWindows(s, rb, slots, n, win);
+    const unified_rg = (src == .filled and src.filled.early == null) and !use_i8 and canUseUnifiedSimdmatRg(rb, kernels.activeDecode());
+    var sw = try sortAndWindowsCompact(s, rb, slots, n, win, unified_rg);
     sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
     defer sw.deinit();
@@ -3230,7 +3491,8 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
     const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
-    var sw = try sortAndWindows(s, rb, slots, n, win);
+    const unified_rg = (src == .filled and src.filled.early == null) and !routed_i8 and canUseUnifiedSimdmatRg(rb, routed_dec);
+    var sw = try sortAndWindowsCompact(s, rb, slots, n, win, unified_rg);
     sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
     defer sw.deinit();
@@ -3291,7 +3553,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
         _ = mlx.mlx_array_free(a);
     };
 
-    var planes = try src.gateUp(s, rb, &prep_g, &prep_u, &sw.w, win);
+    var planes = try src.gateUp(s, rb, &prep_g, &prep_u, sw.sorted, &sw.w, win);
     var planes_live = true;
     defer if (planes_live) {
         planes.gate.deinit();
@@ -3329,7 +3591,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     smid.?.deinit();
     smid = null;
     defer _ = mlx.mlx_array_free(sd);
-    var dp = try gemmPlanes(s, mid.?, rb, 2, &sw.w, win, null);
+    var dp = try gemmPlanes(s, mid.?, rb, 2, sw.sorted, &sw.w, win, null);
     mid.?.deinit();
     mid = null;
     defer dp.deinit();

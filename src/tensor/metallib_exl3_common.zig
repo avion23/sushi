@@ -160,6 +160,12 @@ pub const served_scalar_rates = [_]i32{
     112, 128,
 };
 
+comptime {
+    const rg_rates = exl3_mod.rate_groups_kernels.SERVED_RATES;
+    std.debug.assert(rg_rates.len == served_scalar_rates.len);
+    for (rg_rates, served_scalar_rates) |a, b| std.debug.assert(a == @as(u32, @intCast(b)));
+}
+
 pub fn admittedSingleRate(cb: format.Codebook, n: u32) bool {
     if (cb == .pair1) return format.pair1Pair(.{ .n = n }) != null;
     return n >= format.Rate.min_n and n <= format.Rate.max_n and (n & 1) == 0;
@@ -1191,6 +1197,14 @@ pub const hdr_codec_rows_smat: usize = 8;
 
 pub const hdr_codec_rows_smat_cnt: usize = 9;
 
+pub const hdr_rg_codec_smat: usize = 10;
+
+/// Appends the compact hoisted-context `smat_group_rg_call` / `exl3_out_rg_call` helpers on top of
+/// `buildCodecHeader(a, .{ .mixed_rate = true })` (shared verbatim with the MLX-JIT path).
+pub fn buildRgSmatFrags(a: std.mem.Allocator) ![]u8 {
+    return a.dupe(u8, exl3_mod.rate_groups_kernels.SMAT_GROUP_RG_COMMON);
+}
+
 pub const EXL3_FC_DT_HELPERS: []const u8 =
     \\static inline uint exl3_dt_bytes(int dt) { return (dt == SUSHI_DT_F32) ? 4u : 2u; }
     \\static inline float exl3_fc_mul_round(float a, float b, int dt) {
@@ -1254,6 +1268,11 @@ pub fn exl3HeaderFn(a: std.mem.Allocator, arg: usize) ![]const u8 {
         hdr_codec_rows_smat_cnt => {
             const c = try buildCodecHeader(a, .{ .fc_nhw = true });
             return std.mem.concat(a, u8, &.{ c, FC_SMAT_FRAGS, project_rows.ROWS_HELPERS, EXL3_FC_DT_HELPERS, project_rows.COUNTED_STORE });
+        },
+        hdr_rg_codec_smat => {
+            const c = try buildCodecHeader(a, .{ .mixed_rate = true });
+            const f = try buildRgSmatFrags(a);
+            return std.mem.concat(a, u8, &.{ c, f });
         },
         else => unreachable,
     }
