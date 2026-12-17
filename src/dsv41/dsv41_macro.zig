@@ -71,6 +71,22 @@ pub fn macroMoeMaxRows(
     wide_scratch_bytes: u64,
     wide_host_bytes: u64,
 ) usize {
+    const env_val: ?[]const u8 = if (std.c.getenv("SUSHI_DSV41_MACRO_MOE_ROWS")) |v| std.mem.span(v) else null;
+    return macroMoeMaxRowsResolved(sub_max, dim, moe_inter, top_k, act, wide_scratch_bytes, wide_host_bytes, exl3.kernels.gemmNaxOn(), env_val);
+}
+
+/// Resolves the merged MoE row cap; non-NAX caps auto-merging at 4096 rows (simdgroup sweet spot) while NAX stays 8192.
+pub fn macroMoeMaxRowsResolved(
+    sub_max: usize,
+    dim: usize,
+    moe_inter: usize,
+    top_k: usize,
+    act: mlx.mlx_dtype,
+    wide_scratch_bytes: u64,
+    wide_host_bytes: u64,
+    nax: bool,
+    env_override: ?[]const u8,
+) usize {
     if (sub_max == 0 or act != .bfloat16 or !exl3.kernels.prefillFastOn()) return sub_max;
     const per_row = moeMergedBytesPerRow(dim, moe_inter, top_k, 2);
     const host_per_row: u64 = @as(u64, top_k) * 4;
@@ -84,10 +100,11 @@ pub fn macroMoeMaxRows(
     else
         8192;
     const raw_cap = @min(cap_g, cap_h);
+    const auto_cap: usize = if (nax) 8192 else 4096;
     var p2: usize = sub_max;
-    while (p2 * 2 <= raw_cap and p2 * 2 <= 8192) p2 *= 2;
-    if (std.c.getenv("SUSHI_DSV41_MACRO_MOE_ROWS")) |v| {
-        const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return p2;
+    while (p2 * 2 <= raw_cap and p2 * 2 <= auto_cap) p2 *= 2;
+    if (env_override) |sl| {
+        const n = std.fmt.parseInt(usize, sl, 10) catch return p2;
         return std.math.clamp(n, sub_max, @max(sub_max, @min(raw_cap, 8192)));
     }
     return p2;
@@ -1078,8 +1095,11 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
 
 test "dsv41 macro: macroMoeMaxRows bounds against geometry, wide host ring, and bf16" {
     const t = std.testing;
-    // Flash geometry (dim=5120, moe_inter=2048, top_k=6): 2.5 GB scratch + 4 MiB host ring fits 8192 rows.
-    try t.expectEqual(@as(usize, 8192), macroMoeMaxRows(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 4 * 1024 * 1024));
+    // Flash geometry (dim=5120, moe_inter=2048, top_k=6): 2.5 GB scratch + 4 MiB host ring caps at 4096 non-NAX, 8192 NAX.
+    if (std.c.getenv("SUSHI_DSV41_MACRO_MOE_ROWS") == null) {
+        const want: usize = if (exl3.kernels.gemmNaxOn()) 8192 else 4096;
+        try t.expectEqual(want, macroMoeMaxRows(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 4 * 1024 * 1024));
+    }
     // Non-Engram small host ring (64 KiB -> 32 KiB half budget / 24 B/row = 1365 < 4096): disables merge to sub_max.
     try t.expectEqual(@as(usize, 2048), macroMoeMaxRows(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 64 * 1024));
     // 256 KiB host ring -> 128 KiB half budget / 24 B/row = 5461 -> caps merge at 4096 (not 8192).
@@ -1235,4 +1255,13 @@ test "dsv41 macro: macroAvailFor deducts Engram host RAM only from static_ledger
     try t.expectEqual(@as(u64, 2560 * mib), live_bound);
     try t.expect(capSubBatchesForHeadroom(8, spec, ceiling, live_bound) >= 4);
     try t.expectEqual(@as(u64, 0), macroAvailFor(4096 * mib, 256 * mib, 545 * mib));
+}
+
+test "dsv41 macro: macroMoeMaxRowsResolved caps non-NAX at 4096, keeps NAX at 8192, and honors env override" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 4096), macroMoeMaxRowsResolved(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 4 * 1024 * 1024, false, null));
+    try t.expectEqual(@as(usize, 8192), macroMoeMaxRowsResolved(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 4 * 1024 * 1024, true, null));
+    try t.expectEqual(@as(usize, 8192), macroMoeMaxRowsResolved(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 4 * 1024 * 1024, false, "8192"));
+    try t.expectEqual(@as(usize, 2048), macroMoeMaxRowsResolved(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 4 * 1024 * 1024, true, "2048"));
+    try t.expectEqual(@as(usize, 4096), macroMoeMaxRowsResolved(2048, 5120, 2048, 6, .bfloat16, 2_500_000_000, 4 * 1024 * 1024, false, "not-a-num"));
 }
