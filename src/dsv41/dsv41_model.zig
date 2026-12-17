@@ -4334,6 +4334,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
 
     const max_depth = maxSpecDepth(m);
     var depth = @min(p.spec_gate.targetDepth(), max_depth);
+    moe_mod.pollSpecPrefetches(mctx, &p.spec_ring);
     while (p.spec_ring.len >= SpecRing.cap or (depth > 1 and p.spec_ring.len >= depth)) {
         _ = try settleOldest(m, p, true);
         on = eligible and p.spec_gate.canSpec(m.route_spec_rebuilds);
@@ -4391,6 +4392,7 @@ fn passLayerWithAnchor(m: *Model, p: *Pass, li: usize, anchor_pin: ?AnchorPin) !
     while (p.spec_ring.len > depth) {
         _ = try settleOldest(m, p, true);
     }
+    moe_mod.pollSpecPrefetches(m.moeCtx(), &p.spec_ring);
 }
 
 // Retain the actual picks until the head completes without changing dispatch through a tap.

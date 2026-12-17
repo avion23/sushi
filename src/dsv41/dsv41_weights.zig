@@ -1218,6 +1218,8 @@ pub const Unresolved = struct {
     pred_layer: usize = 0,
     pred_bos: BosKind = .all,
     pred_visit: usize = 0,
+    /// True once `pred` has been dispatched or skipped as overtaken.
+    pred_issued: bool = false,
     /// True when `queueOpaque` already submitted `idx` (and `ride`/`pred`) in a committed CB before MoE.
     early_submitted: bool = false,
     kept: exl3.rate_groups.Kept = .{},
