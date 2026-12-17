@@ -5840,3 +5840,373 @@ test "dsv41 attnFused non-NAX JIT: ATTN_FUSED_SOURCE & ATTN_FUSED_FP4_SOURCE mat
     const ref = try sc_mod.hostF32(try mla_mod.attnCore(&jsc, try jsc.astype(sink, .float32), q, keys, band, unp.rows, unp.ids, scale, .float32));
     try expectLe("JIT ATTN_FUSED_SOURCE max_rel", maxRelDiff(jit_bf16, ref), attn_nax_bar);
 }
+
+test "dsv41 attnDecode SIMD: FP32 differential <= 3e-5, TG SRAM < 16KB, FP4/ride/grouped, width invariance (Cooler & JIT)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was);
+    defer kernels.attn_decode_simd_override = null;
+
+    // 1. Structural PSO check on Cooler: all direct-reg SIMD decode/split/dspark kernels stay < 16 KB TG SRAM.
+    {
+        mlx.engine.enabled = true;
+        const s = mlx.engine.stream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+
+        const catalog = @import("../metallib_catalog.zig");
+        const metal = @import("../metal.zig");
+        const stock = @import("../tensor/stock.zig");
+        const dev = try metal.device();
+        const lib = try stock.lib(dev);
+        const checkTgMem = struct {
+            fn run(
+                d: *const metal.Device,
+                l: metal.Library,
+                name: []const u8,
+                ins: []const catalog.RuntimeInput,
+                outs: []const @import("../tensor/metallib_custom.zig").Dtype,
+                targs: []const catalog.RuntimeTarg,
+            ) !void {
+                var res: catalog.Resolved = undefined;
+                try testing.expect(catalog.resolve(name, ins, outs, targs, &res));
+                var fbuf: [512]u8 = undefined;
+                const fname = try std.fmt.bufPrintSentinel(&fbuf, "{s}", .{res.fnName()}, 0);
+                var flags: [catalog.max_fc_bools]metal.Flag = undefined;
+                for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+                var ints_fc: [catalog.max_fc_ints]metal.IntConstant = undefined;
+                for (res.intSlice(), 0..) |c, i| ints_fc[i] = .{ .index = c.index, .value = c.value };
+                const p = try d.pipelineOfConstants(l, fname, flags[0..res.n_flags], ints_fc[0..res.n_ints]);
+                try testing.expect(p.static_tg_mem < 16384);
+            }
+        }.run;
+
+        const dec_ins = [_]catalog.RuntimeInput{
+            .{ .name = "q", .dtype = .bfloat16 },
+            .{ .name = "ring", .dtype = .bfloat16 },
+            .{ .name = "comp", .dtype = .bfloat16 },
+            .{ .name = "topk", .dtype = .int32 },
+            .{ .name = "sink", .dtype = .float32 },
+            .{ .name = "meta", .dtype = .int32 },
+            .{ .name = "scal", .dtype = .float32 },
+            .{ .name = "freqs", .dtype = .float32 },
+        };
+        const sp_ins = [_]catalog.RuntimeInput{
+            .{ .name = "q", .dtype = .bfloat16 },
+            .{ .name = "ring", .dtype = .bfloat16 },
+            .{ .name = "comp", .dtype = .bfloat16 },
+            .{ .name = "topk", .dtype = .int32 },
+            .{ .name = "meta", .dtype = .int32 },
+            .{ .name = "scal", .dtype = .float32 },
+        };
+        const ds_ins = [_]catalog.RuntimeInput{
+            .{ .name = "q", .dtype = .bfloat16 },
+            .{ .name = "win", .dtype = .bfloat16 },
+            .{ .name = "blk", .dtype = .bfloat16 },
+            .{ .name = "sink", .dtype = .float32 },
+            .{ .name = "meta", .dtype = .int32 },
+            .{ .name = "scal", .dtype = .float32 },
+            .{ .name = "freqs", .dtype = .float32 },
+        };
+        const dec_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "D", .value = .{ .int = 512 } },
+            .{ .name = "HB", .value = .{ .int = 16 } },
+            .{ .name = "NSG", .value = .{ .int = 8 } },
+            .{ .name = "KT", .value = .{ .int = 16 } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "OT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "RD", .value = .{ .int = 64 } },
+            .{ .name = "QAT", .value = .{ .int = 1 } },
+            .{ .name = "OG", .value = .{ .int = 8 } },
+        };
+        const sp_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "D", .value = .{ .int = 512 } },
+            .{ .name = "HB", .value = .{ .int = 16 } },
+            .{ .name = "NSG", .value = .{ .int = 8 } },
+            .{ .name = "KT", .value = .{ .int = 16 } },
+            .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        };
+        try checkTgMem(dev, lib, "dsv41_attn_decode_simd", &dec_ins, &.{.bfloat16}, &dec_targs);
+        try checkTgMem(dev, lib, "dsv41_attn_split_simd", &sp_ins, &.{ .float32, .float32, .float32 }, &sp_targs);
+        try checkTgMem(dev, lib, "dsv41_attn_dspark_simd", &ds_ins, &.{.bfloat16}, &dec_targs);
+    }
+
+    // 2. Differential accuracy vs FP32 reference, packed FP4 (G=8 & G=16), ride, grouped, and width invariance.
+    const H: usize = 64;
+    const D: usize = 512;
+    const W: usize = 128;
+    const K: usize = 128;
+    const nc: usize = 192;
+    const L: usize = 4;
+    const p0: usize = 200;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    for ([_]bool{ true, false }) |use_cooler| {
+        mlx.engine.enabled = use_cooler;
+        const s = if (use_cooler) mlx.engine.stream() else mlx.gpuStream();
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+
+        const q = try sc.astype(try trialValues(&sc, &.{ ci(L), ci(H), ci(D) }, .float32, 0xA410, 0.8), .bfloat16);
+        const ring = try sc.astype(try trialValues(&sc, &.{ ci(W + 16), ci(D) }, .float32, 0xA411, 0.8), .bfloat16);
+        const comp = try sc.astype(try trialValues(&sc, &.{ ci(nc), ci(D) }, .float32, 0xA412, 0.8), .bfloat16);
+        const sink = try trialValues(&sc, &.{ 1, ci(H), 1 }, .float32, 0xA413, 1.0);
+        const freqs = try ropeFreqs(&sc);
+        const z = try trialValues(&sc, &.{ ci(L), 24 }, .float32, 0xA414, 1.0);
+        const eps = try hcEps(&sc, 1e-6, 1e-6);
+
+        var tk_h: [L * K]i32 = undefined;
+        for (&tk_h, 0..) |*v, i| v.* = if (i % 13 == 0) -1 else @intCast((i * 37 + 5) % nc);
+        const topk = try sc.ints(&tk_h, &.{ ci(L), ci(K) });
+
+        // FP32 scalar reference (inputs cast to f32, scalar kernel forced)
+        kernels.attn_decode_simd_override = false;
+        const ref_f32 = try hostOf(&sc, try attnDecodeSplit(&sc, .{
+            .q = try sc.astype(q, .float32),
+            .ring = try sc.astype(ring, .float32),
+            .comp = try sc.astype(comp, .float32),
+            .topk = topk,
+            .sink = sink,
+            .p0 = p0,
+            .window = W,
+            .scale = scale,
+            .out_dt = .float32,
+            .nax = false,
+        }, 1));
+
+        // SIMD decode (S=1) and split-K (S=4, S=10) must stay <= 3e-5 max abs vs FP32 reference.
+        kernels.attn_decode_simd_override = true;
+        for ([_]usize{ 1, 4, 10 }) |splits| {
+            const got_f32 = try hostOf(&sc, try attnDecodeSplit(&sc, .{
+                .q = q,
+                .ring = ring,
+                .comp = comp,
+                .topk = topk,
+                .sink = sink,
+                .p0 = p0,
+                .window = W,
+                .scale = scale,
+                .out_dt = .float32,
+                .nax = false,
+            }, splits));
+            var max_abs: f32 = 0.0;
+            for (got_f32, ref_f32) |g, r| max_abs = @max(max_abs, @abs(g - r));
+            try expectLe("attnDecodeSimd max_abs vs f32", max_abs, 3e-5);
+            try expectLe("attnDecodeSimd max_rel vs f32", maxRelDiff(got_f32, ref_f32), attn_nax_bar);
+        }
+
+        // Packed FP4 (G=8 & G=16) + ride + grouped + QAT + RoPE bit-exact vs unpacked SIMD across S=1 and S=10.
+        if (use_cooler) {
+            const want_sp = try hcSplitZ(&sc, z, 4, 20, eps);
+            for ([_]usize{ 8, 16 }) |grp| {
+                const comp_q = try qat_mod.qat(&sc, comp, .fp4_e4m3, grp);
+                const pk = try qat_mod.packFp4(&sc, comp_q, .fp4_e4m3, grp);
+                const unp = try qat_mod.unpackPicks(&sc, pk.codes, pk.scales, topk, .fp4_e4m3, grp, .bfloat16);
+                for ([_]usize{ 1, 10 }) |splits| {
+                    var sp_got: ?HcSplit = null;
+                    const want = try attnDecodeSplit(&sc, .{
+                        .q = q,
+                        .ring = ring,
+                        .comp = unp.rows,
+                        .topk = unp.ids,
+                        .sink = sink,
+                        .p0 = p0,
+                        .window = W,
+                        .scale = scale,
+                        .freqs = freqs,
+                        .rd = 64,
+                        .qat_fp8 = true,
+                        .out_dt = .bfloat16,
+                        .groups = 8,
+                        .nax = false,
+                    }, splits);
+                    const got = try attnDecodeSplit(&sc, .{
+                        .q = q,
+                        .ring = ring,
+                        .comp = pk.codes,
+                        .comp_scales = pk.scales,
+                        .comp_n = nc,
+                        .pack_mode = .fp4_e4m3,
+                        .pack_group = grp,
+                        .topk = topk,
+                        .sink = sink,
+                        .p0 = p0,
+                        .window = W,
+                        .scale = scale,
+                        .freqs = freqs,
+                        .rd = 64,
+                        .qat_fp8 = true,
+                        .out_dt = .bfloat16,
+                        .groups = 8,
+                        .mixes = .{ .z = z, .hc = 4, .iters = 20, .eps = eps },
+                        .split = &sp_got,
+                        .nax = false,
+                    }, splits);
+                    try expectBitEqual("attnDecodeSimd FP4 out", try hostOf(&sc, got), try hostOf(&sc, want));
+                    try expectBitEqual("attnDecodeSimd ride pre", try sc_mod.hostF32(sp_got.?.pre), try sc_mod.hostF32(want_sp.pre));
+                    try expectBitEqual("attnDecodeSimd ride post", try sc_mod.hostF32(sp_got.?.post), try sc_mod.hostF32(want_sp.post));
+                    try expectBitEqual("attnDecodeSimd ride comb", try sc_mod.hostF32(sp_got.?.comb), try sc_mod.hostF32(want_sp.comb));
+                }
+            }
+
+            // Width invariance: L=4 row 0 is bit-exact to L=1 via attnDecode (exercises attnSimdSplits).
+            const full = try hostOf(&sc, try attnDecode(&sc, .{
+                .q = q,
+                .ring = ring,
+                .comp = comp,
+                .topk = topk,
+                .sink = sink,
+                .p0 = p0,
+                .window = W,
+                .scale = scale,
+                .freqs = freqs,
+                .rd = 64,
+                .qat_fp8 = true,
+                .out_dt = .bfloat16,
+                .nax = false,
+            }));
+            const one = try hostOf(&sc, try attnDecode(&sc, .{
+                .q = try sc.slice(q, 0, 0, 1),
+                .ring = ring,
+                .comp = comp,
+                .topk = try sc.slice(topk, 0, 0, 1),
+                .sink = sink,
+                .p0 = p0,
+                .window = W,
+                .scale = scale,
+                .freqs = freqs,
+                .rd = 64,
+                .qat_fp8 = true,
+                .out_dt = .bfloat16,
+                .nax = false,
+            }));
+            try expectBitEqual("attnDecodeSimd width invariance", full[0 .. H * D], one);
+        }
+    }
+}
+
+test "dsv41 attnDecode SIMD: non-finite sink (#1137), non-finite score, all-masked keys, and extreme logits" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    defer kernels.attn_decode_simd_override = null;
+    kernels.attn_decode_simd_override = true;
+
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const H: usize = 16;
+    const D: usize = 512;
+    const nw: usize = 32;
+    const freqs = try ropeFreqs(&sc);
+
+    // 1. Non-finite sinks (+Inf, -Inf, NaN) across decode_simd (S=1), split_simd (S=4), packed, and dspark_simd.
+    {
+        const q = try sc.astype(try trialValues(&sc, &.{ 1, ci(H), ci(D) }, .float32, 0xB401, 0.5), .bfloat16);
+        const ring = try sc.astype(try trialValues(&sc, &.{ ci(nw), ci(D) }, .float32, 0xB402, 0.5), .bfloat16);
+        const comp = try sc.astype(try trialValues(&sc, &.{ 16, ci(D) }, .float32, 0xB403, 0.5), .bfloat16);
+        const pk = try qat_mod.packFp4(&sc, try qat_mod.qat(&sc, comp, .fp4_e4m3, 16), .fp4_e4m3, 16);
+        var tk_h: [16]i32 = undefined;
+        for (&tk_h, 0..) |*v, i| v.* = @intCast(i);
+        const topk = try sc.ints(&tk_h, &.{ 1, 16 });
+        var sink_h: [H]f32 = @splat(0.0);
+        sink_h[0] = std.math.inf(f32);
+        sink_h[1] = -std.math.inf(f32);
+        sink_h[2] = std.math.nan(f32);
+        const sink = try sc.floats(&sink_h, &.{ 1, ci(H), 1 });
+        const sink1d = try sc.floats(&sink_h, &.{ci(H)});
+
+        for ([_]usize{ 1, 4 }) |splits| {
+            const out_bf = try attnDecodeSplit(&sc, .{
+                .q = q, .ring = ring, .comp = comp, .topk = topk, .sink = sink,
+                .p0 = nw - 1, .window = nw, .scale = 1.0 / 22.6274, .out_dt = .bfloat16, .nax = false,
+            }, splits);
+            for (try hostOf(&sc, try sc.astype(out_bf, .float32))) |v| try testing.expect(std.math.isFinite(v));
+
+            const out_pk = try attnDecodeSplit(&sc, .{
+                .q = q, .ring = ring, .comp = pk.codes, .comp_scales = pk.scales, .comp_n = 16,
+                .pack_mode = .fp4_e4m3, .pack_group = 16, .topk = topk, .sink = sink,
+                .p0 = nw - 1, .window = nw, .scale = 1.0 / 22.6274, .out_dt = .bfloat16, .nax = false,
+            }, splits);
+            for (try hostOf(&sc, try sc.astype(out_pk, .float32))) |v| try testing.expect(std.math.isFinite(v));
+        }
+
+        const out_ds = try kernels.attnDsparkSimd(&sc, q, ring, try sc.slice(ring, 0, 0, 1), sink1d, 0, 1.0 / 22.6274, freqs, 64, true, 0, null, null);
+        for (try hostOf(&sc, try sc.astype(out_ds, .float32))) |v| try testing.expect(std.math.isFinite(v));
+
+        // All-masked keys (window=0, topk all -1) with -Inf sink -> finite 0.0f.
+        const neg_tk_h: [16]i32 = @splat(-1);
+        const ninf_sink_h: [H]f32 = @splat(-std.math.inf(f32));
+        const neg_tk = try sc.ints(&neg_tk_h, &.{ 1, 16 });
+        const ninf_sink = try sc.floats(&ninf_sink_h, &.{ 1, ci(H), 1 });
+        for ([_]usize{ 1, 4 }) |splits| {
+            const out_empty = try attnDecodeSplit(&sc, .{
+                .q = q, .ring = ring, .comp = comp, .topk = neg_tk, .sink = ninf_sink,
+                .p0 = 0, .window = 0, .scale = 1.0 / 22.6274, .out_dt = .float32, .nax = false,
+            }, splits);
+            for (try hostOf(&sc, out_empty)) |v| try testing.expectEqual(@as(f32, 0.0), v);
+        }
+    }
+
+    // 2. Non-finite scores (+Inf, -Inf, +Inf + (-Inf) = NaN) across SG0 (ch 0) and SG1 (ch 64) must not poison row 1.
+    {
+        var q_h: [H * D]f32 = @splat(0.0);
+        for (0..H) |h| {
+            q_h[h * D] = -1.0e20;
+            q_h[h * D + 64] = 1.0e20;
+        }
+        const sink_h: [H]f32 = @splat(-50.0);
+        for ([_][2]f32{ .{ 1.0e20, 0.0 }, .{ -1.0e20, 0.0 }, .{ -1.0e20, -1.0e20 } }) |bad| {
+            var ring_h: [nw * D]f32 = @splat(0.0);
+            for (0..nw) |t| ring_h[t * D] = 5.0e-19;
+            ring_h[0] = bad[0];
+            ring_h[64] = bad[1];
+            ring_h[D] = 0.0;
+            ring_h[D + 1] = 1.0;
+
+            const q = try sc.astype(try sc.floats(&q_h, &.{ 1, ci(H), ci(D) }), .bfloat16);
+            const ring = try sc.astype(try sc.floats(&ring_h, &.{ ci(nw), ci(D) }), .bfloat16);
+            const sink = try sc.floats(&sink_h, &.{ 1, ci(H), 1 });
+            for ([_]usize{ 1, 2 }) |splits| {
+                const out = try attnDecodeSplit(&sc, .{
+                    .q = q, .ring = ring, .sink = sink,
+                    .p0 = nw - 1, .window = nw, .scale = 1.0, .out_dt = .float32, .nax = false,
+                }, splits);
+                const got = try hostOf(&sc, out);
+                for (got) |v| try testing.expect(std.math.isFinite(v));
+                for (0..H) |h| try testing.expectApproxEqAbs(@as(f32, 1.0), got[h * D + 1], 1e-3);
+            }
+        }
+    }
+
+    // 3. Extreme finite logits across multiple tiles exercise exp2 rescaling & simd_any(cf != 1.0f) skip path.
+    {
+        const q = try sc.astype(try trialValues(&sc, &.{ 1, ci(H), ci(D) }, .float32, 0xB420, 4.0), .bfloat16);
+        const ring = try sc.astype(try trialValues(&sc, &.{ 64, ci(D) }, .float32, 0xB421, 4.0), .bfloat16);
+        const sink = try trialValues(&sc, &.{ 1, ci(H), 1 }, .float32, 0xB422, 5.0);
+        kernels.attn_decode_simd_override = false;
+        const ref = try hostOf(&sc, try attnDecodeSplit(&sc, .{
+            .q = try sc.astype(q, .float32), .ring = try sc.astype(ring, .float32), .sink = sink,
+            .p0 = 63, .window = 64, .scale = 0.5, .out_dt = .float32, .nax = false,
+        }, 1));
+        kernels.attn_decode_simd_override = true;
+        for ([_]usize{ 1, 4 }) |splits| {
+            const got = try hostOf(&sc, try attnDecodeSplit(&sc, .{
+                .q = q, .ring = ring, .sink = sink,
+                .p0 = 63, .window = 64, .scale = 0.5, .out_dt = .float32, .nax = false,
+            }, splits));
+            var max_abs: f32 = 0.0;
+            for (got, ref) |g, r| {
+                try testing.expect(std.math.isFinite(g));
+                max_abs = @max(max_abs, @abs(g - r));
+            }
+            try expectLe("attnDecodeSimd extreme logits max_abs", max_abs, 3e-5);
+        }
+    }
+}
