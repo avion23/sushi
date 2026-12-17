@@ -334,9 +334,12 @@ fn applyHostPenalty(
         const bc = &cache[li];
         if (!plan_api.planned() and bc.eff[0] == null) try bc.ensureEff(E, sc.s);
         if (bc.eff[0] != null) {
+            const turn = bc.eff_turn;
+            // In dry recording (`plan_api.session.mode == .dry`), return the pre-allocated ping-pong
+            // buffer directly without host-reading `bias` or calling `hostWritable` (which refuses dry writes).
+            if (plan_api.session.mode == .dry) return bc.eff[turn].?;
             const base = try cachedHostBias(ctx, li, bias);
             if (base.len == E) {
-                const turn = bc.eff_turn;
                 bc.eff_turn +%= 1;
                 const dst_arr = bc.eff[turn].?;
                 const dst = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(dst_arr))));
@@ -705,6 +708,46 @@ pub fn stqRouted(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const e
     return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, null, true, true);
 }
 
+/// Read-only pre-check for `DecodeOverlap` eligibility on `stqRouted`: verifies that the subsequent
+/// HIT+MISS overlap path (`.array`/`.array_expand` subset finish OR `.layer` shared-redo) is guaranteed
+/// eligible BEFORE `beginDecodeOverlap` launches HIT GEMMs or copies `down.svh`.
+pub fn canStqRoutedOverlap(rb: *const exl3.Ragged, x: A, topk: usize, limit: c_int, shared: SharedOp) bool {
+    const rows = dim(x, 0);
+    if (rows == 0 or rows > exl3.kernels.DECODE_ROWS_MAX or topk == 0) return false;
+    return switch (shared) {
+        .array, .array_expand => exl3.rate_groups.canDecodeSubset(rb, @intCast(rows), @intCast(topk), limit),
+        .layer => |sl| blk: {
+            if (sl.expand != null or w_mod.sharedLora(sl.ly)) break :blk false;
+            const se = w_mod.sharedBank(sl.ly) orelse break :blk false;
+            break :blk exl3.rate_groups.canSharedRedo(x, rb, @intCast(rows), @intCast(topk), se, limit);
+        },
+    };
+}
+
+/// Computes ONLY the HIT picks' down-inner planes `[hit_pos.len, hidden]` (f16) from `rb` (`cache_ragged`)
+/// for precomputed-shared (`.array`/`.array_expand`) decode overlap while misses stream into `grouped_union`.
+pub fn stqRoutedOverlapHits(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, hit_slots: []const u16, hit_pos: []const u32, topk: usize) !A {
+    try dec.requireTable();
+    exl3.kernels.setDecodeParams(dec);
+    return try sc.keep(try exl3.rate_groups.moeDecodeDownSubset(sc.s, x, rb, hit_slots, hit_pos, @intCast(dim(x, 0)), @intCast(topk), limit));
+}
+
+/// Finishes a precomputed-shared (`.array`/`.array_expand`) overlapped decode route: computes ONLY the MISS
+/// picks from `rb` (`union_ragged`), reassembles `down` with `hit_down`, and runs `downFinishReduce*`.
+pub fn stqRoutedOverlapFinish(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, host_slots: []const u16, wts: A, shared: SharedOp, hit_down: A, hit_pos: []const u32, miss_pos: []const u32) !A {
+    const sy = shared.precomputed() orelse return error.Dsv41StqNeedsSharedExpert;
+    const expand = shared.expandOf();
+    const L = dim(x, 0);
+    const k: c_int = @intCast(dim(slots, 1));
+    const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{ci(L) * k});
+    const scores = try sc.reshape(try sc.astype(wts, .float32), &.{ci(L) * k});
+    try dec.requireTable();
+    exl3.kernels.setDecodeParams(dec);
+    const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb, .fp32 = kernels.hcExpandIsFp32() } else null;
+    const y = try sc.keep(try exl3.rate_groups.moeDecodeClampedOverlapFinish(sc.s, x, rb, flat, host_slots, scores, k, .float32, sy, limit, epi, hit_down, hit_pos, miss_pos));
+    return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
+}
+
 /// `stqRouted` at decode width, keeping the down planes of the fused chain in `keep` where that chain runs.
 pub fn stqRoutedKept(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, wts: A, shared: SharedOp, keep: *exl3.rate_groups.Kept) !A {
     return stqRoutedEarlyWith(sc, dec, limit, rb, x, slots, wts, shared, null, keep, true, false);
@@ -715,6 +758,7 @@ pub fn stqRoutedKept(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
 pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, host_slots: []const u16, wts: A, shared: SharedOp, kept: exl3.rate_groups.Kept, bad: []const u32) !?A {
     if (shared != .layer or dim(x, 0) > exl3.kernels.DECODE_ROWS_MAX) return null;
     const sl = shared.layer;
+    if (sl.expand != null) return null;
     const se = w_mod.sharedBank(sl.ly) orelse return null;
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
@@ -2839,4 +2883,14 @@ test "dsv41 BiasHostCache: ping-pong eff_bias runs zero-alloc under closed Coole
     layers[0].gate_bias = b_alt;
     const refreshed = try cachedHostBias(ctx, 0, b_alt);
     try t.expectEqualSlices(f32, &bos_alt_vals, refreshed);
+
+    // Dry recording with an already-populated `BiasHostCache` (`bc.eff[0] != null`) must return the
+    // pre-allocated buffer directly without calling `cachedHostBias` or `hostWritable` (`error.DryHostWrite`).
+    const turn_before_dry = cache[0].eff_turn;
+    const prev_session = plan_api.session;
+    plan_api.session.mode = .dry;
+    defer plan_api.session = prev_session;
+    const out_dry = try applyHostPenalty(&sc, ctx, 0, b_bos, false, hk, PenMock.penHost);
+    try t.expectEqual(cache[0].eff[turn_before_dry].?.ctx, out_dry.ctx);
+    try t.expectEqual(turn_before_dry, cache[0].eff_turn);
 }
