@@ -152,59 +152,18 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\__attribute__((always_inline)) static inline void smat_group(const device uint *words, uint g, thread half2 *p) {
     \\  if constexpr (EXL3_LANE_FIRST == 1u) {
     \\    if constexpr (EXL3_WIDTH_N(N) == 18u) {
-    \\      if constexpr (N == 64u) {
-    \\        const uint even = g & ~1u;
-    \\        const uint2 pr = *(const device uint2 *)(words + even);
-    \\        const bool odd = (g & 1u) != 0u;
-    \\        const uint curr = odd ? pr.y : pr.x;
-    \\        const uint prev = odd ? pr.x : words[(g + 31u) & 31u];
-    \\        p[0] = smat_pairh<64u, Scaled>(uint2(0u, (prev << 8u) | (curr >> 24u)));
-    \\        p[1] = smat_pairh<64u, Scaled>(uint2(0u, (prev << 16u) | (curr >> 16u)));
-    \\        p[2] = smat_pairh<64u, Scaled>(uint2(0u, curr >> 8u));
-    \\        p[3] = smat_pairh<64u, Scaled>(uint2(0u, curr));
-    \\      } else {
-    \\        constexpr uint W = N / 2u;
-    \\        constexpr uint low = W & (0u - W);
-    \\        constexpr bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
-    \\        ulong bits;
-    \\        if constexpr (full && (N & 3u) == 0u) {
-    \\          const uint end = W * g + W;
-    \\          const uint last = (end - 1u) >> 5u;
-    \\          const uint prev = last == 0u ? W - 1u : last - 1u;
-    \\          const uint s = (0u - end) & 31u;
-    \\          const uint even = prev & ~1u;
-    \\          const bool odd = (prev & 1u) != 0u;
-    \\          const uint2 pr = *(const device uint2 *)(words + even);
-    \\          const uint c = odd ? pr.x : words[prev == 0u ? W - 1u : prev - 1u];
-    \\          const uint b = odd ? pr.y : pr.x;
-    \\          const uint a = odd ? words[last] : pr.y;
-    \\          bits = as_type<ulong>(uint2(smat_funnel(a, b, s), smat_funnel(b, c, s)));
-    \\        } else {
-    \\          bits = exl3_window(words, (g + 1u) * W, W, full);
-    \\        }
-    \\        SMAT_UNROLL for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh<N, Scaled>(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u * j + 1u))));
-    \\      }
+    \\      constexpr uint W = N / 2u;
+    \\      constexpr uint low = W & (0u - W);
+    \\      constexpr bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
+    \\      const ulong bits = exl3_window(words, (g + 1u) * W, W, full);
+    \\      SMAT_UNROLL for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh<N, Scaled>(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u * j + 1u))));
     \\    } else if constexpr (N == 64u) {
-    \\      const uint even = g & ~1u;
-    \\      const uint2 pr = *(const device uint2 *)(words + even);
-    \\      const bool odd = (g & 1u) != 0u;
-    \\      const uint curr = odd ? pr.y : pr.x;
-    \\      const uint prev = odd ? pr.x : words[(g + 31u) & 31u];
+    \\      const uint curr = words[g];
+    \\      const uint prev = words[(g + 31u) & 31u];
     \\      p[0] = smat_pairh<64u, Scaled>(uint2(0u, (prev << 8u) | (curr >> 24u)));
     \\      p[1] = smat_pairh<64u, Scaled>(uint2(0u, curr >> 16u));
     \\      p[2] = smat_pairh<64u, Scaled>(uint2(0u, curr >> 8u));
     \\      p[3] = smat_pairh<64u, Scaled>(uint2(0u, curr));
-    \\    } else if constexpr (N == 32u) {
-    \\      const uint w_idx = g >> 1u;
-    \\      const uint even = w_idx & ~1u;
-    \\      const uint2 pr = *(const device uint2 *)(words + even);
-    \\      const bool odd_w = (w_idx & 1u) != 0u;
-    \\      const uint cur = odd_w ? pr.y : pr.x;
-    \\      const uint lo = (g & 1u) ? cur : (((odd_w ? pr.x : words[(w_idx + 15u) & 15u]) << 16u) | (cur >> 16u));
-    \\      p[0] = smat_pair<32u, Scaled>(lo, 0u, 12u);
-    \\      p[1] = smat_pair<32u, Scaled>(lo, 0u, 8u);
-    \\      p[2] = smat_pair<32u, Scaled>(lo, 0u, 4u);
-    \\      p[3] = smat_pair<32u, Scaled>(lo, 0u, 0u);
     \\    } else if constexpr (N <= 42u) {
     \\      constexpr uint W = N / 2u;
     \\      const uint lo = uint(exl3_window(words, W * g + W, W, false));
@@ -218,33 +177,13 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
     \\      const uint last = (end - 1u) >> 5u;
     \\      const uint prev = last == 0u ? W - 1u : last - 1u;
     \\      const uint s = (0u - end) & 31u;
+    \\      const uint a = words[last], b = words[prev];
+    \\      const uint w0 = smat_funnel(a, b, s);
     \\      constexpr uint sh0 = W - exl3_end(N, 1u);
     \\      constexpr uint sh1 = W - exl3_end(N, 3u);
     \\      constexpr uint low = W & (0u - W);
     \\      constexpr bool need_third = sh0 + 16u > 32u + (low < 32u ? low : 32u);
-    \\      uint a, b, w1;
-    \\      if constexpr (need_third && (N & 3u) == 0u) {
-    \\        const uint even = prev & ~1u;
-    \\        const bool odd = (prev & 1u) != 0u;
-    \\        const uint2 pr = *(const device uint2 *)(words + even);
-    \\        const uint c = odd ? pr.x : words[prev == 0u ? W - 1u : prev - 1u];
-    \\        b = odd ? pr.y : pr.x;
-    \\        a = odd ? words[last] : pr.y;
-    \\        w1 = smat_funnel(b, c, s);
-    \\      } else {
-    \\        if constexpr ((N & 3u) == 0u) {
-    \\          if ((prev & 1u) == 0u) {
-    \\            const uint2 pr = *(const device uint2 *)(words + prev);
-    \\            b = pr.x; a = pr.y;
-    \\          } else {
-    \\            a = words[last]; b = words[prev];
-    \\          }
-    \\        } else {
-    \\          a = words[last]; b = words[prev];
-    \\        }
-    \\        w1 = need_third ? smat_funnel(b, words[prev == 0u ? W - 1u : prev - 1u], s) : (b >> s);
-    \\      }
-    \\      const uint w0 = smat_funnel(a, b, s);
+    \\      const uint w1 = need_third ? smat_funnel(b, words[prev == 0u ? W - 1u : prev - 1u], s) : (b >> s);
     \\      p[0] = smat_pairh<N, Scaled>(uint2(0u, smat_funnel(w0, w1, sh0)));
     \\      p[1] = smat_pairh<N, Scaled>(uint2(0u, (sh1 <= 16u) ? (w0 >> sh1) : smat_funnel(w0, w1, sh1)));
     \\      p[2] = smat_pair<N, Scaled>(w0, 0u, W - exl3_end(N, 5u));
@@ -372,14 +311,13 @@ pub const GEMM_SIMDMAT_FRAGS: [:0]const u8 =
 ;
 
 /// A data-dependent block count spills the accumulators, so specialize `SMAT_RUN` over fixed 8-row blocks.
-/// Stages K=64 (4 K-tiles) double-buffered in 9 KiB padded TG SRAM (`XS_STRIDE = 72`, bank-conflict-free)
-/// with 128-bit coalesced `x` loads, direct `b.thread_elements()` fragment loads, TG-reused coalesced
-/// 128-bit output stores (`YS_STRIDE = 136`), `WIN=16` (`max_win <= 16u`), and `grid_yx` (`WIN >= 65536`).
-/// Short runs repeat their last row; padded rows are never stored.
+/// Stages K=32 (2 K-tiles) true double-buffered in 5 KiB col-major bank-free TG SRAM (`MS_STRIDE = 40`,
+/// fitting 6 TGs/core on 32 KiB SRAM) with 128-bit coalesced `x` prefetch overlapped behind MMA+decode,
+/// 32-bit `half2` direct `b.thread_elements()` loads overlapped with `smat_group(t=0)`, and TG-reused
+/// coalesced 128-bit output stores (`YS_STRIDE = 136`, 16 rows/pass). Short runs repeat their last row;
+/// padded rows are never stored.
 pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
-    \\const bool grid_yx = (WIN >= 65536);
-    \\const uint max_win = uint(WIN & 65535);
-    \\const uint win = grid_yx ? uint(threadgroup_position_in_grid.x) : uint(threadgroup_position_in_grid.y);
+    \\const uint win = uint(threadgroup_position_in_grid.y);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
     \\const ushort lane = ushort(thread_index_in_simdgroup);
     \\constexpr uint TILE = 16u;
@@ -389,127 +327,148 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\constexpr uint OT = uint(ODIM) / TILE;
     \\const uint start = wstarts[win];
     \\const uint n = wnlive[win];
-    \\if (n == 0u || n > max_win) return;
-    \\const uint col_tg = (grid_yx ? uint(threadgroup_position_in_grid.y) : uint(threadgroup_position_in_grid.x)) * 128u;
+    \\if (n == 0u || n > uint(WIN)) return;
+    \\const uint col_tg = uint(threadgroup_position_in_grid.x) * 128u;
     \\const uint col0 = col_tg + sg * 32u;
     \\const ushort qid = lane >> 2;
     \\const ushort fm = (qid & 4) + ((lane >> 1) & 3);
     \\const ushort fn = (qid & 2) * 2 + (lane & 1) * 2;
     \\const uint g = uint(fm) * 4u + uint(fn >> 1);
-    \\constexpr uint XS_STRIDE = 72u;
-    \\constexpr uint XS_PLANE = 32u * XS_STRIDE;
+    \\constexpr uint MB = (uint(WIN) + 7u) / 8u;
+    \\constexpr uint MS_STRIDE = 40u;
+    \\constexpr uint XS_PLANE = 32u * MS_STRIDE;
     \\constexpr uint YS_STRIDE = 136u;
     \\alignas(16) threadgroup half smem[2u * XS_PLANE];
     \\const uint tid = sg * 32u + uint(lane);
-    \\const uint xr0 = tid >> 3u;
-    \\const uint xc8 = (tid & 7u) * 8u;
-    \\const uint txr = tid >> 2u;
+    \\const uint xr = tid >> 2u;
+    \\const uint xc = (tid & 3u) * 8u;
     \\const uint txc = (tid & 3u) * 4u;
-    \\const uint yr0 = tid >> 4u;
+    \\const uint yr = tid >> 4u;
     \\const uint yc = (tid & 15u) * 8u;
-    \\#define SMAT_MMA_P(MB_R, T_IDX, P_ARR) do { \
-    \\  simdgroup_matrix<half, 8, 8> a[2][2]; \
-    \\  SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
-    \\    a[j >> 1u][j & 1u].thread_elements()[0] = (P_ARR)[j].x; \
-    \\    a[j >> 1u][j & 1u].thread_elements()[1] = (P_ARR)[j].y; \
+    \\#define SMAT_LOAD_X32(MB_R, XSP, KBASE) do { \
+    \\  if ((MB_R) == 4u || xr < ((MB_R) * 8u)) { \
+    \\    const ulong2 raw = *(const device ulong2 *)(x + x_off + (KBASE)); \
+    \\    const half4 v0 = as_type<half4>(raw.x); \
+    \\    const half4 v1 = as_type<half4>(raw.y); \
+    \\    threadgroup half *dst = (XSP) + xc * MS_STRIDE + xr; \
+    \\    dst[0u * MS_STRIDE] = v0.x; dst[1u * MS_STRIDE] = v0.y; \
+    \\    dst[2u * MS_STRIDE] = v0.z; dst[3u * MS_STRIDE] = v0.w; \
+    \\    dst[4u * MS_STRIDE] = v1.x; dst[5u * MS_STRIDE] = v1.y; \
+    \\    dst[6u * MS_STRIDE] = v1.z; dst[7u * MS_STRIDE] = v1.w; \
     \\  } \
+    \\} while (0)
+    \\#define SMAT_LOAD_X16(MB_R, XSP, KBASE) do { \
+    \\  if ((MB_R) == 4u || xr < ((MB_R) * 8u)) { \
+    \\    const half4 v = *(const device half4 *)(x + tx_off + (KBASE)); \
+    \\    threadgroup half *dst = (XSP) + txc * MS_STRIDE + xr; \
+    \\    dst[0u * MS_STRIDE] = v.x; dst[1u * MS_STRIDE] = v.y; \
+    \\    dst[2u * MS_STRIDE] = v.z; dst[3u * MS_STRIDE] = v.w; \
+    \\  } \
+    \\} while (0)
+    \\#define SMAT_STEP(MB_R, XSP, K_LOC, W_PTR) do { \
+    \\  half2 p0[4]; \
+    \\  smat_group<N>((W_PTR), g, p0); \
+    \\  const threadgroup half *k0p = (XSP) + ((K_LOC) + uint(fm)) * MS_STRIDE + uint(fn); \
+    \\  const threadgroup half *k1p = k0p + 8u * MS_STRIDE; \
+    \\  simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
     \\  SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\    SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) { \
-    \\      SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
-    \\        simdgroup_multiply_accumulate(acc[2u * (T_IDX) + nb][mb], a[nb][kb], b[kb][mb], acc[2u * (T_IDX) + nb][mb]); \
+    \\    const half2 h0 = *(const threadgroup half2 *)(k0p + mb * 8u); \
+    \\    const half2 h1 = *(const threadgroup half2 *)(k1p + mb * 8u); \
+    \\    b[0][mb].thread_elements()[0] = h0.x; b[0][mb].thread_elements()[1] = h0.y; \
+    \\    b[1][mb].thread_elements()[0] = h1.x; b[1][mb].thread_elements()[1] = h1.y; \
+    \\  } \
+    \\  { \
+    \\    simdgroup_matrix<half, 8, 8> a[2][2]; \
+    \\    SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
+    \\      a[j >> 1u][j & 1u].thread_elements()[0] = p0[j].x; \
+    \\      a[j >> 1u][j & 1u].thread_elements()[1] = p0[j].y; \
+    \\    } \
+    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
+    \\      SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) { \
+    \\        SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
+    \\          simdgroup_multiply_accumulate(acc[nb][mb], a[nb][kb], b[kb][mb], acc[nb][mb]); \
+    \\        } \
+    \\      } \
+    \\    } \
+    \\  } \
+    \\  { \
+    \\    half2 p1[4]; \
+    \\    smat_group<N>((W_PTR) + PACKED_W, g, p1); \
+    \\    simdgroup_matrix<half, 8, 8> a[2][2]; \
+    \\    SMAT_UNROLL for (uint j = 0u; j < 4u; j++) { \
+    \\      a[j >> 1u][j & 1u].thread_elements()[0] = p1[j].x; \
+    \\      a[j >> 1u][j & 1u].thread_elements()[1] = p1[j].y; \
+    \\    } \
+    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
+    \\      SMAT_UNROLL for (uint kb = 0u; kb < 2u; kb++) { \
+    \\        SMAT_UNROLL for (uint nb = 0u; nb < 2u; nb++) { \
+    \\          simdgroup_multiply_accumulate(acc[2u + nb][mb], a[nb][kb], b[kb][mb], acc[2u + nb][mb]); \
+    \\        } \
     \\      } \
     \\    } \
     \\  } \
     \\} while (0)
-    \\#define SMAT_LOAD_B(MB_R, XSP, K_LOC) do { \
-    \\  SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\    const threadgroup half *r0 = (XSP) + (mb * 8u + uint(fn)) * XS_STRIDE + (K_LOC) + uint(fm); \
-    \\    const threadgroup half *r1 = r0 + XS_STRIDE; \
-    \\    b[0][mb].thread_elements()[0] = r0[0]; \
-    \\    b[0][mb].thread_elements()[1] = r1[0]; \
-    \\    b[1][mb].thread_elements()[0] = r0[8]; \
-    \\    b[1][mb].thread_elements()[1] = r1[8]; \
-    \\  } \
-    \\} while (0)
     \\#define SMAT_RUN(MB_R) do { \
-    \\  const size_t x_off0 = (size_t)(run0 + min(xr0, nlive - 1u)) * (size_t)(IDIM) + xc8; \
-    \\  const size_t x_off1 = (size_t)(run0 + min(xr0 + 16u, nlive - 1u)) * (size_t)(IDIM) + xc8; \
+    \\  const size_t x_row_base = (size_t)(run0 + min(xr, nlive - 1u)) * (size_t)(IDIM); \
+    \\  const size_t x_off = x_row_base + xc; \
+    \\  const size_t tx_off = x_row_base + txc; \
     \\  simdgroup_matrix<float, 8, 8> acc[4][(MB_R)]; \
     \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
     \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) acc[nb][mb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f); \
     \\  } \
-    \\  uint buf = 0u; \
-    \\  const uint it_main = IT & ~3u; \
-    \\  for (uint tk0 = 0u; tk0 < it_main; tk0 += 4u) { \
-    \\    threadgroup half *xsp = smem + buf * XS_PLANE; \
-    \\    const size_t kbase = (size_t)tk0 * TILE; \
-    \\    if constexpr ((MB_R) == 1u) { \
-    \\      if (xr0 < 8u) *(threadgroup ulong2 *)(xsp + xr0 * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off0 + kbase); \
-    \\    } else if constexpr ((MB_R) == 2u) { \
-    \\      *(threadgroup ulong2 *)(xsp + xr0 * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off0 + kbase); \
-    \\    } else if constexpr ((MB_R) == 3u) { \
-    \\      *(threadgroup ulong2 *)(xsp + xr0 * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off0 + kbase); \
-    \\      if (xr0 < 8u) *(threadgroup ulong2 *)(xsp + (xr0 + 16u) * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off1 + kbase); \
-    \\    } else { \
-    \\      *(threadgroup ulong2 *)(xsp + xr0 * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off0 + kbase); \
-    \\      *(threadgroup ulong2 *)(xsp + (xr0 + 16u) * XS_STRIDE + xc8) = *(const device ulong2 *)(x + x_off1 + kbase); \
-    \\    } \
-    \\    const device uint *words0 = tiles + (size_t)tk0 * k_stride; \
-    \\    half2 p0_0[4], p0_1[4]; \
-    \\    smat_group<N>(words0, g, p0_0); \
-    \\    smat_group<N>(words0 + PACKED_W, g, p0_1); \
+    \\  const uint it_even = IT & ~1u; \
+    \\  if (it_even >= 2u) { \
+    \\    uint buf = 0u; \
+    \\    SMAT_LOAD_X32(MB_R, smem, 0u); \
     \\    threadgroup_barrier(mem_flags::mem_threadgroup); \
-    \\    { \
-    \\      simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
-    \\      SMAT_LOAD_B(MB_R, xsp, 0u); \
-    \\      SMAT_MMA_P(MB_R, 0u, p0_0); \
-    \\      SMAT_MMA_P(MB_R, 1u, p0_1); \
-    \\    } \
-    \\    SMAT_UNROLL for (uint u = 1u; u < 4u; u++) { \
-    \\      simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
-    \\      SMAT_LOAD_B(MB_R, xsp, u * TILE); \
-    \\      const device uint *wu = tiles + (size_t)(tk0 + u) * k_stride; \
-    \\      SMAT_UNROLL for (uint t = 0u; t < 2u; t++) { \
-    \\        half2 p[4]; \
-    \\        smat_group<N>(wu + t * PACKED_W, g, p); \
-    \\        SMAT_MMA_P(MB_R, t, p); \
-    \\      } \
-    \\    } \
-    \\    buf ^= 1u; \
-    \\  } \
-    \\  if (it_main < IT) { \
-    \\    const bool tx_active = txr < ((MB_R) * 8u); \
-    \\    const size_t tx_off = (size_t)(run0 + min(txr, nlive - 1u)) * (size_t)(IDIM) + txc; \
-    \\    for (uint tk = it_main; tk < IT; tk++) { \
+    \\    for (uint tk0 = 0u; tk0 + 2u < it_even; tk0 += 2u) { \
     \\      threadgroup half *xsp = smem + buf * XS_PLANE; \
-    \\      if (tx_active) *(threadgroup half4 *)(xsp + txr * XS_STRIDE + txc) = *(const device half4 *)(x + tx_off + (size_t)tk * TILE); \
-    \\      const device uint *words = tiles + (size_t)tk * k_stride; \
-    \\      half2 p0[4], p1[4]; \
-    \\      smat_group<N>(words, g, p0); \
-    \\      smat_group<N>(words + PACKED_W, g, p1); \
+    \\      threadgroup half *xnp = smem + (buf ^ 1u) * XS_PLANE; \
+    \\      SMAT_LOAD_X32(MB_R, xnp, (size_t)(tk0 + 2u) * TILE); \
+    \\      SMAT_STEP(MB_R, xsp, 0u, tiles + (size_t)tk0 * k_stride); \
+    \\      SMAT_STEP(MB_R, xsp, 16u, tiles + (size_t)(tk0 + 1u) * k_stride); \
     \\      threadgroup_barrier(mem_flags::mem_threadgroup); \
-    \\      simdgroup_matrix<half, 8, 8> b[2][(MB_R)]; \
-    \\      SMAT_LOAD_B(MB_R, xsp, 0u); \
-    \\      SMAT_MMA_P(MB_R, 0u, p0); \
-    \\      SMAT_MMA_P(MB_R, 1u, p1); \
     \\      buf ^= 1u; \
     \\    } \
-    \\  } \
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup); \
-    \\  SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
-    \\    const uint c = sg * 32u + nb * 8u + uint(fm); \
-    \\    SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\      const uint r = mb * 8u + uint(fn); \
-    \\      smem[r * YS_STRIDE + c] = half(exl3_out(acc[nb][mb].thread_elements()[0])); \
-    \\      smem[(r + 1u) * YS_STRIDE + c] = half(exl3_out(acc[nb][mb].thread_elements()[1])); \
+    \\    if (it_even < IT) { \
+    \\      threadgroup half *xsp = smem + buf * XS_PLANE; \
+    \\      threadgroup half *xnp = smem + (buf ^ 1u) * XS_PLANE; \
+    \\      SMAT_LOAD_X16(MB_R, xnp, (size_t)it_even * TILE); \
+    \\      SMAT_STEP(MB_R, xsp, 0u, tiles + (size_t)(it_even - 2u) * k_stride); \
+    \\      SMAT_STEP(MB_R, xsp, 16u, tiles + (size_t)(it_even - 1u) * k_stride); \
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\      SMAT_STEP(MB_R, xnp, 0u, tiles + (size_t)it_even * k_stride); \
+    \\    } else { \
+    \\      threadgroup half *xsp = smem + buf * XS_PLANE; \
+    \\      SMAT_STEP(MB_R, xsp, 0u, tiles + (size_t)(it_even - 2u) * k_stride); \
+    \\      SMAT_STEP(MB_R, xsp, 16u, tiles + (size_t)(it_even - 1u) * k_stride); \
     \\    } \
+    \\  } else { \
+    \\    SMAT_LOAD_X16(MB_R, smem, 0u); \
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\    SMAT_STEP(MB_R, smem, 0u, tiles); \
     \\  } \
-    \\  threadgroup_barrier(mem_flags::mem_threadgroup); \
-    \\  SMAT_UNROLL for (uint mb = 0u; mb < (MB_R); mb++) { \
-    \\    const uint rr = mb * 8u + yr0; \
-    \\    if (rr < nlive) { \
-    \\      *(device ulong2 *)(y + (size_t)(run0 + rr) * (size_t)(ODIM) + col_tg + yc) = \
-    \\          *(const threadgroup ulong2 *)(smem + rr * YS_STRIDE + yc); \
+    \\  SMAT_UNROLL for (uint mb0 = 0u; mb0 < (MB_R); mb0 += 2u) { \
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\    SMAT_UNROLL for (uint nb = 0u; nb < 4u; nb++) { \
+    \\      const uint c = sg * 32u + nb * 8u + uint(fm); \
+    \\      SMAT_UNROLL for (uint d = 0u; d < 2u; d++) { \
+    \\        if (mb0 + d < (MB_R)) { \
+    \\          const uint r = d * 8u + uint(fn); \
+    \\          smem[r * YS_STRIDE + c] = half(exl3_out(acc[nb][mb0 + d].thread_elements()[0])); \
+    \\          smem[(r + 1u) * YS_STRIDE + c] = half(exl3_out(acc[nb][mb0 + d].thread_elements()[1])); \
+    \\        } \
+    \\      } \
+    \\    } \
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    \\    SMAT_UNROLL for (uint d = 0u; d < 2u; d++) { \
+    \\      if (mb0 + d < (MB_R)) { \
+    \\        const uint rr = (mb0 + d) * 8u + yr; \
+    \\        if (rr < nlive) { \
+    \\          *(device ulong2 *)(y + (size_t)(run0 + rr) * (size_t)(ODIM) + col_tg + yc) = \
+    \\              *(const threadgroup ulong2 *)(smem + (d * 8u + yr) * YS_STRIDE + yc); \
+    \\        } \
+    \\      } \
     \\    } \
     \\  } \
     \\} while (0)
@@ -524,7 +483,7 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\const uint nlive = run_end - row;
     \\const device uint *tiles = (const device uint *)(trellis + (size_t)eid * (size_t)IT * (size_t)OT * (size_t)N) + (col0 / TILE) * PACKED_W;
     \\const size_t k_stride = (size_t)OT * (size_t)PACKED_W;
-    \\if (max_win <= 16u) {
+    \\if constexpr (MB <= 2u) {
     \\  if (nlive <= 8u) { SMAT_RUN(1u); } else { SMAT_RUN(2u); }
     \\} else {
     \\  switch ((nlive - 1u) >> 3u) {
@@ -537,8 +496,9 @@ pub const GEMM_SIMDMAT_SOURCE: [:0]const u8 =
     \\row = run_end;
     \\}
     \\#undef SMAT_RUN
-    \\#undef SMAT_LOAD_B
-    \\#undef SMAT_MMA_P
+    \\#undef SMAT_STEP
+    \\#undef SMAT_LOAD_X16
+    \\#undef SMAT_LOAD_X32
 ;
 
 pub const GEMM_NAX_INCLUDES: [:0]const u8 =
