@@ -69,6 +69,85 @@ pub fn activeFillWaitHook() ?FillWaitHook {
 
 pub fn noReady(_: *anyopaque, _: usize) anyerror!void {}
 
+/// NVMe selective-vs-full-layer I/O crossover: direct `pread`s of individual ~1–5 MiB STQ trellis
+/// spans across 8 `FillPool` workers reach ~87.5% (7/8) of coalesced full-layer sequential throughput.
+/// Returns true only when routed misses are at least 7/8 of full-layer misses; below that threshold,
+/// reading only the routed missed experts transfers strictly fewer effective bytes/IOPS.
+pub fn shouldReadAllOverSelective(missed_routed: u64, missed_all: u64) bool {
+    if (missed_all == 0 or missed_routed == 0) return false;
+    return missed_routed *| 8 >= missed_all *| 7;
+}
+
+/// Pre-router speculative full-layer `startPrefillSplit` crossover for a chunk of `rows` tokens
+/// routing `top_k` of `kept` experts. Under Zipfian MoE routing (effective occupancy concentration
+/// ~0.52), reaching >= 87.5% distinct expert coverage requires picks-per-expert `rows * top_k / kept >= 4`
+/// (e.g., `rows >= 256` for 384-expert top-6 DeepSeek-V4.1-Flash, avoiding blind full-layer reads on
+/// sparse `t = 128` CED tails and sparse small chunks).
+pub fn shouldPrefillAllExperts(rows: usize, top_k: usize, kept: usize) bool {
+    if (kept == 0 or top_k == 0 or rows == 0) return false;
+    return @as(u64, rows) *| @as(u64, top_k) >= @as(u64, kept) *| 4;
+}
+
+/// Selective-subset variant of `Engine.startPrefillSplit`: resolves and launches a non-blocking
+/// background `FillPool` read ONLY for the missed experts in `occurrences` instead of blindly
+/// reading all `kept` experts on sparse chunks. Pairs directly with `engine.finishPrefillSplitOn`
+/// and `engine.cancelPrefillSplit`, failing closed (`error.ExpertBindingMissing`) if a caller
+/// later requests an expert outside `occurrences`.
+pub fn startPrefillSplitFor(engine: anytype, layer_index: u16, occurrences: []const u16) !void {
+    engine.cancelPrefillSplit();
+    if (engine.geometry.drop != null) return error.ExpertDropped;
+    engine.defer_split_bank = true;
+    defer engine.defer_split_bank = false;
+    var prepared = engine.prepareHostStaged(layer_index, occurrences) catch |e| switch (e) {
+        error.SlabLeased => blk: {
+            _ = mlx.mlx_synchronize(engine.s);
+            engine.drainPendingReaders();
+            break :blk try engine.prepareHostStaged(layer_index, occurrences);
+        },
+        else => return e,
+    };
+    errdefer prepared.deinit();
+    const kept = engine.geometry.kept();
+    const expert_map = try engine.allocator.alloc(u16, kept);
+    errdefer engine.allocator.free(expert_map);
+    @memset(expert_map, std.math.maxInt(u16));
+    for (occurrences, prepared.remapped) |expert, slot| {
+        if (expert >= kept) return error.ExpertOutOfRange;
+        expert_map[expert] = slot;
+    }
+    prepared.freeRemapped();
+    prepared.remapped = expert_map;
+    const st = prepared.staged orelse {
+        engine.prefill_prep = prepared;
+        return;
+    };
+    var total_spans: usize = 0;
+    for (st.spans[0..st.stages()]) |list| total_spans += list.items.len;
+    if (total_spans == 0) {
+        engine.prefill_prep = prepared;
+        return;
+    }
+    const spans = try engine.allocator.alloc(io_mod.FillSpan, total_spans);
+    errdefer engine.allocator.free(spans);
+    var at: usize = 0;
+    for (st.spans[0..st.stages()]) |list| {
+        @memcpy(spans[at..][0..list.items.len], list.items);
+        at += list.items.len;
+    }
+    const task = engine.prefill_task orelse blk: {
+        const pool = engine.io_pool orelse return error.MissingFillPool;
+        const created = try PrefillTask.create(engine.allocator, pool, engine.fds);
+        engine.prefill_task = created;
+        break :blk created;
+    };
+    var plan = try io_mod.FillPlan.init(engine.allocator, spans, task.pool.opts.coalesce_max, task.pool.opts.workers, false);
+    plan.layer = @intCast(layer_index);
+    errdefer plan.deinit();
+    engine.prefill_spans = spans;
+    engine.prefill_prep = prepared;
+    task.submit(plan);
+}
+
 pub fn PrepareFor(comptime Deps: type) type {
     const Engine = Deps.Engine;
     const Prepared = Deps.Prepared;
@@ -402,7 +481,12 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
             const mapped = try self.allocator.alloc(u16, occurrences.len);
             errdefer self.allocator.free(mapped);
-            for (occurrences, mapped) |e, *d| d.* = prepared.remapped[e];
+            for (occurrences, mapped) |e, *d| {
+                if (e >= prepared.remapped.len) return error.ExpertOutOfRange;
+                const slot = prepared.remapped[e];
+                if (slot == std.math.maxInt(u16)) return error.ExpertBindingMissing;
+                d.* = slot;
+            }
             prepared.freeRemapped();
             prepared.remapped = mapped;
             return prepared;
@@ -486,11 +570,17 @@ pub fn PrepareFor(comptime Deps: type) type {
                 if (position[expert] >= 0) continue;
                 const g = gl.groups.groupOf(expert);
                 position[expert] = @intCast(next[g]);
+                var read: ScaleRead = .{ .expert = expert };
                 for (0..n) |ci| {
                     const source = self.store.spanAt(layer_index, expert, ci);
                     const dst = gl.unionRegion(&self.grouped_union[ci], g, ci, next[g]);
+                    if (ci % 3 != 0) {
+                        if (Deps.copyKeptScale(self, &txn, false, layer_index, expert, ci, dst[0..source.len])) continue;
+                        read.dst[ci] = dst[0..source.len];
+                    }
                     try self.fill_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
                 }
+                if (self.kept != null and read.dst[1].len > 0) try self.fill_scratch.scale_reads.append(self.allocator, read);
                 next[g] += 1;
             }
             var distinct: u64 = 0;
@@ -504,6 +594,7 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
             txn.markIoStarted();
             try runFill(self, layer_index, self.fill_scratch.spans.items, .{ .hits = 0, .misses = distinct, .overlap_mode = "union_overflow" });
+            try Deps.keepRead(self, layer_index, self.fill_scratch.scale_reads.items);
 
             try txn.publishAndLease(union_set);
             const remapped = try self.allocator.alloc(u16, occurrences.len);
@@ -525,6 +616,104 @@ pub fn PrepareFor(comptime Deps: type) type {
                 .workspace = true,
                 .ragged = &gl.union_ragged,
                 .held = txn.commit(),
+                .defer_to = self,
+            };
+        }
+
+        /// Staged/range-marked wide route for a tail-aliased borrowed layer: fills ONLY `self.grouped_union`
+        /// (`st.sets = 2`, `st.begun = .{ 0, n }`, leaving the wide-arena-aliased `layer.slabs` completely untouched),
+        /// copies kept scales from RAM, and enables both per-rate-group `stqRoutedStaged` overlap and async
+        /// `PrefillTask` execution without touching aliased tail pages.
+        fn prepareBorrowedStaged(self: *Engine, layer_index: u16, gl: *GroupedLayer, occurrences: []const u16) !Prepared {
+            std.debug.assert(gl.caches_made == gl.groups.count);
+            const tl_on = timeline.enabled();
+            const tl_t0 = if (tl_on) timeline.nowNs() else 0;
+            const layer = &self.layers[layer_index];
+            const n = quant.component_count;
+            if (self.grouped_union.len != n or gl.union_ragged.meta.ctx == null) return error.MissingExpertSlab;
+            for (occurrences) |expert| if (expert >= self.geometry.experts) return error.ExpertOutOfRange;
+            try self.route_scratch.begin(self.allocator, occurrences.len, self.geometry.experts);
+            defer self.route_scratch.end();
+            const position = self.route_scratch.position[0..self.geometry.experts];
+            @memset(position, -1);
+
+            const st = try self.allocator.create(Staged);
+            st.* = .{ .layer = layer_index, .gl = gl, .groups = gl.groups.count, .sets = 2 };
+            errdefer st.destroy(self.allocator);
+
+            var txn = FillTxn.init(self.allocator, null);
+            defer txn.deinit();
+            _ = try txn.beginSlabs(self.grouped_union, .all);
+
+            var cover: [1 + quant.rate_group_limit][n]?[2]usize = @splat(@splat(null));
+            var next: [quant.rate_group_limit]u32 = @splat(0);
+            for (occurrences) |expert| {
+                if (position[expert] >= 0) continue;
+                const g = gl.groups.groupOf(expert);
+                const pos_g = next[g];
+                position[expert] = @intCast(pos_g);
+                st.misses += 1;
+                var read: ScaleRead = .{ .expert = expert };
+                for (0..n) |ci| {
+                    const source = self.store.spanAt(layer_index, expert, ci);
+                    const dst = gl.unionRegion(&self.grouped_union[ci], g, ci, pos_g);
+                    if (ci % 3 != 0) {
+                        if (Deps.copyKeptScale(self, &txn, false, layer_index, expert, ci, dst[0..source.len])) continue;
+                        read.dst[ci] = dst[0..source.len];
+                    }
+                    const stage = if (ci % 3 == 0) 1 + g else 0;
+                    try st.spans[stage].append(self.allocator, gl.fillSpan(source, dst, g, ci));
+                    const at_dst = @intFromPtr(dst.ptr);
+                    const seen = &cover[stage][ci];
+                    seen.* = if (seen.*) |r| .{ @min(r[0], at_dst), @max(r[1], at_dst + dst.len) } else .{ at_dst, at_dst + dst.len };
+                }
+                if (self.kept != null and read.dst[1].len > 0) try st.scale_reads.append(self.allocator, read);
+                next[g] += 1;
+            }
+            const distinct = st.misses;
+            if (tl_on) {
+                const tl_end = timeline.nowNs();
+                const dur = if (tl_end > tl_t0) tl_end - tl_t0 else 0;
+                const tr = layer.route_trace.take();
+                const mean_dlogit: f64 = if (tr.flips > 0) tr.dlogit_sum / @as(f64, @floatFromInt(tr.flips)) else 0.0;
+                timeline.recordExpertRoute(@intCast(layer_index), dur, 0, distinct, tr.flips, mean_dlogit, tr.starved, 0, tr.pf_hit, tr.pf_wasted, tr.pf_late, "union_overflow");
+            }
+
+            if (self.range_marks) {
+                for (0..st.stages()) |stage| {
+                    var needed: usize = 0;
+                    for (cover[stage]) |range| if (range != null) {
+                        needed += 1;
+                    };
+                    try st.marks[stage].ensureUnusedCapacity(self.allocator, needed);
+                }
+                txn.dropWholeMarks();
+                for (0..st.stages()) |stage| for (cover[stage]) |range| if (range) |r| {
+                    st.markAssumeCapacity(stage, r);
+                };
+            }
+
+            const remapped = try self.allocator.alloc(u16, occurrences.len);
+            for (occurrences, remapped) |expert, *slot| {
+                const g = gl.groups.groupOf(expert);
+                slot.* = @intCast(gl.union_base[g] + @as(u32, @intCast(position[expert])));
+            }
+
+            // Transfer ONLY `self.grouped_union` fill-locks to `st` (`begun[0] == 0` keeps `layer.slabs` untouched).
+            st.begun = .{ 0, n };
+            txn.state = .committed;
+
+            layer.stats.unions += 1;
+            layer.stats.union_members += distinct;
+            layer.stats.misses += distinct;
+            layer.stats.groups += 1;
+            return .{
+                .allocator = self.allocator,
+                .remapped = remapped,
+                .quantized = true,
+                .workspace = true,
+                .ragged = &gl.union_ragged,
+                .staged = st,
                 .defer_to = self,
             };
         }
@@ -970,7 +1159,12 @@ pub fn PrepareFor(comptime Deps: type) type {
             if (!layer.active) return error.ExpertLayerAbsent;
             for (occurrences) |expert| if (self.isDropped(layer_index, expert)) return error.ExpertDropped;
             if (layer.grouped) |grouped| {
-                if (layer.borrowed) return prepareBorrowed(self, layer_index, grouped, occurrences);
+                if (layer.borrowed) {
+                    if (wide and layer.aliased and grouped.caches_made == grouped.groups.count) {
+                        return prepareBorrowedStaged(self, layer_index, grouped, occurrences);
+                    }
+                    return prepareBorrowed(self, layer_index, grouped, occurrences);
+                }
                 if (self.warm_cache_only and !self.plan.resident) {
                     const clamped = try self.allocator.alloc(u16, occurrences.len);
                     defer self.allocator.free(clamped);
