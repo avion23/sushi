@@ -3,8 +3,8 @@ const int l = threadgroup_position_in_grid.y, h0 = threadgroup_position_in_grid.
 const int wp = meta[0], window = meta[1], K = meta[2], nc = meta[3];
 const int H = q_shape[1];
 const int c1 = wp + l, c0 = metal::max(0, c1 - window + 1), nw = c1 - c0 + 1, total = nw + K;
-constexpr int RT = HB / 8, KC = KT / 8, NT = NSG * 32, TPH = NT / HB, NJ = KT / TPH;
-const int DS = D / NSG, DT = DS / 8, KT_STRIDE = D;
+constexpr int RT = HB / 8, KC = KT / 8, NT = NSG * 32, TPH = NT / HB, NJ = KT / TPH, SP_STRIDE = HB + 4;
+const int DS = D / NSG, DT = DS / 8;
 #ifdef SUSHI_METALLIB
 constexpr int D_CAP = 512, DT_CAP = D_CAP / (NSG * 8);
 #else
@@ -13,9 +13,8 @@ constexpr int D_CAP = D, DT_CAP = DT;
 const int d0 = int(sg) * DS;
 const short qid = short(lane) / 4;
 const short fm = (qid & 4) + ((short(lane) / 2) % 4), fn = (qid & 2) * 2 + (short(lane) % 2) * 2;
-alignas(16) threadgroup T kt[KT * D_CAP];
-threadgroup float sp[NSG * HB * KT];
-threadgroup T ph[HB * KT], pl[HB * KT];
+alignas(16) threadgroup float sp[NSG * KT * SP_STRIDE];
+alignas(16) threadgroup float pf[HB * KT];
 threadgroup float cr[HB], rl[HB];
 const int hh = int(tid) / TPH, sub = int(tid) % TPH;
 constexpr float LOG2E = 1.4426950408889634f;
@@ -23,63 +22,61 @@ const float sink_val = sushi_fc_ld(sink, h0 + hh, ST_DT) * LOG2E;
 const bool sink_fin = metal::isfinite(sink_val);
 float m = sink_fin ? sink_val : -INFINITY, lsum = sink_fin ? 1.0f : 0.0f;
 const float scale = scal[0] * LOG2E;
-metal::simdgroup_matrix<T, 8, 8> qf[RT][DT_CAP];
+metal::simdgroup_matrix<T, 8, 8> qt[RT][DT_CAP];
 metal::simdgroup_matrix<float, 8, 8> o[RT][DT_CAP];
 #pragma clang loop unroll(full)
 for (int r = 0; r < RT; ++r)
   #pragma clang loop unroll(full)
   for (int d = 0; d < DT_CAP; ++d) {
     if (d >= DT) break;
-    metal::simdgroup_load(qf[r][d], q + (size_t(l) * H + h0 + r * 8) * D + d0 + d * 8, D);
+    metal::simdgroup_load(qt[r][d], q + (size_t(l) * H + h0 + r * 8) * D + d0 + d * 8, D, metal::ulong2(0, 0), true);
     o[r][d] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   }
-bool any_ran = false;
 for (int t0 = 0; t0 < total; t0 += KT) {
-  int lane_src = -1;
-  if (lane < KT) {
-    const int t = t0 + int(lane);
-    if (t < nw) lane_src = c0 + t;
-    else if (t < total) { const int c = topk[size_t(l) * K + t - nw]; if (c >= 0 && c < nc) lane_src = -2 - c; }
+  const int t = t0 + int(lane % KT);
+  int row_source = -1;
+  if (t < nw) row_source = c0 + t;
+  else if (t < total) {
+    const int c = topk[size_t(l) * K + t - nw];
+    if (c >= 0 && c < nc) row_source = -2 - c;
   }
-  if (!metal::simd_any(lane < KT && lane_src != -1)) continue;
-  if (any_ran) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-  any_ran = true;
-  auto source_row = [&](int j) { return metal::simd_shuffle(lane_src, ushort(j)); };
-  for (int i = int(tid); i < KT * (D / 8); i += NT) {
-    const int j = i / (D / 8), cc = i % (D / 8), src = source_row(j);
-    metal::uint4 v = metal::uint4(0);
-    if (src >= 0) v = ((const device metal::uint4*)(keys + size_t(src) * D))[cc];
-    else if (src != -1) v = ((const device metal::uint4*)(comp + size_t(-2 - src) * D))[cc];
-    ((threadgroup metal::uint4*)(kt + j * KT_STRIDE))[cc] = v;
-  }  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-  metal::simdgroup_matrix<float, 8, 8> s[RT][KC];
+  if (!metal::simd_any(row_source != -1)) continue;
+  auto source_row = [&](int j) { return metal::simd_shuffle(row_source, ushort(j)); };
+  metal::simdgroup_matrix<T, 8, 8> kv[KC][DT_CAP];
+  metal::simdgroup_matrix<float, 8, 8> s[KC][RT];
   #pragma clang loop unroll(full)
-  for (int r = 0; r < RT; ++r)
+  for (int c = 0; c < KC; ++c) {
     #pragma clang loop unroll(full)
-    for (int c = 0; c < KC; ++c) s[r][c] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-  #pragma clang loop unroll(full)
-  for (int d = 0; d < DT_CAP; ++d) {
-    if (d >= DT) break;
-    metal::simdgroup_matrix<T, 8, 8> b[KC];
+    for (int r = 0; r < RT; ++r) s[c][r] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const int src = source_row(c * 8 + fm);
+    const device T* rp = (src >= 0) ? (keys + size_t(src) * D + d0) : ((src < -1) ? (comp + size_t(-2 - src) * D + d0) : nullptr);
     #pragma clang loop unroll(full)
-    for (int c = 0; c < KC; ++c) metal::simdgroup_load(b[c], kt + c * 8 * D + d0 + d * 8, D, metal::ulong2(0, 0), true);
-    #pragma clang loop unroll(full)
-    for (int r = 0; r < RT; ++r)
+    for (int d = 0; d < DT_CAP; ++d) {
+      if (d >= DT) break;
+      const metal::vec<T, 2> pair = rp ? *(const device metal::vec<T, 2>*)(rp + d * 8 + fn) : metal::vec<T, 2>(T(0));
+      kv[c][d].thread_elements()[0] = pair[0];
+      kv[c][d].thread_elements()[1] = pair[1];
       #pragma clang loop unroll(full)
-      for (int c = 0; c < KC; ++c) metal::simdgroup_multiply_accumulate(s[r][c], qf[r][d], b[c], s[r][c]);
+      for (int r = 0; r < RT; ++r) metal::simdgroup_multiply_accumulate(s[c][r], kv[c][d], qt[r][d], s[c][r]);
+    }
   }
   #pragma clang loop unroll(full)
-  for (int r = 0; r < RT; ++r)
+  for (int c = 0; c < KC; ++c)
     #pragma clang loop unroll(full)
-    for (int c = 0; c < KC; ++c) metal::simdgroup_store(s[r][c], sp + (int(sg) * HB + r * 8) * KT + c * 8, KT);
+    for (int r = 0; r < RT; ++r) {
+      const auto e = s[c][r].thread_elements();
+      *(threadgroup float2*)(sp + (int(sg) * KT + c * 8 + fm) * SP_STRIDE + r * 8 + fn) = float2(e[0], e[1]);
+    }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   float sv[NJ], tmax = -INFINITY;
+  #pragma clang loop unroll(full)
   for (int jj = 0; jj < NJ; ++jj) {
     const int j = sub + jj * TPH;
     float v = -INFINITY;
     if (source_row(j) != -1) {
       float a = 0.0f;
-      for (int g = 0; g < NSG; ++g) a += sp[(g * HB + hh) * KT + j];
+      #pragma clang loop unroll(full)
+      for (int g = 0; g < NSG; ++g) a += sp[(g * KT + j) * SP_STRIDE + hh];
       v = a * scale;
       if (!metal::isfinite(v)) v = -INFINITY;
     }
@@ -89,13 +86,12 @@ for (int t0 = 0; t0 < total; t0 += KT) {
   for (int off = TPH / 2; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
   const float mn = metal::max(m, tmax), corr = (m > -INFINITY) ? metal::exp2(m - mn) : 0.0f;
   float psum = 0.0f;
+  #pragma clang loop unroll(full)
   for (int jj = 0; jj < NJ; ++jj) {
     const int j = sub + jj * TPH;
     const float p = (sv[jj] > -INFINITY) ? metal::exp2(sv[jj] - mn) : 0.0f;
-    const T hi = T(p);
     psum += p;
-    ph[hh * KT + j] = hi;
-    pl[hh * KT + j] = T(p - float(hi));
+    pf[hh * KT + j] = p;
   }
   for (int off = TPH / 2; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off));
   lsum = lsum * corr + psum;
@@ -116,22 +112,17 @@ for (int t0 = 0; t0 < total; t0 += KT) {
   }
   #pragma clang loop unroll(full)
   for (int c = 0; c < KC; ++c) {
-    metal::simdgroup_matrix<T, 8, 8> a_hi[RT], a_lo[RT];
+    metal::simdgroup_matrix<float, 8, 8> af[RT];
     #pragma clang loop unroll(full)
-    for (int r = 0; r < RT; ++r) {
-      metal::simdgroup_load(a_hi[r], ph + r * 8 * KT + c * 8, KT);
-      metal::simdgroup_load(a_lo[r], pl + r * 8 * KT + c * 8, KT);
-    }
+    for (int r = 0; r < RT; ++r) metal::simdgroup_load(af[r], pf + r * 8 * KT + c * 8, KT);
     #pragma clang loop unroll(full)
     for (int d = 0; d < DT_CAP; ++d) {
       if (d >= DT) break;
-      metal::simdgroup_matrix<T, 8, 8> v;
-      metal::simdgroup_load(v, kt + c * 8 * D + d0 + d * 8, D);
+      metal::simdgroup_matrix<float, 8, 8> vf;
+      vf.thread_elements()[0] = float(kv[c][d].thread_elements()[0]);
+      vf.thread_elements()[1] = float(kv[c][d].thread_elements()[1]);
       #pragma clang loop unroll(full)
-      for (int r = 0; r < RT; ++r) {
-        metal::simdgroup_multiply_accumulate(o[r][d], a_lo[r], v, o[r][d]);
-        metal::simdgroup_multiply_accumulate(o[r][d], a_hi[r], v, o[r][d]);
-      }
+      for (int r = 0; r < RT; ++r) metal::simdgroup_multiply_accumulate(o[r][d], af[r], vf, o[r][d]);
     }
   }
 }
