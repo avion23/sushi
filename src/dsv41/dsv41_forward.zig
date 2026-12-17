@@ -993,6 +993,7 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
 
     const max_depth = dsv41_model.maxSpecDepth(m);
     var depth = @min(rows.spec_gate.targetDepth(), max_depth);
+    moe_mod.pollSpecPrefetches(m.moeCtx(), &rows.spec_ring);
     while (rows.spec_ring.len >= JoinedSpecRing.cap or (depth > 1 and rows.spec_ring.len >= depth)) {
         _ = try settleOldestRows(m, ps, joined, rows, total_rows, true);
         on = eligible and rows.spec_gate.canSpec(m.route_spec_rebuilds);
@@ -1057,6 +1058,7 @@ fn passLayerRowsWithAnchor(m: *Model, ps: []Pass, joined: *Shared, li: usize, ro
     while (rows.spec_ring.len > depth) {
         _ = try settleOldestRows(m, ps, joined, rows, total_rows, true);
     }
+    moe_mod.pollSpecPrefetches(m.moeCtx(), &rows.spec_ring);
 }
 
 const JoinedBuildOut = struct {

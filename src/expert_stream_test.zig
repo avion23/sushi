@@ -12,7 +12,9 @@ const quant = @import("expert_quant.zig");
 const plan_mod = @import("expert_plan.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const cache_mod = @import("expert_stream/cache.zig");
+const prefetch_mod = @import("expert_stream/prefetch.zig");
 const slabs_mod = @import("expert_stream/slabs.zig");
+const ssd_io_governor = @import("ssd_io_governor.zig");
 const sut = @import("expert_stream.zig");
 const AsyncTask = sut.AsyncTask;
 const BREAKDOWN_EVERY = sut.BREAKDOWN_EVERY;
@@ -20,7 +22,6 @@ const CacheSnapshot = sut.CacheSnapshot;
 const Component = sut.Component;
 const Engine = sut.Engine;
 const ExpertStore = sut.ExpertStore;
-const FILL_WORKERS = sut.FILL_WORKERS;
 const FillWaitHook = sut.FillWaitHook;
 const Geometry = sut.Geometry;
 const GroupCache = sut.GroupCache;
@@ -3452,7 +3453,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
 
 test "expert stream: the bounce bill covers the default serving pool and the prefetch pool" {
     const opts: Options = .{};
-    try std.testing.expect((opts.io_workers + FILL_WORKERS) * opts.bounce_size <= plan_mod.BOUNCE_BYTES);
+    try std.testing.expect(opts.io_workers * opts.bounce_size + prefetch_mod.SERVE_FILL_WORKERS * prefetch_mod.PREFETCH_BOUNCE_CAP <= plan_mod.BOUNCE_BYTES);
 }
 
 test "expert stream: CPU-only refill paths (probeReadRate, restoreLayer, releaseAliasLease, warmCache) release slab leases immediately" {
@@ -4038,4 +4039,125 @@ test "expert stream prefetch: two-phase staged prefetch supports non-contiguous 
     try t.expect(gl.caches[0].expert_to_slot[0] >= 0);
     q.spans[idx] = orig;
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}
+
+test "expert stream prepareGrouped: overlapped FillPool + copyKeptScale matches source bytes on cache and union paths and rolls back cleanly on fill error" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer: u16 = 1;
+
+    try eng.keepScales();
+    try eng.preloadKeptScales();
+    const kept_before = eng.kept.?.served;
+    const gl = eng.layers[layer].grouped.?;
+
+    // Direct cache-miss fill (!use_union).
+    {
+        var p = try eng.prepareHost(layer, &.{ 0, 2 });
+        defer p.deinitImmediate();
+        try t.expect(!p.workspace);
+        try t.expect(eng.kept.?.served > kept_before);
+        try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+    }
+
+    // Union overflow fill (use_union): group 0 holds 1 slot and requests {0 (HIT), 1 (MISS)}.
+    const kept_before_union = eng.kept.?.served;
+    {
+        var p = try eng.prepareHost(layer, &.{ 0, 1, 2 });
+        defer p.deinitImmediate();
+        try t.expect(p.workspace);
+        try t.expect(eng.kept.?.served > kept_before_union);
+        for ([_]u16{ 0, 1, 2 }, p.remapped) |expert, global_union_slot| {
+            const g = gl.groups.groupOf(expert);
+            const pos: usize = global_union_slot - gl.union_base[g];
+            for (0..quant.component_count) |ci| {
+                const span = eng.store.spanAt(layer, expert, ci);
+                const want = fx.source_file[@intCast(span.offset)..][0..@intCast(span.len)];
+                const got = gl.unionRegion(&eng.grouped_union[ci], g, ci, pos)[0..want.len];
+                try t.expectEqualSlices(u8, want, got);
+            }
+        }
+        try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+    }
+
+    // Error rollback: past-EOF trellis span joins FillPool cleanly and leaves slabs un-wedged.
+    try t.expect(gl.caches[0].expert_to_slot[0] >= 0);
+    try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[1]);
+    const q = &eng.store.quantized.?;
+    const bad_idx = (@as(usize, layer) * q.geometry.experts + 1) * quant.component_count + 0;
+    const saved_span = q.spans[bad_idx];
+    q.spans[bad_idx].offset = fx.source_file.len + 4096;
+    defer q.spans[bad_idx] = saved_span;
+
+    try t.expectError(error.FillSpanPastEof, eng.prepareHost(layer, &.{1}));
+    for (eng.layers[layer].slabs) |op| {
+        try t.expect(op.slab.?.stateOf() != .filling);
+    }
+    try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[1]);
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+
+    q.spans[bad_idx] = saved_span;
+    {
+        var recovered = try eng.prepareHost(layer, &.{1});
+        defer recovered.deinitImmediate();
+        try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+    }
+}
+
+test "expert stream prefetch: 8-worker Prefetcher respects BOUNCE_BYTES, yields to ssd_io_governor P0, and caps idle parked buffers" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer: u16 = 1;
+
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+    try t.expectEqual(prefetch_mod.SERVE_FILL_WORKERS, pf.pool.opts.workers);
+    try t.expect(pf.pool.opts.bounce_cap <= prefetch_mod.PREFETCH_BOUNCE_CAP);
+    try t.expect(pf.pool.opts.coalesce_max <= pf.pool.opts.bounce_cap);
+    try t.expectEqual(@as(usize, 16), prefetch_mod.Prefetcher.parked_max);
+
+    const gov = ssd_io_governor.global();
+    gov.enterP0();
+    const P0Release = struct {
+        fn run(g: *ssd_io_governor.Governor) void {
+            const sleep_3ms: std.c.timespec = .{ .sec = 0, .nsec = 3_000_000 };
+            _ = std.c.nanosleep(&sleep_3ms, null);
+            g.exitP0();
+        }
+    };
+    const rel = try std.Thread.spawn(.{}, P0Release.run, .{gov});
+    defer rel.join();
+
+    eng.prefetch(layer, &.{0}, &.{1.0}, 1, 1, 1);
+    eng.prefetchWait(layer);
+    try t.expectEqual(@as(u64, 1), pf.jobs_run.load(.acquire));
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+
+    const page = io_mod.pageSize();
+    const chunk_len = std.mem.alignForward(usize, 4 * 1024 * 1024, page);
+    {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        pf.mu.lockUncancelable(io);
+        for (&pf.parked) |*slot| {
+            if (slot.buf.len == 0) {
+                slot.buf = try t.allocator.alignedAlloc(u8, .fromByteUnits(io_mod.align_bytes), chunk_len);
+            }
+            slot.valid = true;
+            _ = pf.live.fetchAdd(1, .release);
+        }
+        pf.mu.unlock(io);
+    }
+    pf.clearEncodeHolds();
+    var idle_bytes: usize = 0;
+    for (&pf.parked) |*slot| {
+        try t.expect(!slot.valid);
+        idle_bytes += slot.buf.len;
+    }
+    try t.expect(idle_bytes <= prefetch_mod.Prefetcher.parked_retain_total_cap);
 }

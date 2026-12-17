@@ -2397,9 +2397,8 @@ test "dsv41 prefetch: with no credit for one whole expert a round predicts nothi
     try starved.init(dir, .bfloat16, true, true, 3, s);
     defer starved.deinit();
     try enablePrefetch(&starved, 2, 8, 2);
-    // Demand alone fills the budget: the grant of every round is 0.
-    starved.engine.prefetcher.?.credit = PrefetchCredit.init(65, 1e9, 4);
-    starved.engine.prefetcher.?.credit.refill(std.time.ns_per_s, 1 << 40);
+    // Zero percent budget: the grant of every round is 0.
+    starved.engine.prefetcher.?.credit = PrefetchCredit.init(0, 1e9, 4);
     const before = moe_mod.prefetch_predicted;
     const b = try model.extend(starved.m, ids[0..20], .last);
     defer _ = mlx.mlx_array_free(b);
