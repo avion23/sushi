@@ -721,7 +721,7 @@ pub fn stqRouted(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const e
 /// Read-only pre-check for `DecodeOverlap` eligibility on `stqRouted`: verifies that the subsequent
 /// HIT+MISS overlap path (`.array`/`.array_expand` subset finish OR `.layer` shared-redo) is guaranteed
 /// eligible BEFORE `beginDecodeOverlap` launches HIT GEMMs or copies `down.svh`.
-pub fn canStqRoutedOverlap(rb: *const exl3.Ragged, x: A, topk: usize, limit: c_int, shared: SharedOp) bool {
+pub fn canStqRoutedOverlap(dec: exl3.format.Decode, rb: *const exl3.Ragged, x: A, topk: usize, limit: c_int, shared: SharedOp) bool {
     const rows = dim(x, 0);
     if (rows == 0 or rows > exl3.kernels.DECODE_ROWS_MAX or topk == 0) return false;
     return switch (shared) {
@@ -729,6 +729,7 @@ pub fn canStqRoutedOverlap(rb: *const exl3.Ragged, x: A, topk: usize, limit: c_i
         .layer => |sl| blk: {
             if (sl.expand != null or w_mod.sharedLora(sl.ly)) break :blk false;
             const se = w_mod.sharedBank(sl.ly) orelse break :blk false;
+            exl3.kernels.setDecodeParams(dec);
             break :blk exl3.rate_groups.canSharedRedo(x, rb, @intCast(rows), @intCast(topk), se, limit);
         },
     };

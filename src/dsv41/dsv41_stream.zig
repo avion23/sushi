@@ -827,9 +827,10 @@ pub const StqStream = struct {
         const limit: c_int = @intFromFloat(self.cfg.swiglu_limit);
         const can_overlap = !wide and self.overlap and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer)) and blk: {
             const gl = self.engine.layers[layer].grouped orelse break :blk false;
-            break :blk moe_mod.canStqRoutedOverlap(&gl.cache_ragged, x, topk, limit, shared);
+            break :blk moe_mod.canStqRoutedOverlap(self.cfg.expert_dec.?, &gl.cache_ragged, x, topk, limit, shared);
         };
         if (dry and can_overlap and plan_api.choose(@src(), bool, false)) {
+            if (on_engine) try mlx.engine.warmCopySpans();
             var hit_prep = try self.engine.prepareDry(@intCast(layer), host, false);
             defer hit_prep.deinit();
             var miss_prep = try self.engine.prepareDry(@intCast(layer), host, true);
@@ -859,7 +860,8 @@ pub const StqStream = struct {
             return try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, limit, hit_rb, x, hit_local, wts, shared);
         }
         if (!dry and can_overlap) {
-            if (try self.engine.beginDecodeOverlap(@intCast(layer), host)) |ov_val| {
+            const min_hits: usize = if (shared != .layer) 2 else 1;
+            if (try self.engine.beginDecodeOverlap(@intCast(layer), host, min_hits)) |ov_val| {
                 var ov = ov_val;
                 defer ov.deinit();
                 errdefer _ = mlx.mlx_synchronize(sc.s);
@@ -870,14 +872,18 @@ pub const StqStream = struct {
                     // `FillPool` reads MISSes asynchronously into disjoint `grouped_union` slabs.
                     const hit_down = try moe_mod.stqRoutedOverlapHits(sc, self.cfg.expert_dec.?, limit, ov.cacheBank(), x, ov.hitSlotIds(), ov.hitPositions(), topk);
                     if (on_engine) try mlx.engine.submit() else try w_mod.submit(hit_down);
-                    // Join async SSD `pread` and publish+lease `grouped_union`, deferring `layer.slabs` copy-back
-                    // until AFTER the GPU MISS+reduce pass has been submitted!
+                    // Join async SSD `pread` and publish+lease `grouped_union`, then encode GPU cache promotion
+                    // into the same Cooler pass right before `submit()` so `promoteAndDefer()` does zero CPU copy.
                     const union_rb = try ov.joinUnion();
                     const union_slots = try self.fillSlots(gpa, ov.unionSlots());
                     const union_local = try sc.ints(union_slots, mlx.getShape(idx));
                     const out = try moe_mod.stqRoutedOverlapFinish(sc, self.cfg.expert_dec.?, limit, union_rb, x, union_local, ov.unionSlots(), wts, shared, hit_down, ov.hitPositions(), ov.missPositions());
-                    if (on_engine) try mlx.engine.submit() else try w_mod.submit(out);
-                    // Overlap `grouped_union -> layer.slabs` cache promotion (disjoint victim slots) behind GPU MISS+reduce.
+                    if (on_engine) {
+                        try ov.encodeGpuPromote();
+                        try mlx.engine.submit();
+                    } else {
+                        try w_mod.submit(out);
+                    }
                     try ov.promoteAndDefer();
                     self.decode_overlap_routes += 1;
                     const st_now = self.engine.layers[@intCast(layer)].stats;
@@ -885,7 +891,7 @@ pub const StqStream = struct {
                     return out;
                 }
                 // Shared-fused (`.layer`) overlap: HITs + shared_expert on `gl.cache_ragged` while misses stream into
-                // `grouped_union`, then `stqRoutedRedo` submitted BEFORE deferred `layer.slabs` promotion.
+                // `grouped_union`, then `stqRoutedRedo` + GPU cache promotion submitted together before `promoteAndDefer`.
                 const hit_slots = try self.fillSlots(gpa, ov.hitSlots());
                 const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
                 var kept: exl3.rate_groups.Kept = .{};
@@ -897,7 +903,12 @@ pub const StqStream = struct {
                     const union_slots = try self.fillSlots(gpa, ov.unionSlots());
                     const union_local = try sc.ints(union_slots, mlx.getShape(idx));
                     if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, limit, union_rb, x, union_local, ov.unionSlots(), wts, shared, kept, ov.missPositions())) |out| {
-                        if (on_engine) try mlx.engine.submit() else try w_mod.submit(out);
+                        if (on_engine) {
+                            try ov.encodeGpuPromote();
+                            try mlx.engine.submit();
+                        } else {
+                            try w_mod.submit(out);
+                        }
                         try ov.promoteAndDefer();
                         self.decode_overlap_routes += 1;
                         const st_now = self.engine.layers[@intCast(layer)].stats;
@@ -4701,7 +4712,7 @@ test "dsv41 stream: DecodeOverlap harvests parked prefetches via prefetchClaimRo
 
     // 1. beginDecodeOverlap harvests parked expert 5 via prefetchClaimRoute (0 drops!), making {0, 5} HITs and only {1} a MISS!
     {
-        var ov = (try eng.beginDecodeOverlap(layer, &.{ 0, 5, 1 })).?;
+        var ov = (try eng.beginDecodeOverlap(layer, &.{ 0, 5, 1 }, 2)).?;
         defer ov.deinit();
 
         try testing.expectEqual(harvest_before + 1, pf.claims_parked_harvest.load(.acquire));
@@ -4736,7 +4747,7 @@ test "dsv41 stream: DecodeOverlap harvests parked prefetches via prefetchClaimRo
     var snap1 = try expert_cache.CacheSnapshot.take(testing.allocator, &gl.caches[1]);
     defer snap1.deinit(testing.allocator);
     {
-        var ov = (try eng.beginDecodeOverlap(layer, &.{ 0, 6 })).?;
+        var ov = (try eng.beginDecodeOverlap(layer, &.{ 0, 6 }, 1)).?;
         defer ov.deinit();
         _ = try ov.joinUnion();
         // Simulate GPU MISS error before `promoteAndDefer()` by letting `ov.deinit()` roll back.
@@ -4747,6 +4758,125 @@ test "dsv41 stream: DecodeOverlap harvests parked prefetches via prefetchClaimRo
     try testing.expectEqualSlices(bool, snap1.ready, gl.caches[1].ready);
     for (eng.grouped_union) |op| try testing.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
     for (eng.layers[layer].slabs) |op| try testing.expect(op.slab.?.stateOf() != .leased and op.slab.?.stateOf() != .filling);
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try testing.expectEqual(base_timeouts, slabs_mod.slab_release_timeouts.load(.monotonic));
+}
+
+test "dsv41 stream: DecodeOverlap GPU promoteCache copies admitted misses bit-exact with zero fill_marks and enforces min_hits" {
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const fill_marks = @import("../fill_marks.zig");
+    const quant = @import("../expert_quant.zig");
+    const slabs_mod = @import("../expert_stream/slabs.zig");
+    const core = @import("../tensor/core.zig");
+
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const base_marks = fill_marks.live.load(.acquire);
+    const base_timeouts = slabs_mod.slab_release_timeouts.load(.monotonic);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSyntheticStqPack(tmp.dir, 4, 256, 128);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const geom: stream.Geometry = .{
+        .layers = 3,
+        .experts = 8,
+        .hidden = 256,
+        .intermediate = 128,
+        .first_moe_layer = 1,
+        .exl3_n = 32,
+    };
+    const whole = blk: {
+        var res = try stream.Engine.initWithOptions(testing.allocator, dir_path, geom, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        defer res.deinit();
+        break :blk res.plan.cache_bytes;
+    };
+    var eng = try stream.Engine.initWithOptions(testing.allocator, dir_path, geom, (whole * 3) / 4, s, .{ .layout = .exl3_k4, .io_workers = 2, .bounce_size = 1 << 20 });
+    defer eng.deinit();
+    const layer: u16 = 1;
+    const gl = eng.layers[layer].grouped.?;
+
+    // Warm {0 (g0), 4 (g1)}.
+    {
+        var p = try eng.prepareHost(layer, &.{ 0, 4 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // Guard 1: min_hits = 2 rejects hits == 1 cleanly without mutating caches, while hits >= 2 engages.
+    try testing.expect((try eng.beginDecodeOverlap(layer, &.{ 0, 5 }, 2)) == null);
+    try testing.expectEqual(@as(i32, -1), gl.caches[1].expert_to_slot[1]); // expert 5 untouched
+
+    // Snapshot untouched g0 slot (expert 0) bytes across all 9 components before GPU promotion of g1 miss (expert 5).
+    const g0_slot: usize = @intCast(gl.caches[0].expert_to_slot[0]);
+    var untouched_ref: [quant.component_count][]u8 = undefined;
+    var saved_n: usize = 0;
+    defer for (untouched_ref[0..saved_n]) |b| testing.allocator.free(b);
+    for (0..quant.component_count) |ci| {
+        untouched_ref[ci] = try testing.allocator.dupe(u8, gl.cacheRegion(&eng.layers[layer].slabs[ci], 0, ci, g0_slot));
+        saved_n += 1;
+    }
+
+    // GPU promotion path on Cooler: beginDecodeOverlap -> joinUnion -> encodeGpuPromote -> submit -> promoteAndDefer.
+    var promoted_union_pos: usize = 0;
+    {
+        var ov = (try eng.beginDecodeOverlap(layer, &.{ 0, 0, 5 }, 2)).?;
+        defer ov.deinit();
+        _ = try ov.joinUnion();
+        promoted_union_pos = ov.unionSlots()[2] - gl.union_base[1];
+
+        try ov.encodeGpuPromote();
+        try testing.expect(ov.gpu_promote_encoded);
+        // CRITICAL: layer.slabs MUST have zero fill_marks before submit() so ReadsFillingSlab cannot trigger.
+        try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        try mlx.engine.submit();
+        try ov.promoteAndDefer();
+        try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        // Both grouped_union and layer.slabs must be `.leased` (blocking Prefetcher.commitStaged).
+        for (eng.grouped_union) |op| try testing.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        for (eng.layers[layer].slabs) |op| try testing.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        try testing.expectError(error.SlabLeased, eng.layers[layer].slabs[0].slab.?.tryBeginFill());
+    }
+    try core.sync();
+    eng.drainPendingReaders();
+    for (eng.layers[layer].slabs) |op| try testing.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+
+    // Verify admitted miss (expert 5 in g1) landed bit-for-bit identical to grouped_union across all 9 components,
+    // and untouched g0 slot (expert 0) remained bit-for-bit unchanged.
+    const g1_slot: usize = @intCast(gl.caches[1].expert_to_slot[1]);
+    try testing.expect(gl.caches[1].ready[g1_slot]);
+    for (0..quant.component_count) |ci| {
+        const want = gl.unionRegion(&eng.grouped_union[ci], 1, ci, promoted_union_pos);
+        const got = gl.cacheRegion(&eng.layers[layer].slabs[ci], 1, ci, g1_slot);
+        try testing.expectEqualSlices(u8, want, got);
+        const still = gl.cacheRegion(&eng.layers[layer].slabs[ci], 0, ci, g0_slot);
+        try testing.expectEqualSlices(u8, untouched_ref[ci], still);
+    }
+
+    // Rollback after encodeGpuPromote() (before promoteAndDefer()): invalidates unready victim slot (g1),
+    // preserves ready hit slot (g0), leaves zero fill_marks and zero leased slabs.
+    {
+        var ov = (try eng.beginDecodeOverlap(layer, &.{ 0, 6 }, 1)).?;
+        defer ov.deinit();
+        _ = try ov.joinUnion();
+        try ov.encodeGpuPromote();
+        try mlx.engine.submit();
+        try core.sync();
+        // Deliberately omit promoteAndDefer() -> rollback must invalidate unready g1 victim slot.
+    }
+    try testing.expectEqual(@as(i32, @intCast(g0_slot)), gl.caches[0].expert_to_slot[0]);
+    try testing.expect(gl.caches[0].ready[g0_slot]);
+    try testing.expectEqual(@as(i32, -1), gl.caches[1].expert_to_slot[2]); // expert 6 not marked ready
+    for (eng.grouped_union) |op| try testing.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    for (eng.layers[layer].slabs) |op| try testing.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
     try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
     try testing.expectEqual(base_timeouts, slabs_mod.slab_release_timeouts.load(.monotonic));
 }

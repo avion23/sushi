@@ -2401,6 +2401,20 @@ const static_specs = [_]KernelSpec{
             .{ .name = "OT", .kind = .fc_dtype, .dtypes = &floats },
         },
     },
+
+    // ── src/tensor/ops.zig (batched GPU slab span copy for DecodeOverlap cache promotion) ──
+    .{
+        .name = "sushi_copy_spans_u4",
+        .source = if (custom.is_codegen) @embedFile("../kernels/copy_spans_u4.metal") else "",
+        .inputs = &.{
+            .{ .name = "src", .ty = fix(.uint8) },
+            .{ .name = "spans", .ty = fix(.uint32) },
+            .{ .name = "n_spans", .ty = fix(.uint32), .scalar = true },
+        },
+        .outputs = &.{
+            .{ .name = "dst", .ty = fix(.uint8) },
+        },
+    },
 };
 
 const all_specs = static_specs ++ vqmm_ks_specs ++ vqmm_msg_specs;

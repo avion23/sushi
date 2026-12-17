@@ -1281,6 +1281,22 @@ pub fn openDispatches() u32 {
     return if (enabled) core.openDispatches() else 0;
 }
 
+pub const CopySpan = ops.CopySpan;
+
+/// Pre-compiles `sushi_copy_spans_u4` ahead of `core.seal()`.
+pub fn warmCopySpans() !void {
+    if (enabled) try ops.warmCopySpans();
+}
+
+/// Encodes batched GPU byte-span copies from `src` into `dst` inside the open Cooler pass.
+pub fn copySpans(src: A, dst: A, spans: []const CopySpan) !void {
+    if (!enabled) return core.refusing("copySpans requires Cooler engine enabled", error.TensorUnsupported);
+    if (!core.isOurs(src) or !core.isOurs(dst)) return core.refusing("copySpans requires Cooler-owned src and dst tensors", error.TensorUnsupported);
+    const src_t = try core.ready(src);
+    const dst_t = try core.ready(dst);
+    try ops.copySpans(src_t, dst_t, spans);
+}
+
 pub fn mlx_synchronize(s: S) c_int {
     _ = s;
     core.sync() catch |e| return fail("synchronize", e);

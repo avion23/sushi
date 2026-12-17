@@ -1754,7 +1754,16 @@ pub fn canSharedRedo(x: mlx.mlx_array, rb: *const Ragged, rows: c_int, topk: c_i
     if (!policy.modeAdmitsBank(.ungated_fused, geo, ov)) return false;
     if (sharedRate(se, rb, @intCast(rows)) == null) return false;
     const dp = policy.decodePolicy(.ungated_fused, geo, rows, @intCast(n), device.current(), sharedHasScales(se), ov);
-    return dp.eligible;
+    if (!dp.eligible) return false;
+    // Reject routes that would use M5 sorted NAX (`rows = 9..16`): `stqRoutedKept` passes `keep != null`,
+    // which bypasses the sorted-NAX branch in `moeDecodeClampedSharedFusedWith` and drops to ungrouped SIMD.
+    if (limit >= 0 and rb.count <= DIRECT_PLANES and sharedServed(se, rb)) {
+        if (dp.routed_nax_prefill) return false;
+        if (dp.wantsRoutedI8(rows, kernels.int8_moe_force) and
+            rateGroupsInt8Serves(rb, kernels.activeDecode()) and
+            sharedInt8Serves(se, rb)) return false;
+    }
+    return true;
 }
 
 /// Read-only pre-check for `moeDecodeDownSubset` + `moeDecodeClampedOverlapFinish` eligibility

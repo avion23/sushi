@@ -74,6 +74,7 @@ pub fn warmKernelsFor(m: *Model, scope: WarmScope) !void {
         }
     };
     if (scope == .all or !m.onEngine()) try warmOwnGreedyHead(m);
+    if (scope == .all and m.onEngine()) try mlx.engine.warmCopySpans();
     var ids: [exl3.kernels.DECODE_ROWS_MAX]u32 = undefined;
     for (&ids, 0..) |*t, i| t.* = @intCast(i % m.cfg.vocab);
     if (scope == .all and canDryWarm(m)) {

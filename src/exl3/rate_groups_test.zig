@@ -6135,6 +6135,31 @@ test "exl3 rate groups: canSharedRedo and canDecodeSubset accurately gate overla
     try t.expect(rg.canSharedRedo(xb, &f.rb, 8, 6, se, 7));
     try t.expect(!rg.canSharedRedo(f.x, &f.rb, 1, 6, se, 7)); // f32 x declined
     try t.expect(!rg.canSharedRedo(xb, &f.rb, kernels.DECODE_ROWS_MAX + 1, 6, se, 7));
+
+    // M5 sorted-NAX guard: when int8_moe_force forces routed INT8 (and both routed+shared serve INT8)
+    // or routed_nax_prefill engages at rows = 9..16, canSharedRedo must return false so overlap never
+    // hijacks a sorted-NAX route and silently drops it to ungrouped SIMD.
+    const prev_i8 = kernels.int8_moe_force;
+    defer kernels.int8_moe_force = prev_i8;
+    const dev = @import("sushi_device").current();
+    const policy_mod = @import("policy.zig");
+    const geo: policy_mod.Geometry = .{
+        .hidden = f.rb.hidden,
+        .inter = f.rb.inter,
+        .experts = @intCast(f.rb.experts),
+        .topk = 6,
+        .tile_major = f.rb.tile_major,
+        .prefill_only = f.rb.prefill_only,
+    };
+    const dp16 = policy_mod.decodePolicy(.ungated_fused, geo, 16, 16 * 6, dev, true, .{ .prepared = true });
+    if (dp16.routed_nax_prefill) {
+        try t.expect(!rg.canSharedRedo(xb, &f.rb, 16, 6, se, 7));
+    }
+    kernels.int8_moe_force = true;
+    const dp16_i8 = policy_mod.decodePolicy(.ungated_fused, geo, 16, 16 * 6, dev, true, .{ .prepared = true });
+    if (dp16_i8.wantsRoutedI8(16, true) and rg.rateGroupsInt8Serves(&f.rb, kernels.activeDecode())) {
+        try t.expect(!rg.canSharedRedo(xb, &f.rb, 16, 6, se, 7));
+    }
 }
 
 test "exl3 rate groups: staged prefill (moePrefillStaged and moePrefillSharedFusedStagedTo) engages unified GEMM_SIMDMAT_RG after draining FillStages and matches per-group reference bit-for-bit" {

@@ -1261,6 +1261,7 @@ fn testExl3DenseI8GemmFusedBf16(ctx: *Context) !void {
 pub const cases = [_]h.TestCase{
     .{ .suite = "shared", .name = "shared/ops_bin_same_vec4_f32", .run = testOpsBinSameVec4F32 },
     .{ .suite = "shared", .name = "shared/ops_copy_into_vec4_bf16", .run = testOpsCopyIntoVec4Bf16 },
+    .{ .suite = "shared", .name = "shared/copy_spans_u4", .run = testCopySpansU4 },
     .{ .suite = "shared", .name = "shared/exl3_token_pair_prepare", .run = testExl3TokenPairPrepare },
     .{ .suite = "shared", .name = "shared/exl3_gated_fold_pair", .run = testExl3GatedFoldPair },
     .{ .suite = "shared", .name = "shared/exl3_fz_pair_g2_snax_2", .run = testExl3FzPairG2Snax },
@@ -1944,6 +1945,101 @@ fn testSamplerRejectF32(ctx: *Context) !void {
         if (got[2 * 2 + 0] != 0 or got[2 * 2 + 1] != 0) {
             ctx.setFail("sampler_reject_f32 {s} bonus row: got accept={d} tok={d} want accept=0 tok=0", .{ c.label, got[4], got[5] });
             return error.NumericMismatch;
+        }
+    }
+}
+
+// ── Test: sushi_copy_spans_u4 (batched GPU slab span copy: uint4, u32, u16, byte, odd tails, non-zero base offset) ──
+
+fn testCopySpansU4(ctx: *Context) !void {
+    const a = ctx.alloc();
+    var rng = math.Rng.init(0x54A0_C091);
+
+    const res = try ctx.resolveCatalog(
+        "sushi_copy_spans_u4",
+        &.{
+            .{ .name = "src", .dtype = .uint8, .scalar = false },
+            .{ .name = "spans", .dtype = .uint32, .scalar = false },
+            .{ .name = "n_spans", .dtype = .uint32, .scalar = true },
+        },
+        &.{.uint8},
+        &.{},
+    );
+    const pipe = try ctx.pipelineFromResolved(&res);
+    defer pipe.release();
+
+    const Span = extern struct { src_off: u32, dst_off: u32, byte_len: u32 };
+
+    // Test both aligned base offsets (16B-aligned tail-aliased slab) and odd base offset (Store.at % 16 != 0).
+    const base_cases = [_]struct { label: []const u8, src_base: usize, dst_base: usize }{
+        .{ .label = "zero_base", .src_base = 0, .dst_base = 0 },
+        .{ .label = "page_base", .src_base = 4096, .dst_base = 8192 },
+        .{ .label = "unaligned_base", .src_base = 4096 + 3, .dst_base = 8192 + 6 },
+    };
+
+    // Exercises every alignment branch (16B uint4, same-mod16 peel+uint4, 4B u32, 2B u16, odd byte)
+    // plus zero-length, sub-vector, odd-length, and multi-TG (65537B) spans with untouched gaps between them.
+    const spans = [_]Span{
+        .{ .src_off = 0, .dst_off = 32, .byte_len = 0 }, // zero-length no-op
+        .{ .src_off = 16, .dst_off = 64, .byte_len = 1 }, // 1B
+        .{ .src_off = 32, .dst_off = 96, .byte_len = 2 }, // 2B
+        .{ .src_off = 48, .dst_off = 128, .byte_len = 3 }, // 3B
+        .{ .src_off = 64, .dst_off = 160, .byte_len = 7 }, // 7B
+        .{ .src_off = 80, .dst_off = 192, .byte_len = 15 }, // 15B
+        .{ .src_off = 96, .dst_off = 224, .byte_len = 16 }, // exact 1 uint4
+        .{ .src_off = 128, .dst_off = 256, .byte_len = 17 }, // 1 uint4 + 1B tail
+        .{ .src_off = 160, .dst_off = 304, .byte_len = 31 }, // 1 uint4 + 15B tail
+        .{ .src_off = 208, .dst_off = 368, .byte_len = 33 }, // 2 uint4 + 1B tail
+        .{ .src_off = 256 + 3, .dst_off = 432 + 3, .byte_len = 131 }, // same-mod16 peel + uint4 + tail
+        .{ .src_off = 400 + 13, .dst_off = 608 + 13, .byte_len = 2 }, // same-mod16 len < head
+        .{ .src_off = 512, .dst_off = 768 + 4, .byte_len = 99 }, // 4B u32 + 3B tail
+        .{ .src_off = 640 + 2, .dst_off = 896 + 4, .byte_len = 77 }, // 2B u16 + 1B tail
+        .{ .src_off = 768 + 1, .dst_off = 1024 + 2, .byte_len = 113 }, // odd byte-only
+        .{ .src_off = 1024, .dst_off = 1280, .byte_len = 4096 }, // 4 KiB scale span
+        .{ .src_off = 8192, .dst_off = 16384, .byte_len = 65537 }, // >64 KiB multi-TG + 1B tail
+    };
+
+    const payload_bytes: usize = 96 * 1024;
+    const total_buf_bytes: usize = payload_bytes + 16 * 1024;
+    const src_host = try a.alloc(u8, total_buf_bytes);
+    const dst_init = try a.alloc(u8, total_buf_bytes);
+    const ref_host = try a.alloc(u8, total_buf_bytes);
+    for (src_host, 0..) |*b, i| b.* = @truncate(rng.nextU32() ^ @as(u32, @truncate(i)));
+    for (dst_init, 0..) |*b, i| b.* = @truncate(0xA5 ^ (i *% 31 + 7));
+
+    for (base_cases) |bc| {
+        @memcpy(ref_host, dst_init);
+        for (spans) |sp| {
+            const s0 = bc.src_base + sp.src_off;
+            const d0 = bc.dst_base + sp.dst_off;
+            @memcpy(ref_host[d0 .. d0 + sp.byte_len], src_host[s0 .. s0 + sp.byte_len]);
+        }
+
+        const bsrc = try ctx.allocInputSlice(u8, src_host);
+        defer bsrc.release();
+        const bdst = try ctx.allocOutput(total_buf_bytes);
+        defer bdst.release();
+        @memcpy(bdst.payloadBytes(), dst_init);
+
+        const tg: usize = 256;
+        const max_len: usize = 65537;
+        const tgs_x: usize = (max_len + (tg * 64) - 1) / (tg * 64);
+
+        const pass = ctx.dev.begin();
+        pass.pipeline(pipe);
+        pass.buffer(bsrc.buf, bsrc.offset() + bc.src_base, 0);
+        pass.bytes(std.mem.sliceAsBytes(&spans), 1);
+        pass.constant(@as(u32, spans.len), 2);
+        pass.buffer(bdst.buf, bdst.offset() + bc.dst_base, 3);
+        pass.dispatch(.{ .x = tgs_x * tg, .y = spans.len, .z = 1 }, .{ .x = tg, .y = 1, .z = 1 });
+        _ = try ctx.commitAndVerify(pass, &.{ bsrc, bdst });
+
+        const got = bdst.payloadConstAs(u8);
+        for (got, ref_host, 0..) |g, w, i| {
+            if (g != w) {
+                ctx.setFail("copy_spans_u4 ({s}) mismatch at byte {d}: got=0x{X:0>2} want=0x{X:0>2}", .{ bc.label, i, g, w });
+                return error.NumericMismatch;
+            }
         }
     }
 }

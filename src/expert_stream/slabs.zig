@@ -381,13 +381,18 @@ pub const GroupedLayer = struct {
         };
     }
 
-    pub fn region(self: *const GroupedLayer, operand: *const SlabOperand, g: usize, ci: usize, row: u64, in_cache: bool) []u8 {
-        const bytes = operand.slab.?.bytes;
+    pub fn regionOffset(self: *const GroupedLayer, g: usize, ci: usize, row: u64, in_cache: bool) u64 {
         const len = self.pieceBytes(g, ci);
-        const at = if (ci % 3 == 0)
+        return if (ci % 3 == 0)
             (if (in_cache) self.cache_off[g][ci / 3] else self.union_off[g][ci / 3]) + row * len
         else
             ((if (in_cache) self.slot_base[g] else self.union_base[g]) + row) * len;
+    }
+
+    pub fn region(self: *const GroupedLayer, operand: *const SlabOperand, g: usize, ci: usize, row: u64, in_cache: bool) []u8 {
+        const bytes = operand.slab.?.bytes;
+        const len = self.pieceBytes(g, ci);
+        const at = self.regionOffset(g, ci, row, in_cache);
         return bytes[@intCast(at)..][0..@intCast(len)];
     }
 

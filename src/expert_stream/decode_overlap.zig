@@ -6,6 +6,7 @@
 //! (`expert_io`, `expert_quant`, `sushi_exl3`). Never imports `expert_stream.zig`,
 //! runtime/server callers, or architecture modules.
 const std = @import("std");
+const mlx = @import("../mlx.zig");
 const io_mod = @import("../expert_io.zig");
 const io_util = @import("../io_util.zig");
 const timeline = @import("../timeline_trace.zig");
@@ -77,6 +78,8 @@ pub const DecodeOverlap = struct {
     task: *PrefillTask,
     joined: bool = true,
     union_ready: bool = false,
+    gpu_promote_encoded: bool = false,
+    gpu_promote_bytes: u64 = 0,
     cache_promoted: bool = false,
     hit_slots: [max_picks]u16 = undefined,
     hit_positions: [max_picks]u32 = undefined,
@@ -151,26 +154,84 @@ pub const DecodeOverlap = struct {
         return &self.gl.union_ragged;
     }
 
-    /// Copies admitted misses from immutable leased `grouped_union` into disjoint victim slots of `layer.slabs`,
-    /// marks those slots ready in `gl.caches`, publishes+leases `layer.slabs`, and records layer stats.
-    /// Safe while GPU HITs read `hitSlotIds()` (disjoint from `admitted[*].cache_slot`) and while GPU MISS+reduce
-    /// reads immutable `grouped_union` (read-read on `grouped_union`, write-only to disjoint victim slots of `layer.slabs`).
+    /// Encodes batched GPU compute copies (`sushi_copy_spans_u4`) for each component from immutable
+    /// leased `grouped_union[ci]` into disjoint victim slots of `layer.slabs[ci]` inside the currently
+    /// open Cooler pass. Call AFTER `joinUnion()` + MISS+reduce encoding and BEFORE `mlx.engine.submit()`.
+    /// Leaves `gpu_promote_encoded == false` (so `promoteAndDefer()` runs the CPU `fastCopy` path) if
+    /// any slab array is not Cooler-owned or if any span offset/length exceeds `u32`.
+    pub fn encodeGpuPromote(self: *DecodeOverlap) !void {
+        if (self.cache_promoted or self.gpu_promote_encoded) return;
+        std.debug.assert(self.union_ready);
+        if (self.n_admitted == 0) {
+            self.gpu_promote_encoded = true;
+            return;
+        }
+        const n = quant.component_count;
+        // Pre-validate Cooler ownership and u32 bounds before encoding any dispatch or arming `io_started`.
+        var bytes_total: u64 = 0;
+        for (0..n) |ci| {
+            if (!mlx.engine.isOurs(self.grouped_union[ci].array) or !mlx.engine.isOurs(self.layer.slabs[ci].array)) return;
+            for (self.admitted[0..self.n_admitted]) |entry| {
+                const src_off = self.gl.regionOffset(entry.g, ci, entry.union_pos, false);
+                const dst_off = self.gl.regionOffset(entry.g, ci, entry.cache_slot, true);
+                const byte_len = self.gl.pieceBytes(entry.g, ci);
+                _ = std.math.cast(u32, src_off) orelse return;
+                _ = std.math.cast(u32, dst_off) orelse return;
+                _ = std.math.cast(u32, byte_len) orelse return;
+                bytes_total += byte_len;
+            }
+        }
+
+        // Write barrier: once the first GPU copy dispatch enters the open pass, an error unwind that
+        // synchronizes the stream could overwrite victim slots, so rollback must `invalidateUnready()`.
+        self.txn.markIoStarted();
+        var spans: [max_picks]mlx.engine.CopySpan = undefined;
+        for (0..n) |ci| {
+            for (self.admitted[0..self.n_admitted], 0..) |entry, si| {
+                spans[si] = .{
+                    .src_off = @intCast(self.gl.regionOffset(entry.g, ci, entry.union_pos, false)),
+                    .dst_off = @intCast(self.gl.regionOffset(entry.g, ci, entry.cache_slot, true)),
+                    .byte_len = @intCast(self.gl.pieceBytes(entry.g, ci)),
+                };
+            }
+            try mlx.engine.copySpans(
+                self.grouped_union[ci].array,
+                self.layer.slabs[ci].array,
+                spans[0..self.n_admitted],
+            );
+        }
+        self.gpu_promote_bytes = bytes_total;
+        self.gpu_promote_encoded = true;
+    }
+
+    /// Promotes admitted misses into `layer.slabs`, marks those slots ready in `gl.caches`, leases
+    /// `layer.slabs`, and records layer stats. When `encodeGpuPromote()` already encoded the GPU copy
+    /// dispatches into the submitted Cooler pass, skips CPU `fastCopy` and acquires reader leases on
+    /// `layer.slabs` via `leaseReadySlabs` without touching `fill_marks`.
     fn promoteCache(self: *DecodeOverlap) !void {
         if (self.cache_promoted) return;
         std.debug.assert(self.union_ready);
         const n = quant.component_count;
         var copy_clock = Clock.init();
-        const cache_set_idx = try self.txn.beginSlabs(self.layer.slabs, .all);
-        self.txn.markIoStarted();
-        for (self.admitted[0..self.n_admitted]) |entry| {
-            for (0..n) |ci| {
-                const dst = self.gl.cacheRegion(&self.layer.slabs[ci], entry.g, ci, entry.cache_slot);
-                io_util.fastCopy(dst, self.gl.unionRegion(&self.grouped_union[ci], entry.g, ci, entry.union_pos));
-                self.copy_bytes_total.* += dst.len;
+        if (self.gpu_promote_encoded) {
+            try self.txn.leaseReadySlabs(self.layer.slabs, .all);
+            for (self.admitted[0..self.n_admitted]) |entry| {
+                self.gl.caches[entry.g].markReady(entry.cache_slot);
             }
-            self.gl.caches[entry.g].markReady(entry.cache_slot);
+            self.copy_bytes_total.* += self.gpu_promote_bytes;
+        } else {
+            const cache_set_idx = try self.txn.beginSlabs(self.layer.slabs, .all);
+            self.txn.markIoStarted();
+            for (self.admitted[0..self.n_admitted]) |entry| {
+                for (0..n) |ci| {
+                    const dst = self.gl.cacheRegion(&self.layer.slabs[ci], entry.g, ci, entry.cache_slot);
+                    io_util.fastCopy(dst, self.gl.unionRegion(&self.grouped_union[ci], entry.g, ci, entry.union_pos));
+                    self.copy_bytes_total.* += dst.len;
+                }
+                self.gl.caches[entry.g].markReady(entry.cache_slot);
+            }
+            try self.txn.publishAndLease(cache_set_idx);
         }
-        try self.txn.publishAndLease(cache_set_idx);
         const back = copy_clock.lap();
         self.layer.stats.copy_ns += back;
         self.copy_ns_total.* += back;
@@ -232,7 +293,7 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
         /// `prefetchClaimRoute` after `drainPendingReaders` before partitioning. Returns `null` (leaving caches
         /// untouched past any claimed prefetch) when all picks hit, all picks miss, any group overflows,
         /// `grouped_union` is absent, or the async coordinator is busy.
-        pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16) !?DecodeOverlap {
+        pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16, min_hits: usize) !?DecodeOverlap {
             const tl_on = timeline.enabled();
             const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             if (!canDecodeOverlap(self, layer_index)) return null;
@@ -284,7 +345,8 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
                     distinct_per_group[g] += 1;
                 }
             }
-            if (n_hit_picks == 0 or n_miss_picks == 0) return null;
+            const req_hits = @max(min_hits, 1);
+            if (n_hit_picks < req_hits or n_miss_picks == 0) return null;
             for (0..count) |g| {
                 if (distinct_per_group[g] > gl.caches[g].slot_to_expert.len) return null;
             }

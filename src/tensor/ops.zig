@@ -1535,6 +1535,71 @@ pub fn argmax(t: *Tensor, axis_in: c_int, keepdims: bool) Error!*Tensor {
     return squeezed;
 }
 
+/// One `(src_off, dst_off, byte_len)` span for `copySpans` (`sushi_copy_spans_u4`).
+pub const CopySpan = extern struct {
+    src_off: u32,
+    dst_off: u32,
+    byte_len: u32,
+
+    comptime {
+        std.debug.assert(@sizeOf(CopySpan) == 12);
+        std.debug.assert(@alignOf(CopySpan) == 4);
+        std.debug.assert(@offsetOf(CopySpan, "src_off") == 0);
+        std.debug.assert(@offsetOf(CopySpan, "dst_off") == 4);
+        std.debug.assert(@offsetOf(CopySpan, "byte_len") == 8);
+    }
+};
+
+pub const copy_spans_fn_name = "sushi_k_sushi_copy_spans_u4__u8_u32_u32s__u8";
+/// 256 * 12 = 3072 bytes <= 4096-byte Metal 3 `setBytes` hardware cap.
+const copy_spans_batch_max: usize = 256;
+
+/// Pre-compiles `sushi_copy_spans_u4` ahead of `core.seal()`.
+pub fn warmCopySpans() Error!void {
+    _ = try stock.kernel(copy_spans_fn_name);
+}
+
+/// Copies `spans` byte ranges from `src` into `dst` inside the currently open Cooler pass using
+/// `sushi_copy_spans_u4`. Binds `dst` via `core.bindOut` so Cooler tracks `Scheduler.writers`
+/// (`Store.seq` + fence) automatically and respects `Store.at + offset` for tail-aliased slabs.
+pub fn copySpans(src: *const Tensor, dst: *Tensor, spans: []const CopySpan) Error!void {
+    if (spans.len == 0) return;
+    if (src.offset > src.store.len or dst.offset > dst.store.len) return error.TensorShape;
+    const src_avail = src.store.len - src.offset;
+    const dst_avail = dst.store.len - dst.offset;
+    for (spans) |sp| {
+        const src_end = std.math.add(usize, sp.src_off, sp.byte_len) catch return error.TensorShape;
+        const dst_end = std.math.add(usize, sp.dst_off, sp.byte_len) catch return error.TensorShape;
+        if (src_end > src_avail or dst_end > dst_avail) return error.TensorShape;
+    }
+
+    const pipe = try stock.kernel(copy_spans_fn_name);
+    const tg: usize = @min(@as(usize, 256), if (pipe.max_threads > 0) pipe.max_threads else 256);
+    const bytes_per_tg: usize = tg * 16 * 4;
+    dst.store.known_zero = false;
+
+    var base: usize = 0;
+    while (base < spans.len) {
+        const end = @min(base + copy_spans_batch_max, spans.len);
+        const chunk = spans[base..end];
+        base = end;
+
+        var max_len: usize = 0;
+        for (chunk) |sp| max_len = @max(max_len, sp.byte_len);
+        if (max_len == 0) continue;
+
+        const raw_tgs = std.math.divCeil(usize, max_len, bytes_per_tg) catch 1;
+        const tgs_x = @min(@max(raw_tgs, 1), 512);
+        const p = try core.pass();
+        p.pipeline(pipe);
+        core.bind(p, src, 0);
+        p.bytes(std.mem.sliceAsBytes(chunk), 1);
+        p.constant(@as(u32, @intCast(chunk.len)), 2);
+        core.bindOut(p, dst, 3);
+        core.dispatch(p, .{ .x = tgs_x * tg, .y = chunk.len, .z = 1 }, .{ .x = tg, .y = 1, .z = 1 });
+    }
+}
+
 test "arange fills: the 8-lane writers are bit-exact against the scalar expression over edge lengths" {
     const t = std.testing;
     const a = t.allocator;

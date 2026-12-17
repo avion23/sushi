@@ -848,8 +848,8 @@ pub const Engine = struct {
         return decode_overlap_ops.canDecodeOverlap(self, layer_index);
     }
 
-    pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16) !?DecodeOverlap {
-        return decode_overlap_ops.beginDecodeOverlap(self, layer_index, occurrences);
+    pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16, min_hits: usize) !?DecodeOverlap {
+        return decode_overlap_ops.beginDecodeOverlap(self, layer_index, occurrences, min_hits);
     }
 
     pub fn finishDecodeOverlap(self: *Engine, ov: *DecodeOverlap) !Prepared {

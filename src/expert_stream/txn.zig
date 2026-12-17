@@ -273,6 +273,20 @@ pub const FillTxn = struct {
         set.leased = true;
     }
 
+    /// Acquires reader leases directly on `slabs` via `PageSlab.leaseReady` (without `.filling` or `fill_marks`),
+    /// tracking them in `self.held` until `commit()` or `rollback()`.
+    pub fn leaseReadySlabs(self: *FillTxn, slabs: []SlabOperand, mode: BeginMode) !void {
+        const skip_absent = mode == .present_only;
+        for (slabs) |*operand| {
+            if (skip_absent and !operand.present) continue;
+            const slab = operand.slab orelse return error.MissingExpertSlab;
+            const lease = try slab.leaseReady();
+            std.debug.assert(self.held_count < HELD_MAX);
+            self.held[self.held_count] = .{ .slab = slab, .lease = lease };
+            self.held_count += 1;
+        }
+    }
+
     /// Hands active filling slab ownership to a `Staged` route and disarms rollback.
     pub fn commitToStaged(self: *FillTxn, st: *Staged) void {
         std.debug.assert(self.state == .active);

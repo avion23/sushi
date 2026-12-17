@@ -1325,6 +1325,35 @@ pub const PageSlab = struct {
         }
     }
 
+    /// Acquires a reader lease on an idle (`.free`/`.reclaimable`) or already-ready/leased slab WITHOUT
+    /// transitioning through `.filling` or adding `fill_marks`. Used for GPU-written cache promotion where
+    /// Cooler's queue serializes GPU writes and reads while the lease blocks concurrent `Prefetcher.commitStaged`
+    /// fills until `drainPendingReaders()` releases it.
+    pub fn leaseReady(self: *PageSlab) !Lease {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        switch (self.state) {
+            .free, .reclaimable => {
+                const id = self.next_id;
+                try self.live.append(self.allocator, id);
+                self.epoch += 1;
+                self.next_id += 1;
+                self.state = .leased;
+                return .{ .epoch = self.epoch, .id = id };
+            },
+            .ready, .leased => {
+                const id = self.next_id;
+                try self.live.append(self.allocator, id);
+                self.next_id += 1;
+                self.state = .leased;
+                return .{ .epoch = self.epoch, .id = id };
+            },
+            .filling => return error.SlabFilling,
+            .readers_complete => return error.SlabRetired,
+        }
+    }
+
     pub fn release(self: *PageSlab, held: Lease) !void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);

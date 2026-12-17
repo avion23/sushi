@@ -3315,14 +3315,16 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     eng.drainPendingReaders();
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
-    // All-hit, all-miss, and overflowing routes cleanly return null from beginDecodeOverlap.
-    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
-    try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 3 })) == null);
-    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1, 2 })) == null);
+    // All-hit, all-miss, overflowing, and below-min_hits routes cleanly return null from beginDecodeOverlap.
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)) == null);
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 3 }, 1)) == null);
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1, 2 }, 1)) == null);
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 3 }, 2)) == null);
 
     // Partial hit+miss route with duplicate hits and misses {0 (HIT g0), 3 (MISS g1), 0 (HIT g0), 3 (MISS g1)}:
+    // hits == 2 satisfies min_hits = 2 cleanly.
     {
-        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 3, 0, 3 })).?;
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 3, 0, 3 }, 2)).?;
         defer ov.deinit();
 
         // CRITICAL INVARIANT: grouped_union is marked filling, while layer.slabs has ZERO fill_marks (ReadsFillingSlab-safe!).
@@ -3388,7 +3390,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
             _ = slab.publish() catch {};
             slab.retire() catch {};
         }
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)) == null);
     }
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
@@ -3403,7 +3405,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
             uslab.release(lease) catch {};
             uslab.retire() catch {};
         }
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)) == null);
         // Non-overflowing prepareHost fallback on layer.slabs still succeeds while grouped_union is leased.
         var fb = try eng.prepareHost(1, &.{ 0, 2 });
         fb.deinit();
@@ -3420,7 +3422,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
             _ = uslab.publish() catch {};
             uslab.retire() catch {};
         }
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)) == null);
     }
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
 
@@ -3430,7 +3432,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     var snap1 = try CacheSnapshot.take(t.allocator, &gl.caches[1]);
     defer snap1.deinit(t.allocator);
     {
-        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 2 })).?;
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)).?;
         ov.deinit();
     }
     try expectCacheIs(&snap0, &gl.caches[0]);
@@ -3566,7 +3568,7 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
         try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx == null);
         try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{0}, true));
         try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{0}));
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1 }, 1)) == null);
 
         _ = try eng.borrowLayer(1);
         try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx != null);
@@ -3589,7 +3591,7 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
         try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{ 0, 1 }));
         try t.expectError(error.MissingExpertSlab, eng.prepareHost(1, &.{ 0, 1 }));
         try t.expectError(error.MissingExpertSlab, eng.prepareHostWide(1, &.{ 0, 1 }));
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 2 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 2 }, 1)) == null);
     }
 }
 
