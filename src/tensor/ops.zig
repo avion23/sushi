@@ -822,11 +822,31 @@ pub fn settle(t: *Tensor) Error!void {
 /// Writes `src` over the bytes `dst` views; the two have one shape.
 pub fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
     const pipeline = try copyIntoKernel(src.dtype, dst.dtype);
-    const g = Grid.of(dst.dims());
-    if (dst.size() == 0) return;
+    const total = dst.size();
+    if (total == 0) return;
     const p = try core.pass();
     p.pipeline(pipeline);
     core.bind(p, src, 0);
+    if (src.dtype == dst.dtype and dst.rowContiguous() and src.rowContiguous() and total <= std.math.maxInt(c_int)) {
+        const one: [1]i64 = .{1};
+        const shp: [1]c_int = .{@intCast(total)};
+        p.bytes(std.mem.sliceAsBytes(&one), 1);
+        core.bindOut(p, dst, 2);
+        p.bytes(std.mem.sliceAsBytes(&one), 3);
+        p.bytes(std.mem.sliceAsBytes(&shp), 4);
+        p.constant(@as(c_int, 1), 5);
+        const item_b = core.itemSize(dst.dtype);
+        const u4_n: usize = 16 / item_b;
+        const use_u4 = dst.dtype != .bool_ and total >= u4_n and (total % u4_n) == 0 and
+            (dst.store.at + dst.offset) % 16 == 0 and (src.store.at + src.offset) % 16 == 0;
+        const use_v4 = !use_u4 and vec4OkDtype(dst.dtype) and total >= 4 and (total & 3) == 0 and
+            vec4Aligned(dst) and vec4Aligned(src);
+        const gx: usize = if (use_u4) total / u4_n else if (use_v4) total / 4 else total;
+        const g1 = Grid.of(&.{@intCast(gx)});
+        core.dispatch(p, g1.size, g1.groupFor(pipeline));
+        return;
+    }
+    const g = Grid.of(dst.dims());
     const s_in = g.strides(src);
     p.bytes(std.mem.sliceAsBytes(s_in[0..g.ndim]), 1);
     core.bindOut(p, dst, 2);

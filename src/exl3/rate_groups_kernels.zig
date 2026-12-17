@@ -1574,6 +1574,14 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\  const uint lane4 = uint(lane) * 4u;
     \\  const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg * 8u;
     \\  const float sc = 0.08838834764831845f;
+    \\  const float log2e = 1.4426950408889634f;
+    \\  const uint4 flips[5] = {
+    \\    uint4((lane & 1u) ? 0x80000000u : 0u),
+    \\    uint4((lane & 2u) ? 0x80000000u : 0u),
+    \\    uint4((lane & 4u) ? 0x80000000u : 0u),
+    \\    uint4((lane & 8u) ? 0x80000000u : 0u),
+    \\    uint4((lane & 16u) ? 0x80000000u : 0u),
+    \\  };
     \\  const bool multi = (ig0 != ig1);
     \\  uint prev_eid = 0xffffffffu;
     \\  float4 shg = 0.0f, shu = 0.0f, shd = 0.0f;
@@ -1598,36 +1606,26 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\    }
     \\    const size_t xb = (size_t)slot * (size_t)(ODIM) + base + lane4;
     \\    float4 vg = float4(*(const device half4 *)(ig + xb));
+    \\    float4 vu = float4(*(const device half4 *)(iu + xb));
     \\    {
     \\      const float s0 = vg.x + vg.y, s1 = vg.x - vg.y, s2 = vg.z + vg.w, s3 = vg.z - vg.w;
     \\      vg = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-    \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\        const float p0 = simd_shuffle_xor(vg.x, bit);
-    \\        const float p1 = simd_shuffle_xor(vg.y, bit);
-    \\        const float p2 = simd_shuffle_xor(vg.z, bit);
-    \\        const float p3 = simd_shuffle_xor(vg.w, bit);
-    \\        const bool lower = (lane & bit) == 0u;
-    \\        vg.x = lower ? vg.x + p0 : p0 - vg.x;
-    \\        vg.y = lower ? vg.y + p1 : p1 - vg.y;
-    \\        vg.z = lower ? vg.z + p2 : p2 - vg.z;
-    \\        vg.w = lower ? vg.w + p3 : p3 - vg.w;
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint st = 0u; st < 5u; st++) {
+    \\        const ushort bit = ushort(1u << st);
+    \\        const float4 p = float4(simd_shuffle_xor(vg.x, bit), simd_shuffle_xor(vg.y, bit), simd_shuffle_xor(vg.z, bit), simd_shuffle_xor(vg.w, bit));
+    \\        vg = p + as_type<float4>(as_type<uint4>(vg) ^ flips[st]);
     \\      }
     \\    }
     \\    float4 g = vg * sc * shg;
-    \\    float4 vu = float4(*(const device half4 *)(iu + xb));
     \\    {
     \\      const float s0 = vu.x + vu.y, s1 = vu.x - vu.y, s2 = vu.z + vu.w, s3 = vu.z - vu.w;
     \\      vu = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-    \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\        const float p0 = simd_shuffle_xor(vu.x, bit);
-    \\        const float p1 = simd_shuffle_xor(vu.y, bit);
-    \\        const float p2 = simd_shuffle_xor(vu.z, bit);
-    \\        const float p3 = simd_shuffle_xor(vu.w, bit);
-    \\        const bool lower = (lane & bit) == 0u;
-    \\        vu.x = lower ? vu.x + p0 : p0 - vu.x;
-    \\        vu.y = lower ? vu.y + p1 : p1 - vu.y;
-    \\        vu.z = lower ? vu.z + p2 : p2 - vu.z;
-    \\        vu.w = lower ? vu.w + p3 : p3 - vu.w;
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint st = 0u; st < 5u; st++) {
+    \\        const ushort bit = ushort(1u << st);
+    \\        const float4 p = float4(simd_shuffle_xor(vu.x, bit), simd_shuffle_xor(vu.y, bit), simd_shuffle_xor(vu.z, bit), simd_shuffle_xor(vu.w, bit));
+    \\        vu = p + as_type<float4>(as_type<uint4>(vu) ^ flips[st]);
     \\      }
     \\    }
     \\    float4 u = vu * sc * shu;
@@ -1636,7 +1634,7 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\      g = min(g, fl);
     \\      u = clamp(u, -fl, fl);
     \\    }
-    \\    const float4 ysig = 1.0f / (1.0f + exp(abs(g)));
+    \\    const float4 ysig = 1.0f / (1.0f + exp2(abs(g) * log2e));
     \\    const float4 sig = select(1.0f - ysig, ysig, g < 0.0f);
     \\    float4 silu = g * sig;
     \\    if (lim > 256) {
@@ -1648,16 +1646,11 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\    {
     \\      const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
     \\      v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
-    \\      for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\        const float p0 = simd_shuffle_xor(v.x, bit);
-    \\        const float p1 = simd_shuffle_xor(v.y, bit);
-    \\        const float p2 = simd_shuffle_xor(v.z, bit);
-    \\        const float p3 = simd_shuffle_xor(v.w, bit);
-    \\        const bool lower = (lane & bit) == 0u;
-    \\        v.x = lower ? v.x + p0 : p0 - v.x;
-    \\        v.y = lower ? v.y + p1 : p1 - v.y;
-    \\        v.z = lower ? v.z + p2 : p2 - v.z;
-    \\        v.w = lower ? v.w + p3 : p3 - v.w;
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint st = 0u; st < 5u; st++) {
+    \\        const ushort bit = ushort(1u << st);
+    \\        const float4 p = float4(simd_shuffle_xor(v.x, bit), simd_shuffle_xor(v.y, bit), simd_shuffle_xor(v.z, bit), simd_shuffle_xor(v.w, bit));
+    \\        v = p + as_type<float4>(as_type<uint4>(v) ^ flips[st]);
     \\      }
     \\    }
     \\    *(device half4 *)(yd + xb) = half4(v * sc);
@@ -1668,117 +1661,82 @@ pub const MID_PLANES_MULTI_SOURCE: [:0]const u8 =
     \\}
 ;
 
-/// Multi-row (4 SGs x 8 rows = 32 rows/TG) shared mid loading `svhg`/`svhu`/`suhd` once per SG.
+/// Multi-row (4 SGs x 8 rows = 32 rows/TG) shared mid loading `svhg`/`svhu`/`suhd` once per SG via coalesced `half4`.
 pub const SHARED_MID_MULTI_SOURCE: [:0]const u8 =
     \\const uint block = uint(threadgroup_position_in_grid.x);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
     \\const ushort lane = thread_index_in_simdgroup;
     \\const uint nslots = uint(ig_shape[0]);
     \\const uint base = block * 128u;
-    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const uint lane4 = uint(lane) * 4u;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg * 8u;
     \\const float sc = 0.08838834764831845f;
-    \\const float4 shg = float4(float(svhg[base + lane]), float(svhg[base + lane + 32u]), float(svhg[base + lane + 64u]), float(svhg[base + lane + 96u]));
-    \\const float4 shu = float4(float(svhu[base + lane]), float(svhu[base + lane + 32u]), float(svhu[base + lane + 64u]), float(svhu[base + lane + 96u]));
-    \\const float4 shd = float4(float(suhd[base + lane]), float(suhd[base + lane + 32u]), float(suhd[base + lane + 64u]), float(suhd[base + lane + 96u]));
+    \\const float log2e = 1.4426950408889634f;
+    \\const uint4 flips[5] = {
+    \\  uint4((lane & 1u) ? 0x80000000u : 0u),
+    \\  uint4((lane & 2u) ? 0x80000000u : 0u),
+    \\  uint4((lane & 4u) ? 0x80000000u : 0u),
+    \\  uint4((lane & 8u) ? 0x80000000u : 0u),
+    \\  uint4((lane & 16u) ? 0x80000000u : 0u),
+    \\};
+    \\const float4 shg = float4(*(const device half4 *)(svhg + base + lane4));
+    \\const float4 shu = float4(*(const device half4 *)(svhu + base + lane4));
+    \\const float4 shd = float4(*(const device half4 *)(suhd + base + lane4));
     \\for (uint r = 0u; r < 8u; r++) {
-    \\  const uint slot = slot0 + r * 4u;
+    \\  const uint slot = slot0 + r;
     \\  if (slot >= nslots) break;
-    \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
-    \\  float4 v = float4(float(ig[xb + lane]), float(ig[xb + lane + 32u]), float(ig[xb + lane + 64u]), float(ig[xb + lane + 96u]));
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  float s0 = v.x + v.y;
-    \\  float s1 = v.x - v.y;
-    \\  float s2 = v.z + v.w;
-    \\  float s3 = v.z - v.w;
-    \\  float g0 = float(bfloat16_t((s0 + s2) * sc * shg.x));
-    \\  float g1 = float(bfloat16_t((s1 + s3) * sc * shg.y));
-    \\  float g2 = float(bfloat16_t((s0 - s2) * sc * shg.z));
-    \\  float g3 = float(bfloat16_t((s1 - s3) * sc * shg.w));
-    \\  v = float4(float(iu[xb + lane]), float(iu[xb + lane + 32u]), float(iu[xb + lane + 64u]), float(iu[xb + lane + 96u]));
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
-    \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  float u0 = float(bfloat16_t((s0 + s2) * sc * shu.x));
-    \\  float u1 = float(bfloat16_t((s1 + s3) * sc * shu.y));
-    \\  float u2 = float(bfloat16_t((s0 - s2) * sc * shu.z));
-    \\  float u3 = float(bfloat16_t((s1 - s3) * sc * shu.w));
-    \\  if constexpr (CLAMP_LIMIT > 0) {
-    \\    if constexpr (CLAMP_LIMIT <= 128) {
-    \\      g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
-    \\      g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
-    \\      u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\      u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\      u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
-    \\      u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base + lane4;
+    \\  float4 vg = float4(*(const device half4 *)(ig + xb));
+    \\  float4 vu = float4(*(const device half4 *)(iu + xb));
+    \\  {
+    \\    const float s0 = vg.x + vg.y, s1 = vg.x - vg.y, s2 = vg.z + vg.w, s3 = vg.z - vg.w;
+    \\    vg = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint st = 0u; st < 5u; st++) {
+    \\      const ushort bit = ushort(1u << st);
+    \\      const float4 p = float4(simd_shuffle_xor(vg.x, bit), simd_shuffle_xor(vg.y, bit), simd_shuffle_xor(vg.z, bit), simd_shuffle_xor(vg.w, bit));
+    \\      vg = p + as_type<float4>(as_type<uint4>(vg) ^ flips[st]);
     \\    }
     \\  }
-    \\  const float ysig0 = 1 / (1 + exp(abs(g0)));
-    \\  const float ysig1 = 1 / (1 + exp(abs(g1)));
-    \\  const float ysig2 = 1 / (1 + exp(abs(g2)));
-    \\  const float ysig3 = 1 / (1 + exp(abs(g3)));
-    \\  const float sig0 = (g0 < 0) ? ysig0 : 1 - ysig0;
-    \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
-    \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
-    \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
-    \\  float silu0 = g0 * sig0;
-    \\  float silu1 = g1 * sig1;
-    \\  float silu2 = g2 * sig2;
-    \\  float silu3 = g3 * sig3;
+    \\  float4 g = float4(vec<bfloat16_t, 4>(vg * sc * shg));
+    \\  {
+    \\    const float s0 = vu.x + vu.y, s1 = vu.x - vu.y, s2 = vu.z + vu.w, s3 = vu.z - vu.w;
+    \\    vu = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint st = 0u; st < 5u; st++) {
+    \\      const ushort bit = ushort(1u << st);
+    \\      const float4 p = float4(simd_shuffle_xor(vu.x, bit), simd_shuffle_xor(vu.y, bit), simd_shuffle_xor(vu.z, bit), simd_shuffle_xor(vu.w, bit));
+    \\      vu = p + as_type<float4>(as_type<uint4>(vu) ^ flips[st]);
+    \\    }
+    \\  }
+    \\  float4 u = float4(vec<bfloat16_t, 4>(vu * sc * shu));
+    \\  if constexpr (CLAMP_LIMIT > 0) {
+    \\    if constexpr (CLAMP_LIMIT <= 128) {
+    \\      const float fl = float(CLAMP_LIMIT);
+    \\      g = min(g, fl);
+    \\      u = clamp(u, -fl, fl);
+    \\    }
+    \\  }
+    \\  const float4 ysig = 1.0f / (1.0f + exp2(abs(g) * log2e));
+    \\  const float4 sig = select(1.0f - ysig, ysig, g < 0.0f);
+    \\  float4 silu = g * sig;
     \\  if constexpr (CLAMP_LIMIT > 256) {
     \\    const float plim = float(CLAMP_LIMIT - 256);
-    \\    silu0 = min(silu0, plim); silu1 = min(silu1, plim);
-    \\    silu2 = min(silu2, plim); silu3 = min(silu3, plim);
-    \\    u0 = clamp(u0, -plim, plim);
-    \\    u1 = clamp(u1, -plim, plim);
-    \\    u2 = clamp(u2, -plim, plim);
-    \\    u3 = clamp(u3, -plim, plim);
+    \\    silu = min(silu, plim);
+    \\    u = clamp(u, -plim, plim);
     \\  }
-    \\  const float h0 = float(bfloat16_t(silu0 * u0));
-    \\  const float h1 = float(bfloat16_t(silu1 * u1));
-    \\  const float h2 = float(bfloat16_t(silu2 * u2));
-    \\  const float h3 = float(bfloat16_t(silu3 * u3));
-    \\  v = float4(h0 * shd.x, h1 * shd.y, h2 * shd.z, h3 * shd.w);
-    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\    const float p0 = simd_shuffle_xor(v.x, bit);
-    \\    const float p1 = simd_shuffle_xor(v.y, bit);
-    \\    const float p2 = simd_shuffle_xor(v.z, bit);
-    \\    const float p3 = simd_shuffle_xor(v.w, bit);
-    \\    const bool lower = (lane & bit) == 0u;
-    \\    v.x = lower ? v.x + p0 : p0 - v.x;
-    \\    v.y = lower ? v.y + p1 : p1 - v.y;
-    \\    v.z = lower ? v.z + p2 : p2 - v.z;
-    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  float4 v = float4(vec<bfloat16_t, 4>(silu * u)) * shd;
+    \\  {
+    \\    const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\    v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint st = 0u; st < 5u; st++) {
+    \\      const ushort bit = ushort(1u << st);
+    \\      const float4 p = float4(simd_shuffle_xor(v.x, bit), simd_shuffle_xor(v.y, bit), simd_shuffle_xor(v.z, bit), simd_shuffle_xor(v.w, bit));
+    \\      v = p + as_type<float4>(as_type<uint4>(v) ^ flips[st]);
+    \\    }
     \\  }
-    \\  s0 = v.x + v.y;
-    \\  s1 = v.x - v.y;
-    \\  s2 = v.z + v.w;
-    \\  s3 = v.z - v.w;
-    \\  yd[xb + lane] = half((s0 + s2) * sc);
-    \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
-    \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
-    \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
+    \\  *(device half4 *)(yd + xb) = half4(v * sc);
     \\}
 ;
 
@@ -1797,7 +1755,11 @@ pub const MID_PLANES_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     "    {\n    const float4 g = v;\n" ++ i8QuantStore4("yd", "yd_s", "ODIM", "xb", "false") ++ "    }\n",
 );
 
-pub const SHARED_MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(SHARED_MID_MULTI_SOURCE, yd_f16_store, src_i8.i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"));
+pub const SHARED_MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
+    SHARED_MID_MULTI_SOURCE,
+    "  *(device half4 *)(yd + xb) = half4(v * sc);\n",
+    "  {\n  const float4 g = v;\n" ++ i8QuantStore4("yd", "yd_s", "ODIM", "xb", "false") ++ "  }\n",
+);
 
 /// The token prepare's own arm: reads the row's own slot, and drops the shared expert's `eid` guard.
 pub const SHARED_PREPARE_SOURCE: [:0]const u8 =

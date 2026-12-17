@@ -2216,15 +2216,18 @@ pub const ATTN_EPI_HEADER = qat_mod.QAT_HEADER ++
     \\  sc = as_type<float>(uint(e) << 23);
     \\  inv_sc = (e < 254) ? as_type<float>(uint(254 - e) << 23) : (1.0f / sc);
     \\}
-    \\template <typename OT>
-    \\inline metal::vec<OT, 4> dsv41_qat_round0_vec4(float4 v, float s, float inv_s) {
+    \\inline float4 dsv41_qat_round0_f4(float4 v, float s, float inv_s) {
     \\  const float4 t = metal::clamp(v * inv_s, float4(-448.0f), float4(448.0f));
     \\  const float4 a = metal::fabs(t);
     \\  const int4 e = metal::max(int4((as_type<uint4>(a) >> uint4(23)) & uint4(0xFFu)) - int4(127), int4(-6));
     \\  const float4 step = as_type<float4>(uint4(e + int4(124)) << uint4(23));
     \\  const float4 inv_step = as_type<float4>(uint4(int4(130) - e) << uint4(23));
     \\  const float4 r = metal::select(metal::min(metal::rint(a * inv_step) * step, float4(448.0f)), float4(0.0f), a == float4(0.0f));
-    \\  const float4 o = metal::copysign(r, t) * s;
+    \\  return metal::copysign(r, t) * s;
+    \\}
+    \\template <typename OT>
+    \\inline metal::vec<OT, 4> dsv41_qat_round0_vec4(float4 v, float s, float inv_s) {
+    \\  const float4 o = dsv41_qat_round0_f4(v, s, inv_s);
     \\  return metal::vec<OT, 4>(static_cast<OT>(o[0]), static_cast<OT>(o[1]), static_cast<OT>(o[2]), static_cast<OT>(o[3]));
     \\}
     \\
@@ -3224,6 +3227,7 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
     );
 }
 
+pub const ATTN_DSPARK_SIMD_EPI_HEADER = ATTN_EPI_HEADER ++ "\n" ++ HEAD_AT_HEADER;
 pub const ATTN_DEC_NAX_EPI_HEADER = ATTN_NAX_HEADER ++ ATTN_EPI_HEADER ++ "\n" ++ HEAD_AT_HEADER;
 pub const ATTN_DEC_NAX_SOURCE = attnDecNaxSource(false, false, false);
 pub const ATTN_SPLIT_NAX_SOURCE = attnDecNaxSource(false, true, false);
@@ -3396,11 +3400,17 @@ pub const ATTN_DSPARK_NAX_SOURCE = attnDsparkNaxSource(false);
 pub const ATTN_DSPARK_NAX_RIDE_SOURCE = attnDsparkNaxSource(true);
 var attn_dspark_nax_def = Def{ .name = "dsv41_attn_dspark_nax", .ins = &.{ "q", "win", "blk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DSPARK_NAX_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };
 var attn_dspark_nax_ride_def = Def{ .name = "dsv41_attn_dspark_nax_ride", .ins = &.{ "q", "win", "blk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = ATTN_DSPARK_NAX_RIDE_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };
+var attn_dspark_simd_def = Def{ .name = "dsv41_attn_dspark_simd", .ins = &.{ "q", "win", "blk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = @embedFile("../kernels/dsv41/dsv41_attn_dspark_simd.metal"), .header = ATTN_DSPARK_SIMD_EPI_HEADER };
+var attn_dspark_simd_ride_def = Def{ .name = "dsv41_attn_dspark_simd_ride", .ins = &.{ "q", "win", "blk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_dspark_simd_ride.metal"), .header = ATTN_DSPARK_SIMD_EPI_HEADER };
 
-/// Non-causal DSpark draft attention on the NAX matrix units: `q` `[B, H, D]`, `win` `[W, D]` (may have W=0), `blk` `[B, D]`,
-/// returning grouped `[og, B, H / og * D]` (or `[B, H, D]` when `og == 0`) with fused inverse RoPE and optional FP8 QAT.
-pub fn attnDsparkNax(
+pub fn attnDsparkSimdFits(H: usize, D: usize, dt: mlx.mlx_dtype) bool {
+    return dt == .bfloat16 and H > 0 and H % 16 == 0 and (D == 256 or D == 512);
+}
+
+fn attnDsparkLaunch(
     sc: *Scope,
+    plain_def: *Def,
+    ride_def: *Def,
     q: A,
     win: A,
     blk: A,
@@ -3452,12 +3462,51 @@ pub fn attnDsparkNax(
             .{ .shape = &.{ ci(B), ci(r.hc) }, .dt = .float32 },
             .{ .shape = &.{ ci(B), ci(r.hc), ci(r.hc) }, .dt = .float32 },
         };
-        try launch(sc, &attn_dspark_nax_ride_def, &.{ q, win_in, blk, sink, meta, scal, fr, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ rides), dts, &o);
+        try launch(sc, ride_def, &.{ q, win_in, blk, sink, meta, scal, fr, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ rides), dts, &o);
         if (split_out) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
     } else {
-        try launch(sc, &attn_dspark_nax_def, &.{ q, win_in, blk, sink, meta, scal, fr }, &out, grid, tg, &tm, dts, o[0..1]);
+        try launch(sc, plain_def, &.{ q, win_in, blk, sink, meta, scal, fr }, &out, grid, tg, &tm, dts, o[0..1]);
     }
     return o[0];
+}
+
+/// Non-causal DSpark draft attention on the NAX matrix units: `q` `[B, H, D]`, `win` `[W, D]` (may have W=0), `blk` `[B, D]`,
+/// returning grouped `[og, B, H / og * D]` (or `[B, H, D]` when `og == 0`) with fused inverse RoPE and optional FP8 QAT.
+pub fn attnDsparkNax(
+    sc: *Scope,
+    q: A,
+    win: A,
+    blk: A,
+    sink: A,
+    p0: usize,
+    scale: f32,
+    freqs: A,
+    rd: usize,
+    qat_fp8: bool,
+    og: usize,
+    mixes: ?StageMixes,
+    split_out: ?*?HcSplit,
+) !A {
+    return attnDsparkLaunch(sc, &attn_dspark_nax_def, &attn_dspark_nax_ride_def, q, win, blk, sink, p0, scale, freqs, rd, qat_fp8, og, mixes, split_out);
+}
+
+/// Non-causal DSpark draft attention on SIMD `simdgroup_matrix<bfloat, 8, 8>` (Apple M1..M4, `nax off`).
+pub fn attnDsparkSimd(
+    sc: *Scope,
+    q: A,
+    win: A,
+    blk: A,
+    sink: A,
+    p0: usize,
+    scale: f32,
+    freqs: A,
+    rd: usize,
+    qat_fp8: bool,
+    og: usize,
+    mixes: ?StageMixes,
+    split_out: ?*?HcSplit,
+) !A {
+    return attnDsparkLaunch(sc, &attn_dspark_simd_def, &attn_dspark_simd_ride_def, q, win, blk, sink, p0, scale, freqs, rd, qat_fp8, og, mixes, split_out);
 }
 
 var attn_dec_nax_def = Def{ .name = "dsv41_attn_dec_nax", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };
@@ -3626,10 +3675,12 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const nc = dim(codes, 0);
     const picks = try sc.astype(topk, .int32);
     // When prefill queries reuse the compressed KV cache >= 4x (`L > 16` excludes decode), unpack `codes`/`scales`
-    // ONCE in a coalesced sweep and run the fast BF16 KT=32 NAX kernel — bit-exact with `dsv41_attn_nax_fp4_kt32`.
-    if (nax and attnQtileOn() and dt == .bfloat16 and attnNaxFits(H, d) and dequantCompFp4GroupFits(d, group) and L > 16 and K > 0 and nc > 0 and nc <= hoistFp4MaxNc() and L * K >= 4 * nc) {
+    // ONCE in a coalesced sweep and run the fast BF16 kernel (NAX KT=32 on NAX GPUs, SIMD fused on non-NAX GPUs).
+    const hoist_ok = if (nax) (attnQtileOn() and attnNaxFits(H, d)) else attnFusedFits(H, d);
+    if (hoist_ok and dt == .bfloat16 and dequantCompFp4GroupFits(d, group) and L > 16 and K > 0 and nc > 0 and nc <= hoistFp4MaxNc() and L * K >= 4 * nc) {
         const comp_bf = try dequantCompFp4(sc, codes, scales, d, group, mode, dt);
-        return attnFusedLaunch(sc, &attn_nax_kt32_def, sink, q, keys, &.{comp_bf}, wp, window, K, nc, picks, scale, out_dt, &.{}, epi);
+        const hoist_def: *Def = if (nax) &attn_nax_kt32_def else &attn_fused_def;
+        return attnFusedLaunch(sc, hoist_def, sink, q, keys, &.{comp_bf}, wp, window, K, nc, picks, scale, out_dt, &.{}, epi);
     }
     const extra = [_]Tmpl{ .{ .name = "G", .v = ci(group) }, .{ .name = "MODE", .v = qat_mod.packMode(mode) } };
     const def: *Def = if (!nax) &attn_fused_fp4_def else if (attnQtileOn()) &attn_nax_fp4_kt32_def else &attn_nax_fp4_def;

@@ -20,6 +20,7 @@ const txn_mod = @import("txn.zig");
 const GroupResolution = cache_mod.GroupResolution;
 const Clock = metrics.Clock;
 const ExpertStore = store_mod.ExpertStore;
+const KeptScales = slabs_mod.KeptScales;
 const LayerState = slabs_mod.LayerState;
 const FillTxn = txn_mod.FillTxn;
 const PrefetchCredit = prefetch_plan.PrefetchCredit;
@@ -352,6 +353,8 @@ pub const Prefetcher = struct {
         layers: []LayerState,
         drop: ?*const expert_drop.DropSet,
         cache_snapshots: *u64,
+        /// Immutable preloaded host scales (non-null only once `preloadKeptScales` has finished).
+        kept_preloaded: ?*const KeptScales = null,
 
         pub fn isDropped(self: *const Host, layer: u16, expert: u16) bool {
             const d = self.drop orelse return false;
@@ -464,6 +467,8 @@ pub const Prefetcher = struct {
     parked_seq: u64 = 0,
     /// Worker-private page-aligned staging buffer reused across Phase-1 reads (freed in `stop`).
     staging: []align(io_mod.align_bytes) u8 = &.{},
+    /// Release-acquired once `preloadKeptScales` finishes so the prefetch worker skips SSD scale reads without races.
+    kept_preloaded: std.atomic.Value(?*const KeptScales) = .init(null),
     quit: bool = false,
     jobs_queued: std.atomic.Value(u64) = .init(0),
     jobs_run: std.atomic.Value(u64) = .init(0),
@@ -507,9 +512,21 @@ pub const Prefetcher = struct {
             .min_bytes = min_bytes,
             .layer_gen = layer_gen,
             .layer_held = layer_held,
+            .kept_preloaded = .init(host.kept_preloaded),
         };
         pf.thread = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, workerMain, .{pf});
         return pf;
+    }
+
+    pub fn setKeptPreloaded(self: *Prefetcher, kept: *const KeptScales) void {
+        self.kept_preloaded.store(kept, .release);
+    }
+
+    inline fn keptScaleEntry(kept: ?*const KeptScales, layer: u16, expert: u16) ?[]const u8 {
+        const k = kept orelse return null;
+        const idx = @as(usize, layer) * k.experts + expert;
+        if (idx >= k.entries.len) return null;
+        return k.entries[idx];
     }
 
     pub fn stop(self: *Prefetcher) void {
@@ -993,6 +1010,7 @@ pub const Prefetcher = struct {
 
     fn planStaging(
         store: *const ExpertStore,
+        kept: ?*const KeptScales,
         layer: u16,
         want: []const u16,
         stage_cap: usize,
@@ -1008,7 +1026,13 @@ pub const Prefetcher = struct {
             var exp_offs: [quant.component_count]u32 = undefined;
             var exp_lens: [quant.component_count]u32 = undefined;
             var bytes: u64 = 0;
+            const has_kept_scales = keptScaleEntry(kept, layer, expert) != null;
             for (0..quant.component_count) |ci| {
+                if (ci % 3 != 0 and has_kept_scales) {
+                    exp_offs[ci] = 0;
+                    exp_lens[ci] = 0;
+                    continue;
+                }
                 const src_span = store.spanAt(layer, expert, ci);
                 if (src_span.strided) |st| {
                     if (io_mod.checkedStridedFileLen(src_span.len, st) == null) return error.InvalidExpertSlab;
@@ -1090,8 +1114,10 @@ pub const Prefetcher = struct {
             var lens: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined;
             var stage_ends: [prefetch_plan.candidates_max]usize = undefined;
             var exp_bytes: [prefetch_plan.candidates_max]u64 = undefined;
+            const kept = self.kept_preloaded.load(.acquire);
             const stage_admitted = planStaging(
                 self.host.store,
+                kept,
                 job.layer,
                 job.want[0..job.want_len],
                 stage_cap,
@@ -1163,6 +1189,7 @@ pub const Prefetcher = struct {
         for (active_want, 0..) |expert, wi| {
             const g = gl.groups.groupOf(expert);
             for (0..n) |ci| {
+                if (lens[wi][ci] == 0) continue;
                 const source = self.host.store.spanAt(job.layer, expert, ci);
                 const dst = stage[offsets[wi][ci]..][0..lens[wi][ci]];
                 spans.appendAssumeCapacity(gl.fillSpan(source, dst, g, ci));
@@ -1331,14 +1358,26 @@ pub const Prefetcher = struct {
 
         const slab_set = try txn.beginSlabs(layer.slabs, .all);
         txn.markIoStarted();
+        const kept = self.kept_preloaded.load(.acquire);
         for (resolutions[0..count], 0..) |resolution, g| {
             for (resolution.bindings) |binding| {
                 if (binding.hit) continue;
                 const slot = binding.slot orelse continue;
                 const expert: u16 = gl.groups.base[g] + binding.expert;
                 const wi = std.mem.indexOfScalar(u16, want, expert) orelse continue;
+                var kept_at: usize = 0;
+                const kept_entry = keptScaleEntry(kept, layer_idx, expert);
                 for (0..n) |ci| {
                     const dst = gl.cacheRegion(&layer.slabs[ci], g, ci, slot);
+                    if (lens[wi][ci] == 0) {
+                        const src_len: usize = @intCast(self.host.store.spanAt(layer_idx, expert, ci).len);
+                        const entry = kept_entry orelse return error.InvalidExpertSlab;
+                        if (dst.len < src_len or kept_at + src_len > entry.len) return error.InvalidExpertSlab;
+                        io_util.fastCopy(dst[0..src_len], entry[kept_at..][0..src_len]);
+                        kept_at += src_len;
+                        continue;
+                    }
+                    if (ci % 3 != 0) kept_at += @intCast(self.host.store.spanAt(layer_idx, expert, ci).len);
                     const staged_bytes = stage[offsets[wi][ci]..][0..lens[wi][ci]];
                     if (dst.len < staged_bytes.len) return error.InvalidExpertSlab;
                     io_util.fastCopy(dst[0..staged_bytes.len], staged_bytes);

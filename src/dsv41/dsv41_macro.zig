@@ -187,10 +187,10 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
     if (dsv41_state.requestOf(ctx)) |req| {
         if (req.ablation != null) return base_step;
         if (req.state) |*st| {
-            if (st.verify != null or st.ds.len != 0 or st.ablation != null) return base_step;
+            if (st.verify != null or st.ablation != null) return base_step;
         }
     } else if (dsv41_model.currentState(m) catch null) |st| {
-        if (st.verify != null or st.ds.len != 0 or st.ablation != null) return base_step;
+        if (st.verify != null or st.ablation != null) return base_step;
     }
     const cap = macroMaxRows();
     if (cap <= base_step) return base_step;
@@ -227,7 +227,12 @@ pub fn chunkMaxFor(xfm: *const trunk.Trunk, ctx: *const trunk.ForwardCtx, base_s
 pub fn staticEligible(m: *const Model, eng: *const expert_stream.Engine) bool {
     const split = m.ced_split orelse return false;
     if (split == 0 or split >= m.cfg.layers) return false;
-    if (m.dspark != null) return false;
+    if (m.dspark != null) {
+        if (m.cfg.dspark.n_targets == 0) return false;
+        for (m.cfg.dspark.targets[0..m.cfg.dspark.n_targets]) |tl| {
+            if (tl < split) return false;
+        }
+    }
     if (tp.on() or !m.onEngine() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or w_mod.width_probe != null or m.profile != null) return false;
     if (m.experts != .hook or eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) return false;
     if (eng.geometry.drop != null or eng.warm_cache_only) return false;
@@ -268,7 +273,7 @@ pub fn canRun(m: *const Model, n: usize, vision: ?dsv41_model.VisionRows, engine
     const rem = n % sub_max;
     if (rem != 0 and rem <= exl3.kernels.DECODE_ROWS_MAX) return false;
     const st = (dsv41_model.currentState(m) catch null) orelse return false;
-    if (st.verify != null or st.ds.len != 0 or st.ablation != null) return false;
+    if (st.verify != null or st.ablation != null) return false;
     return true;
 }
 
@@ -389,7 +394,13 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
     const p = dsv41_plan.forwardPlans(m) orelse return error.Dsv41NoCedSplit;
     const sub_max = p.region_rows;
     const N = ids.len;
-    if (sub_max == 0 or N <= sub_max or N <= c.window) return error.Dsv41NoCedSplit;
+    if (want_opt == .all or sub_max == 0 or sub_max < c.window or N <= sub_max or N <= c.window) return error.Dsv41NoCedSplit;
+    if (m.dspark != null) {
+        if (c.dspark.n_targets == 0) return error.Dsv41NoCedSplit;
+        for (c.dspark.targets[0..c.dspark.n_targets]) |tl| {
+            if (tl < split) return error.Dsv41NoCedSplit;
+        }
+    }
     const rem = N % sub_max;
     if (rem != 0 and rem <= exl3.kernels.DECODE_ROWS_MAX) return error.Dsv41NoCedSplit;
     const K = (N + sub_max - 1) / sub_max;

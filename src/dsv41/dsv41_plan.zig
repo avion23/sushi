@@ -2590,7 +2590,7 @@ pub const GroupTicks = struct {
             if (!hit_uneven and self.joined >= 3 and self.draftMax(2) >= 2) {
                 try self.drafts(&.{ 2, 1 }, deep, sink);
             }
-            const dspark_nax = mla.dsparkNaxFits(&self.m.cfg, self.m.act, self.m.attn_nax, self.m.fused);
+            const dspark_nax = mla.dsparkFusedFits(&self.m.cfg, self.m.act, self.m.attn_nax, self.m.fused);
             for (ds[1..]) |depth| {
                 const at = depth orelse continue;
                 if (at >= self.m.cfg.window and dspark_nax) continue;
@@ -3045,7 +3045,7 @@ pub fn envelopeKeyFor(
         .index_nax_keys = m.index_nax_keys,
         .index_stream_tile = m.index_stream_tile,
         .prefetch_lead_rows = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 1, cache_bias_on, tight_residency),
-        .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true, true),
+        .prefetch_lead_multi = dsv41_moe.effectivePrefetchLead(m.prefetch_lead_rows, 2, true, tight_residency),
         .streaming = cooler_pipelines.EnvelopeStreaming.fromEngine(engine != null and !engine.?.plan.resident, engine),
         .kv_offload = if (m.kv_offload) |rt| cooler_pipelines.EnvelopeKvOffload.on(rt.geometry.page_bytes, @backingInt(@import("dsv41_bill.zig").kv_offload.policy), rt.n_slabs) else .off,
         .keeps_scales = if (engine) |e| e.kept != null else false,

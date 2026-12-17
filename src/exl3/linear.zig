@@ -82,7 +82,7 @@ pub fn linearPair(s: mlx.mlx_stream, x: mlx.mlx_array, a: root.Proj, b: root.Pro
         ga.nsplit == 8 and tb[3] == 80 and dt == .bfloat16 and dec_b.codebook.isHashMask())
     {
         const gpu = device.current();
-        if (gpu.has(.matrix_g17) and (gpu.class == .s or gpu.class == .d)) gb.tgrp = 4;
+        if (gpu.generation >= 16 and (gpu.class == .s or gpu.class == .d)) gb.tgrp = 4;
     }
     for ([_]project_rows.RowsGeom{ ga, gb }) |g| if (rows > project_rows.geomRowsMax(g)) return null;
     if (gb.smat and dt != .bfloat16) return null;

@@ -1316,7 +1316,9 @@ pub fn prefetchLeadOverrideFor(rows: usize, cache_bias_on: bool, tight_residency
         const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch return null;
         return if (n >= 1 and n <= 12) n else null;
     }
-    return if (rows == 1 and prefetchRow1OnFor(cache_bias_on, tight_residency)) (if (exl3.kernels.gemmNaxOn()) 6 else 7) else null;
+    if (rows == 1 and prefetchRow1OnFor(cache_bias_on, tight_residency)) return if (exl3.kernels.gemmNaxOn()) 6 else 7;
+    if (!exl3.kernels.gemmNaxOn() and tight_residency and rows >= 2 and rows <= 8) return 5;
+    return null;
 }
 
 pub fn effectivePrefetchLead(base_lead: u8, rows: usize, cache_bias_on: bool, tight_residency: bool) u8 {

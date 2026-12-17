@@ -16,7 +16,7 @@ const int RT = IH / 8, C4 = IHD / 4;
 constexpr int CT = KT / 32;
 using T4 = metal::vec<T, 4>;
 threadgroup T kt[KT * IHD_CAP];
-threadgroup float wt[IH_CAP], red[4][64];
+threadgroup float wt[IH_CAP];
 for (uint i = tid; i < uint(KT * C4); i += 128) {
   const int n = n0 + int(i / uint(C4));
   ((threadgroup T4*)kt)[i] = n < nb ? ((const device T4*)keys)[size_t(n) * C4 + i % uint(C4)] : T4(0);
@@ -45,29 +45,37 @@ for (int d = 0; d < IHD; d += 8) {
     for (int c = 0; c < CT; ++c) metal::simdgroup_multiply_accumulate(acc[r][c], a[r], b[c], acc[r][c]);
   }
 }
-// A finished tile's rows are heads: relu, weight and sum them through this simdgroup's scratch.
-// Threadgroup barriers: on M1 a simdgroup barrier let lanes read the scratch before the store landed.
-const int col = lane & 7, row = (lane >> 3) * 2;
-float s[CT];
+// Direct register-fragment reduction over head rows `fm` (lanes sharing column pair `fn, fn+1` differ in bits 1,2,4 -> xor 2,4,16).
+const ushort qid = lane >> 2;
+const int fm = int((qid & 4u) | ((lane >> 1) & 3u));
+const int fn = int(((qid & 2u) << 1) | ((lane & 1u) << 1));
+float s0[CT], s1[CT];
 #pragma clang loop unroll(full)
-for (int c = 0; c < CT; ++c) s[c] = 0.0f;
+for (int c = 0; c < CT; ++c) { s0[c] = 0.0f; s1[c] = 0.0f; }
 #pragma clang loop unroll(full)
 for (int r = 0; r < RT_CAP; ++r) {
-  if (r < RT) {
-    #pragma clang loop unroll(full)
-    for (int c = 0; c < CT; ++c) {
-      metal::simdgroup_store(acc[r][c], red[sg], 8);
-      metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-      float p = metal::max(red[sg][row * 8 + col], 0.0f) * wt[r * 8 + row] + metal::max(red[sg][(row + 1) * 8 + col], 0.0f) * wt[r * 8 + row + 1];
-      p += metal::simd_shuffle_xor(p, 8);
-      p += metal::simd_shuffle_xor(p, 16);
-      s[c] += p;
-      metal::threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    }
+  if (r >= RT) break;
+  const float w_head = wt[r * 8 + fm];
+  #pragma clang loop unroll(full)
+  for (int c = 0; c < CT; ++c) {
+    const auto e = acc[r][c].thread_elements();
+    s0[c] += metal::max(e[0], 0.0f) * w_head;
+    s1[c] += metal::max(e[1], 0.0f) * w_head;
   }
 }
-if (lane < 8)
+#pragma clang loop unroll(full)
+for (int c = 0; c < CT; ++c) {
+  s0[c] += metal::simd_shuffle_xor(s0[c], ushort(2));
+  s0[c] += metal::simd_shuffle_xor(s0[c], ushort(4));
+  s0[c] += metal::simd_shuffle_xor(s0[c], ushort(16));
+  s1[c] += metal::simd_shuffle_xor(s1[c], ushort(2));
+  s1[c] += metal::simd_shuffle_xor(s1[c], ushort(4));
+  s1[c] += metal::simd_shuffle_xor(s1[c], ushort(16));
+}
+if (fm == 0) {
   for (int c = 0; c < CT; ++c) {
-    const int n = n0 + int(sg) * (KT / 4) + c * 8 + col;
-    if (n < nb) scores[size_t(l) * nb + n] = n < seen ? s[c] : -INFINITY;
+    const int n_even = n0 + int(sg) * (KT / 4) + c * 8 + fn;
+    if (n_even < nb) scores[size_t(l) * nb + n_even] = n_even < seen ? s0[c] : -INFINITY;
+    if (n_even + 1 < nb) scores[size_t(l) * nb + n_even + 1] = (n_even + 1) < seen ? s1[c] : -INFINITY;
   }
+}

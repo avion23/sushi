@@ -137,6 +137,7 @@ pub fn PrefetchCtlFor(comptime Engine: type) type {
                 .layers = self.layers,
                 .drop = self.geometry.drop,
                 .cache_snapshots = &self.cache_snapshots,
+                .kept_preloaded = if (self.kept_scales_preloaded) (if (self.kept) |*k| k else null) else null,
             };
             self.prefetcher = try Prefetcher.create(host, serving, credit, smallestExpertBytes(self));
         }

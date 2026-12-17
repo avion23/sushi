@@ -322,6 +322,7 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
         .copy_into => |in_d| {
             const im = in_d.metalType();
             const vec_ok = vecOkDtype(in_d);
+            const has_grid = vec_ok or in_d != .bool_;
             try out.print(a,
                 \\[[kernel]] void {s}(
                 \\  const device {s}* in [[buffer(0)]],
@@ -331,8 +332,34 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
                 \\  const constant int* shape [[buffer(4)]],
                 \\  const constant int& ndim [[buffer(5)]],
                 \\  uint3 at [[thread_position_in_grid]]{s}) {{
+                \\  if (FC_OP == {d} && ndim == 1 && s0[0] == 1 && so[0] == 1) {{
                 \\
-            , .{ fn_name, im, if (vec_ok) ",\n  uint3 grid [[threads_per_grid]]" else "" });
+            , .{ fn_name, im, if (has_grid) ",\n  uint3 grid [[threads_per_grid]]" else "", @intFromEnum(in_d) });
+            if (in_d != .bool_) {
+                try out.print(a,
+                    \\    constexpr uint U4_N = 16u / uint(sizeof({s}));
+                    \\    if (ulong(grid.x) * ulong(U4_N) == ulong(uint(shape[0]))) {{
+                    \\      ((device uint4*)out)[at.x] = ((const device uint4*)in)[at.x];
+                    \\      return;
+                    \\    }}
+                    \\
+                , .{im});
+            }
+            if (vec_ok) {
+                try out.print(a,
+                    \\    if (ulong(grid.x) * 4ul == ulong(uint(shape[0]))) {{
+                    \\      ((device vec<{s}, 4>*)out)[at.x] = ((const device vec<{s}, 4>*)in)[at.x];
+                    \\      return;
+                    \\    }}
+                    \\
+                , .{ im, im });
+            }
+            try out.print(a,
+                \\    reinterpret_cast<device {s}*>(out)[at.x] = in[at.x];
+                \\    return;
+                \\  }}
+                \\
+            , .{im});
             if (vec_ok) {
                 try out.print(a,
                     \\  if (FC_OP == {d} && ulong(grid.x) * 4ul == ulong(uint(shape[ndim - 1]))) {{
