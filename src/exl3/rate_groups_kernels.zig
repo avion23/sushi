@@ -983,7 +983,7 @@ const REDUCE_TRANSFORM =
 ;
 
 const REDUCE_STORE_STRIPED =
-    \\if (TOPK == 6 && ODIM == 5120) {
+    \\if (uint(TOPK) >= 3u) {
     \\  if (sg < 4u) {
     \\    const uint col = sg * 32u + lane;
     \\    float routed = 0.0f;
@@ -1032,58 +1032,92 @@ const REDUCE_STORE =
 ;
 
 /// Stage 16 picks at a time in 8 KiB, with consecutive lanes in separate banks.
-/// SG 0 consumes picks in order. The next batch waits for it before reusing vals.
+/// When TOPK >= 3 (4+ SGs), 4 SGs stripe the 128 columns (32 cols/SG, 1 col/lane)
+/// for 4x active ALUs, ~21 fewer GPRs, and coalesced stream loads/stores.
 pub const REDUCE_EXPAND_SOURCE: [:0]const u8 =
-    \\threadgroup float vals[16u * 128u];
+    \\threadgroup float4 vals4[16u * 32u];
+    \\threadgroup float *vals = (threadgroup float *)vals4;
     \\
 ++ REDUCE_COORDS ++ REDUCE_LOAD_VEC4 ++ REDUCE_BUTTERFLY_VEC4 ++
     \\const float4 value = (v * scv) * sv;
-    \\float4 a = 0.0f, b = 0.0f;
-    \\for (uint first = 0u; first <= uint(TOPK); first += 16u) {
-    \\  if (first != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\  if (sg >= first && sg < first + 16u) {
-    \\    const uint d = (sg - first) * 128u + lane;
-    \\    vals[d] = value.x;
-    \\    vals[d + 32u] = value.y;
-    \\    vals[d + 64u] = value.z;
-    \\    vals[d + 96u] = value.w;
+    \\if (uint(TOPK) >= 3u) {
+    \\  const uint col = sg * 32u + uint(lane);
+    \\  float a = 0.0f, b = 0.0f;
+    \\  for (uint first = 0u; first <= uint(TOPK); first += 16u) {
+    \\    if (first != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (sg >= first && sg < first + 16u) {
+    \\      vals4[(sg - first) * 32u + uint(lane)] = value;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (sg < 4u) {
+    \\      for (uint k = first; k < min(first + 16u, uint(TOPK)); k++) {
+    \\        const float w = sc[row * uint(TOPK) + k];
+    \\        if (w != 0.0f) a += vals[(k - first) * 128u + col] * w;
+    \\      }
+    \\      if (uint(TOPK) < first + 16u) {
+    \\        b += vals[(uint(TOPK) - first) * 128u + col] * unit[0];
+    \\      }
+    \\    }
+    \\  }
+    \\  if (sg < 4u) {
+    \\#pragma clang fp contract(off)
+    \\    const float yv = float(XT(T(float(T(a)) + float(ST(b)))));
+    \\    const size_t xo = (size_t)row * 4u * uint(ODIM) + base + col;
+    \\    const float4 pv = *(const device float4 *)(post + row * 4u);
+    \\    float x[4];
+    \\    float4 c[4];
+    \\    #pragma unroll
+    \\    for (uint j = 0u; j < 4u; j++) {
+    \\      x[j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM)])) & 0xFFFFE000u);
+    \\      c[j] = as_type<float4>(as_type<uint4>(*(const device float4 *)(comb + row * 16u + j * 4u)) & 0xFFFFE000u);
+    \\    }
+    \\    #pragma unroll
+    \\    for (uint k = 0u; k < 4u; k++) {
+    \\      const float mix = (c[0][k] * x[0] + c[1][k] * x[1]) + (c[2][k] * x[2] + c[3][k] * x[3]);
+    \\      y[xo + k * uint(ODIM)] = XT(pv[k] * yv + mix);
+    \\    }
+    \\  }
+    \\} else {
+    \\  float4 a = 0.0f, b = 0.0f;
+    \\  if (sg <= uint(TOPK)) {
+    \\    vals4[sg * 32u + uint(lane)] = value;
     \\  }
     \\  threadgroup_barrier(mem_flags::mem_threadgroup);
     \\  if (sg == 0u) {
-    \\    for (uint k = first; k < min(first + 16u, uint(TOPK)); k++) {
+    \\    for (uint k = 0u; k < uint(TOPK); k++) {
     \\      const float w = sc[row * uint(TOPK) + k];
-    \\      const uint d = (k - first) * 128u + lane;
-    \\      if (w != 0.0f) a += float4(vals[d], vals[d + 32u], vals[d + 64u], vals[d + 96u]) * w;
+    \\      if (w != 0.0f) a += vals4[k * 32u + uint(lane)] * w;
     \\    }
-    \\    if (uint(TOPK) < first + 16u) {
-    \\      const uint d = (uint(TOPK) - first) * 128u + lane;
-    \\      b += float4(vals[d], vals[d + 32u], vals[d + 64u], vals[d + 96u]) * unit[0];
-    \\    }
-    \\  }
-    \\}
-    \\if (sg == 0u) {
+    \\    b += vals4[uint(TOPK) * 32u + uint(lane)] * unit[0];
+    \\    {
     \\#pragma clang fp contract(off)
-    \\  float4 yv;
-    \\  for (uint i = 0u; i < 4u; i++) yv[i] = float(XT(T(float(T(a[i])) + float(ST(b[i])))));
-    \\  const size_t xo = (size_t)row * 4u * uint(ODIM) + base + lane4;
-    \\  const float4 pv = *(const device float4 *)(post + row * 4u);
-    \\  float4 x[4], c[4];
-    \\  #pragma unroll
-    \\  for (uint j = 0u; j < 4u; j++) {
-    \\    x[j] = as_type<float4>(as_type<uint4>(float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)))) & 0xFFFFE000u);
-    \\    c[j] = as_type<float4>(as_type<uint4>(*(const device float4 *)(comb + row * 16u + j * 4u)) & 0xFFFFE000u);
-    \\  }
-    \\  #pragma unroll
-    \\  for (uint k = 0u; k < 4u; k++) {
-    \\    const float4 mix = (c[0][k] * x[0] + c[1][k] * x[1]) + (c[2][k] * x[2] + c[3][k] * x[3]);
-    \\    *(device vec<XT, 4> *)(y + xo + k * uint(ODIM)) = vec<XT, 4>(pv[k] * yv + mix);
+    \\      float4 yv;
+    \\      for (uint i = 0u; i < 4u; i++) yv[i] = float(XT(T(float(T(a[i])) + float(ST(b[i])))));
+    \\      const size_t xo = (size_t)row * 4u * uint(ODIM) + base + lane4;
+    \\      const float4 pv = *(const device float4 *)(post + row * 4u);
+    \\      float4 x[4], c[4];
+    \\      #pragma unroll
+    \\      for (uint j = 0u; j < 4u; j++) {
+    \\        x[j] = as_type<float4>(as_type<uint4>(float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)))) & 0xFFFFE000u);
+    \\        c[j] = as_type<float4>(as_type<uint4>(*(const device float4 *)(comb + row * 16u + j * 4u)) & 0xFFFFE000u);
+    \\      }
+    \\      #pragma unroll
+    \\      for (uint k = 0u; k < 4u; k++) {
+    \\        const float4 mix = (c[0][k] * x[0] + c[1][k] * x[1]) + (c[2][k] * x[2] + c[3][k] * x[3]);
+    \\        *(device vec<XT, 4> *)(y + xo + k * uint(ODIM)) = vec<XT, 4>(pv[k] * yv + mix);
+    \\      }
+    \\    }
     \\  }
     \\}
 ;
 
 pub const REDUCE_EXPAND_FP32_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     src_f16.metalReplaceFound(
-        REDUCE_EXPAND_SOURCE,
+        src_f16.metalReplaceFound(
+            REDUCE_EXPAND_SOURCE,
+            "x[j] = as_type<float>(as_type<uint>(float(x1[xo + j * uint(ODIM)])) & 0xFFFFE000u);",
+            "x[j] = float(x1[xo + j * uint(ODIM)]);",
+        ),
         "x[j] = as_type<float4>(as_type<uint4>(float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)))) & 0xFFFFE000u);",
         "x[j] = float4(*(const device vec<XT, 4> *)(x1 + xo + j * uint(ODIM)));",
     ),

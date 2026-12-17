@@ -21,7 +21,7 @@ pub fn metalReplaceAll(comptime source: []const u8, comptime old: []const u8, co
 pub const LANE_ORDER_SLOT = "((lane & 16u) + ((lane & 7u) >> 1u) * 4u + ((lane & 15u) >> 3u) * 2u + (lane & 1u))";
 
 pub const GEMM_SORTED_SOURCE: [:0]const u8 =
-    \\threadgroup float partial[2 * 256];
+    \\threadgroup float partial[4 * 2 * 16];
     \\uint ot = uint(threadgroup_position_in_grid.x);
     \\uint win = uint(threadgroup_position_in_grid.y);
     \\uint sg = uint(simdgroup_index_in_threadgroup);
@@ -39,31 +39,13 @@ pub const GEMM_SORTED_SOURCE: [:0]const u8 =
     \\const uint pg = sg >> 1u;
     \\const uint th = sg & 1u;
     \\const uint first = th * 128u + lane * 4u;
-    \\uint pos[4];
-    \\uint irow[4];
-    \\for (uint s = 0u; s < 4u; s++) {
-    \\  const uint src = first + s;
-    \\  const uint ln = src >> 3u;
-    \\  const uint sl = src & 7u;
-    \\  const uint prow = (ln & 3u) * 2u;
-    \\  const uint col0 = ln >> 2u;
-    \\  uint p;
-    \\  switch (sl) {
-    \\    case 0u: p = prow * 16u + col0; break;
-    \\    case 1u: p = (prow + 1u) * 16u + col0; break;
-    \\    case 2u: p = (prow + 8u) * 16u + col0; break;
-    \\    case 3u: p = (prow + 9u) * 16u + col0; break;
-    \\    case 4u: p = prow * 16u + col0 + 8u; break;
-    \\    case 5u: p = (prow + 1u) * 16u + col0 + 8u; break;
-    \\    case 6u: p = (prow + 8u) * 16u + col0 + 8u; break;
-    \\    default: p = (prow + 9u) * 16u + col0 + 8u; break;
-    \\  }
-    \\  pos[s] = p;
-    \\  irow[s] = p >> 4u;
-    \\}
+    \\const uint prow = ((lane >> 1u) & 3u) * 2u;
+    \\const uint irow[4] = { prow, prow + 1u, prow + 8u, prow + 9u };
+    \\const uint pcol = th * 4u + (lane >> 3u) + (lane & 1u) * 8u;
     \\uint row = start;
     \\const uint end = start + n;
     \\while (row < end) {
+    \\if (row > start) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\const uint run0 = row;
     \\const uint eid = uint(eids[row]);
     \\uint run_end = row + 1u;
@@ -105,20 +87,22 @@ pub const GEMM_SORTED_SOURCE: [:0]const u8 =
     \\    }
     \\  }
     \\  for (uint g = 0u; g < 8u; g++) {
+    \\    if (g * 4u >= nlive) break;
+    \\    if (g != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     \\    for (uint r = 0u; r < 4u; r++) {
+    \\      float v = (acc[g][0][r] + acc[g][1][r]) + (acc[g][2][r] + acc[g][3][r]);
+    \\      v += simd_shuffle_xor(v, 2u);
+    \\      v += simd_shuffle_xor(v, 4u);
+    \\      if ((lane & 6u) == 0u) partial[(r * 2u + pg) * 16u + pcol] = v;
+    \\    }
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    if (lid < 64u) {
+    \\      const uint r = lid >> 4u;
+    \\      const uint c = lid & 15u;
     \\      const uint rr = g * 4u + r;
-    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\      for (uint s = 0u; s < 4u; s++) {
-    \\        partial[pg * 256u + pos[s]] = acc[g][s][r];
-    \\      }
-    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\      if (lid < 16u && rr < nlive) {
-    \\        float sum = 0.0f;
-    \\        for (uint pr = 0u; pr < 16u; pr++) {
-    \\          const uint p = pr * 16u + lid;
-    \\          sum += partial[p] + partial[256u + p];
-    \\        }
-    \\        y[(size_t)(run0 + rr) * (size_t)(ODIM) + ot * TILE + lid] = half(exl3_out(sum));
+    \\      if (rr < nlive) {
+    \\        const float sum = partial[(r * 2u) * 16u + c] + partial[(r * 2u + 1u) * 16u + c];
+    \\        y[(size_t)(run0 + rr) * (size_t)(ODIM) + ot * TILE + c] = half(exl3_out(sum));
     \\      }
     \\    }
     \\  }
@@ -1617,26 +1601,21 @@ pub const REDUCE_SOURCE: [:0]const u8 =
     \\const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
     \\const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
     \\const float scv = 0.08838834764831845f;
-    \\float4 v = float4(float(inner[xb + lane]), float(inner[xb + lane + 32u]), float(inner[xb + lane + 64u]), float(inner[xb + lane + 96u]));
+    \\const uint lane4 = uint(lane) * 4u;
+    \\float4 v = float4(*(const device half4 *)(inner + xb + lane4));
+    \\const float s0 = v.x + v.y, s1 = v.x - v.y, s2 = v.z + v.w, s3 = v.z - v.w;
+    \\v = float4(s0 + s2, s1 + s3, s0 - s2, s1 - s3);
     \\for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
-    \\  const float p0 = simd_shuffle_xor(v.x, bit);
-    \\  const float p1 = simd_shuffle_xor(v.y, bit);
-    \\  const float p2 = simd_shuffle_xor(v.z, bit);
-    \\  const float p3 = simd_shuffle_xor(v.w, bit);
+    \\  const float4 p = simd_shuffle_xor(v, bit);
     \\  const bool lower = (lane & bit) == 0u;
-    \\  v.x = lower ? v.x + p0 : p0 - v.x;
-    \\  v.y = lower ? v.y + p1 : p1 - v.y;
-    \\  v.z = lower ? v.z + p2 : p2 - v.z;
-    \\  v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  v = lower ? (v + p) : (p - v);
     \\}
-    \\const float s0 = v.x + v.y;
-    \\const float s1 = v.x - v.y;
-    \\const float s2 = v.z + v.w;
-    \\const float s3 = v.z - v.w;
-    \\vals[sg * 128u + lane] = (s0 + s2) * scv * float(svh[sb + lane]);
-    \\vals[sg * 128u + lane + 32u] = (s1 + s3) * scv * float(svh[sb + lane + 32u]);
-    \\vals[sg * 128u + lane + 64u] = (s0 - s2) * scv * float(svh[sb + lane + 64u]);
-    \\vals[sg * 128u + lane + 96u] = (s1 - s3) * scv * float(svh[sb + lane + 96u]);
+    \\const float4 sv = float4(*(const device half4 *)(svh + sb + lane4));
+    \\const float4 out4 = (v * scv) * sv;
+    \\vals[sg * 128u + lane4] = out4.x;
+    \\vals[sg * 128u + lane4 + 1u] = out4.y;
+    \\vals[sg * 128u + lane4 + 2u] = out4.z;
+    \\vals[sg * 128u + lane4 + 3u] = out4.w;
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
     \\if (uint(TOPK) >= 4u) {
     \\  if (sg < 4u) {

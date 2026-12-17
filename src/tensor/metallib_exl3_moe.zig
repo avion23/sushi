@@ -470,6 +470,24 @@ fn srcReduceFc(comptime raw: []const u8, comptime kind: ReduceFcKind) ?custom.So
                     s = try common.replaceOnceAlloc(
                         a,
                         s,
+                        "float(XT(T(float(T(a)) + float(ST(b)))))",
+                        "sushi_fc_round(sushi_fc_round(sushi_fc_round(a, T_DT) + float(ST(b)), T_DT), XT_DT)",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "float(x1[xo + j * uint(ODIM)])",
+                        "sushi_fc_ld(x1, xo + j * uint(ODIM), XT_DT)",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
+                        "y[xo + k * uint(ODIM)] = XT(pv[k] * yv + mix);",
+                        "sushi_fc_st(y, xo + k * uint(ODIM), pv[k] * yv + mix, XT_DT);",
+                    );
+                    s = try common.replaceOnceAlloc(
+                        a,
+                        s,
                         "float(XT(T(float(T(a[i])) + float(ST(b[i])))))",
                         "sushi_fc_round(sushi_fc_round(sushi_fc_round(a[i], T_DT) + float(ST(b[i])), T_DT), XT_DT)",
                     );

@@ -8412,3 +8412,121 @@ test "exl3 GEMM_SIMDMAT v2: K=64 staging, tail K, WIN=16/32, grid_yx bit-identit
         }
     }
 }
+
+test "exl3 verify-moe: GEMM_SORTED quad shuffle reduction matches GEMM_SIMDMAT and fused source invariants hold" {
+    const t = std.testing;
+    // Source invariants for Track 8 verify-MoE optimizations:
+    // 1. g=2 pair prepared fuses both output tiles in one K-loop (no outer double K-pass) while preserving #1159 PAIR1 p2 loads.
+    const g2_pair = try src_fused.pairPreparedGroupedText(2);
+    try t.expect(std.mem.indexOf(u8, g2_pair, "for (uint tile = 0u; tile < uint(OTPT); tile++)") == null);
+    try t.expect(std.mem.indexOf(u8, g2_pair, "exl3_use_p2(N)") != null);
+    try t.expect(std.mem.indexOf(u8, g2_pair, "exl3_p2_load<N>") != null);
+    // 2. ONE_ROW_COOP / SHARED_ROWS_COOP shrink TG partial from 8-12 KiB to 2 KiB and use PAIR1 p2 loads.
+    for ([_][]const u8{ src_fused.ONE_ROW_COOP_SOURCE, src_fused.SHARED_ROWS_COOP_SOURCE }) |src| {
+        try t.expect(std.mem.indexOf(u8, src, "threadgroup float partial[4u * 128u];") != null);
+        try t.expect(std.mem.indexOf(u8, src, "exl3_use_p2(N)") != null);
+    }
+    // 3. GEMM_SORTED shrinks TG partial from 2 KiB to 512 B with quad simd_shuffle_xor.
+    try t.expect(std.mem.indexOf(u8, src_f16.GEMM_SORTED_SOURCE, "threadgroup float partial[4 * 2 * 16];") != null);
+    try t.expect(std.mem.indexOf(u8, src_f16.GEMM_SORTED_SOURCE, "simd_shuffle_xor(v, 2u)") != null);
+    try t.expect(std.mem.indexOf(u8, src_f16.GEMM_SORTED_SOURCE, "simd_shuffle_xor(v, 4u)") != null);
+    // 4. REDUCE_SOURCE uses coalesced half4 loads.
+    try t.expect(std.mem.indexOf(u8, src_f16.REDUCE_SOURCE, "const device half4 *)(inner + xb + lane4)") != null);
+    try t.expect(std.mem.indexOf(u8, src_f16.REDUCE_SOURCE, "const device half4 *)(svh + sb + lane4)") != null);
+
+    // Live GPU differential test of GEMM_SORTED (512 B quad shuffle) vs GEMM_SIMDMAT across odd run lengths and multi-expert windows.
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const prev_smat = kernels.gemm_simdmat_force;
+    const prev_nax = kernels.gemm_nax_failed;
+    defer {
+        kernels.gemm_simdmat_force = prev_smat;
+        kernels.gemm_nax_failed = prev_nax;
+        kernels.setDecodeParams(.mul1);
+    }
+    kernels.gemm_nax_failed = true;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5047_ED12);
+    const rnd = prng.random();
+
+    const runs = [_]usize{ 1, 3, 4, 5, 7, 13, 32 };
+    var total_rows: usize = 0;
+    for (runs) |r| total_rows += r;
+    const experts: usize = 4;
+    const ids = try alloc.alloc(u32, total_rows);
+    {
+        var off: usize = 0;
+        for (runs, 0..) |r, idx| {
+            const e: u32 = @intCast(idx % experts);
+            for (0..r) |j| ids[off + j] = e;
+            off += r;
+        }
+    }
+    const eids = try host_side.made(mlx.mlx_array_new_data(ids.ptr, &.{@intCast(total_rows)}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(eids);
+
+    const in_dim: usize = 256;
+    const out_dim: usize = 256;
+    const it = in_dim / 16;
+    const ot = out_dim / 16;
+    const cases = [_]struct { dec: exl3.Decode, n: usize }{
+        .{ .dec = .{ .codebook = .pair1, .window = .w16 }, .n = 48 },
+        .{ .dec = .{ .codebook = .mcg, .window = .w14 }, .n = 64 },
+    };
+    for (cases) |c| {
+        kernels.setDecodeParams(c.dec);
+        const per = it * ot * c.n;
+        const pack = try alloc.alloc(u16, experts * per);
+        for (pack) |*v| v.* = @truncate(rnd.int(u32));
+        const major = try alloc.alloc(u16, pack.len);
+        for (0..experts) |e| @import("layout.zig").tileMajor(u16, major[e * per ..][0..per], pack[e * per ..][0..per], it, ot, c.n);
+        const dims = [_]c_int{ @intCast(experts), @intCast(it), @intCast(ot), @intCast(c.n) };
+        const tr_pack = try host_side.made(mlx.mlx_array_new_data(pack.ptr, &dims, 4, .uint16));
+        defer _ = mlx.mlx_array_free(tr_pack);
+        const tr_tm = try host_side.made(mlx.mlx_array_new_data(major.ptr, &dims, 4, .uint16));
+        defer _ = mlx.mlx_array_free(tr_tm);
+        const xh = try alloc.alloc(u16, total_rows * in_dim);
+        for (xh) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.5);
+        const x = try host_side.made(mlx.mlx_array_new_data(xh.ptr, &.{ @intCast(total_rows), @intCast(in_dim) }, 2, .float16));
+        defer _ = mlx.mlx_array_free(x);
+        const tab = try kernels.gemmWindowTable(s, eids, @intCast(total_rows), 32, true);
+        defer _ = mlx.mlx_array_free(tab.starts);
+        defer _ = mlx.mlx_array_free(tab.nlives);
+
+        for ([_]struct { order: kernels.TileOrder, tr: mlx.mlx_array }{
+            .{ .order = .pack, .tr = tr_pack },
+            .{ .order = .tile_major, .tr = tr_tm },
+        }) |ord| {
+            kernels.gemm_simdmat_force = true;
+            const y_ref = try kernels.innerGemmSortedTableOrdered(s, x, ord.tr, eids, 32, true, tab, ord.order);
+            defer _ = mlx.mlx_array_free(y_ref);
+            kernels.gemm_simdmat_force = false;
+            const y_got = try kernels.innerGemmSortedTableOrdered(s, x, ord.tr, eids, 32, true, tab, ord.order);
+            defer _ = mlx.mlx_array_free(y_got);
+
+            var r32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(r32);
+            var g32 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(g32);
+            try mlx.check(mlx.mlx_astype(&r32, y_ref, .float32, s));
+            try mlx.check(mlx.mlx_astype(&g32, y_got, .float32, s));
+            const eval_v = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ r32, g32 }, 2);
+            defer _ = mlx.mlx_vector_array_free(eval_v);
+            try mlx.check(mlx.mlx_eval(eval_v));
+
+            const rf = (mlx.mlx_array_data_float32(r32) orelse return error.Unreadable)[0 .. total_rows * out_dim];
+            const gf = (mlx.mlx_array_data_float32(g32) orelse return error.Unreadable)[0 .. total_rows * out_dim];
+            var max_diff: f32 = 0;
+            var max_mag: f32 = 0;
+            for (rf, gf) |a, b| {
+                try t.expect(std.math.isFinite(b));
+                max_diff = @max(max_diff, @abs(a - b));
+                max_mag = @max(max_mag, @abs(a));
+            }
+            try t.expect(max_mag > 1.0);
+            try t.expect(max_diff <= @max(@as(f32, 2e-2), max_mag * 5e-3));
+        }
+    }
+}
