@@ -5,9 +5,10 @@ const std = @import("std");
 pub const candidates_max = 16 * 12;
 
 /// The read budget of the prefetch, in bytes of SSD traffic. A forward's budget is `--ssd-prefetch` percent of the
-/// machine's best read rate over the forward's wall time, less the demand fills the forward already read; one round's
-/// unspent grant carries to the next. Each job (one layer's prediction) may spend its share of the grant plus what the
-/// jobs before it left unspent, so late layers are not starved. A read is a whole expert or nothing.
+/// machine's best read rate over the forward's wall time (real-time P0 demand contention is arbitrated by
+/// `ssd_io_governor` rather than subtracting demand bytes, which would starve prefetch on high-miss forwards); one
+/// round's unspent grant carries to the next. Each job (one layer's prediction) may spend its share of the grant plus
+/// what the jobs before it left unspent, so late layers are not starved. A read is a whole expert or nothing.
 pub const PrefetchCredit = struct {
     pct: f64,
     max_bps: f64,
@@ -24,14 +25,15 @@ pub const PrefetchCredit = struct {
     /// Every read is granted; tests that look at what the prefetch reads, not at its budget.
     pub const unmetered: PrefetchCredit = .{ .pct = 100, .max_bps = std.math.inf(f64), .target_layers = 1, .credit = std.math.inf(f64), .share = std.math.inf(f64) };
 
-    /// Closes a forward of `round_ns` that read `demand_bytes` for its routes.
+    /// Closes a forward of `round_ns` (`demand_bytes` is accepted for telemetry/callers; P0 demand priority is enforced
+    /// in real time by `ssd_io_governor` so heavy demand rounds do not starve P1 prefetch during idle SSD windows).
     pub fn refill(self: *PrefetchCredit, round_ns: u64, demand_bytes: u64) void {
+        _ = demand_bytes;
         if (std.math.isInf(self.max_bps)) {
             self.slice = 0;
             return;
         }
-        const allowed: f64 = if (round_ns == 0) 0 else self.pct / 100 * self.max_bps * @as(f64, @floatFromInt(round_ns)) / 1e9;
-        const grant = @max(0, allowed - @as(f64, @floatFromInt(demand_bytes)));
+        const grant: f64 = if (round_ns == 0) 0 else self.pct / 100 * self.max_bps * @as(f64, @floatFromInt(round_ns)) / 1e9;
         self.credit = @min(self.credit, grant) + grant;
         self.share = grant / self.target_layers;
         self.slice = 0;
@@ -144,16 +146,22 @@ fn creditOf(grant_experts: f64, target_layers: usize) PrefetchCredit {
     return c;
 }
 
-test "prefetch credit: a grant is the share of the read rate the demand fills left over" {
+test "prefetch credit: grant tracks pct of read rate over wall time without demand-fill starvation" {
     var c = PrefetchCredit.init(65, 10e9, 1);
     c.refill(100 * std.time.ns_per_ms, 0);
     try testing.expectApproxEqAbs(@as(f64, 650e6), c.credit, 1);
-    c.refill(100 * std.time.ns_per_ms, 700e6);
+    // Heavy demand fills (exceeding allowed) do not starve P1 credit: ssd_io_governor yields P1 to P0 in real time.
+    c.refill(100 * std.time.ns_per_ms, 900e6);
+    try testing.expectApproxEqAbs(@as(f64, 650e6), c.share, 1);
+    try testing.expectApproxEqAbs(@as(f64, 1300e6), c.credit, 1);
+    c.beginJob();
+    try testing.expect(c.take(100e6));
+    // A zero-duration round grants 0 and clears carried credit.
+    c.refill(0, 0);
     try testing.expectEqual(@as(f64, 0), c.share);
+    try testing.expectEqual(@as(f64, 0), c.credit);
     c.beginJob();
     try testing.expect(!c.take(1));
-    c.refill(100 * std.time.ns_per_ms, 900e6);
-    try testing.expectEqual(@as(f64, 0), c.share);
 }
 
 test "prefetch credit: 1.9 experts of credit read one and carry 0.9, 0.99 reads none" {
@@ -171,7 +179,7 @@ test "prefetch credit: the carry is capped at one round's grant" {
     var c = creditOf(1.5, 1);
     for (0..5) |_| c.refill(std.time.ns_per_s, 0);
     try testing.expectApproxEqAbs(@as(f64, 3000), c.credit, 1e-6);
-    c.refill(std.time.ns_per_s, 1500);
+    c.refill(0, 0);
     try testing.expectApproxEqAbs(@as(f64, 0), c.credit, 1e-6);
 }
 

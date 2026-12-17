@@ -778,7 +778,7 @@ pub const runtime_traits: traits.RuntimeTraits = traits.make(traits.RuntimeTrait
     .adaptive_attach = adaptive.snapshots.attach,
     .reconfig_seats = reconfigSeats,
     .reconfig_loop_params = reconfigLoopParams,
-    .prefetch_lead_rows = 3,
+    .prefetch_lead_rows = 6,
 });
 
 pub const PrefixTypes = traits.PrefixTraits(prefix.State, void, prefix.CacheState);

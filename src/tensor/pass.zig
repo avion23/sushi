@@ -2033,6 +2033,29 @@ pub const Scheduler = struct {
         return (t.store.ptr + t.offset)[0..t.nbytes()];
     }
 
+    /// Non-blocking check: returns true iff the pass that last wrote `t` has already completed on the GPU
+    /// without error (and any pending RDMA transfer on `t` has completed), so reading `t` on the host will
+    /// not block or observe torn/unwritten GPU bytes. Never commits an open pass or waits.
+    pub fn isWritten(self: *const Scheduler, t: *const Tensor, env: ExecEnv) bool {
+        const rseq = t.store.rdma.get().last();
+        if (rseq > 0) {
+            if (env.rdma_cfg) |rs| {
+                if (rseq > RdmaState.doneCached(rs)) return false;
+            }
+        }
+        if (t.store.seq <= self.done) return true;
+        if (self.pass != null and self.pass_writes.contains(t.store)) return false;
+        const w = self.writers.get(t.store) orelse return true;
+        if (w.seq <= self.done) return true;
+        var found = false;
+        for (self.flying.items) |f| {
+            if (f.seq > w.seq) break;
+            if (!f.cmd.ended() or f.cmd.failed()) return false;
+            if (f.seq == w.seq) found = true;
+        }
+        return found;
+    }
+
     /// Waits only until the submitted pass that last wrote `t` finishes on the GPU, leaving later submitted passes
     /// in flight and skipping `evalPoint`.
     pub fn waitWritten(self: *Scheduler, t: *const Tensor, env: ExecEnv) Error!void {

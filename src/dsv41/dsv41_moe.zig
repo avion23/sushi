@@ -1337,6 +1337,11 @@ pub fn SpecRing(comptime Entry: type) type {
             return &self.entries[(self.head + self.len - 1) % cap];
         }
 
+        pub fn at(self: *Self, idx: usize) *Entry {
+            std.debug.assert(idx < self.len);
+            return &self.entries[(self.head + idx) % cap];
+        }
+
         pub fn atConst(self: *const Self, idx: usize) *const Entry {
             std.debug.assert(idx < self.len);
             return &self.entries[(self.head + idx) % cap];
@@ -1457,8 +1462,15 @@ pub fn prefetchLeadOverrideFor(rows: usize, cache_bias_on: bool, tight_residency
         return if (n >= 1 and n <= 12) n else null;
     }
     if (rows == 1 and prefetchRow1OnFor(cache_bias_on, tight_residency)) return if (exl3.kernels.gemmNaxOn()) 6 else 7;
-    if (!exl3.kernels.gemmNaxOn() and tight_residency and rows >= 2 and rows <= 8) return 5;
     return null;
+}
+
+/// Per-row uncached candidate count offered to the prefetcher: widens from `1` to `2` on
+/// multi-row decode/verify (`rows >= 4`) where top-k routing frequently misses multiple experts per row.
+pub fn effectivePrefetchM(base_m: u8, rows: usize) usize {
+    if (base_m == 0) return 0;
+    if (rows >= 4 and base_m < 2) return 2;
+    return base_m;
 }
 
 pub fn effectivePrefetchLead(base_lead: u8, rows: usize, cache_bias_on: bool, tight_residency: bool) u8 {
@@ -1530,11 +1542,39 @@ fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
     var cand: [16 * prefetch_cand_max]u16 = undefined;
     var score: [16 * prefetch_cand_max]f32 = undefined;
     for (0..rows) |r| rankPicks(logits[r * E ..][0..E], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
+    const m = effectivePrefetchM(ctx.prefetch_m, rows);
+    if (m == 0) return;
     if (ctx.loop_depth > 1) if (hk.prefetch_visit) |pf_visit| {
-        pf_visit(hk.ctx, u.pred_visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
+        pf_visit(hk.ctx, u.pred_visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, m);
         return;
     };
-    prefetch(hk.ctx, u.pred_layer, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
+    prefetch(hk.ctx, u.pred_layer, cand[0 .. rows * n], score[0 .. rows * n], rows, n, m);
+}
+
+/// Non-blockingly dispatches `issuePrefetch` for `u` as soon as its GPU router-prediction CB has completed
+/// (`mlx.engine.isWritten`), giving up to `lead - 1` layers of SSD lead time without stalling or committing
+/// the open pass. Marks `u.pred_issued = true` once dispatched or overtaken (`u.pred_visit <= latest_visit`).
+pub fn tryIssueReadyPrefetch(ctx: MoeCtx, u: *Unresolved, latest_visit: usize) void {
+    if (plan_api.session.mode == .dry) return;
+    if (u.pred_issued or u.pred.ctx == null) return;
+    if (u.pred_visit <= latest_visit) {
+        u.pred_issued = true;
+        return;
+    }
+    if (!mlx.engine.isOurs(u.pred) or !mlx.engine.isWritten(u.pred)) return;
+    u.pred_issued = true;
+    issuePrefetch(ctx, u) catch {};
+}
+
+/// Polls every live entry in `ring` (`SpecRing` or `JoinedSpecRing`) and dispatches any GPU-ready
+/// prefetch predictions immediately without blocking.
+pub fn pollSpecPrefetches(ctx: MoeCtx, ring: anytype) void {
+    if (plan_api.session.mode == .dry) return;
+    const back = ring.backConst() orelse return;
+    const latest_visit = back.visit;
+    for (0..ring.len) |i| {
+        tryIssueReadyPrefetch(ctx, &ring.at(i).u, latest_visit);
+    }
 }
 
 /// The host's check of an unresolved layer: null when its queued chain stands, else the layer's exact output stream.
@@ -1546,7 +1586,7 @@ pub fn settleRecord(ctx: MoeCtx, u: *const Unresolved) !?A {
 /// skips `issuePrefetch` when `u.pred_visit <= latest_visit` so a deep ring never prefetches into an in-flight slab.
 pub fn settleRecordAt(ctx: MoeCtx, u: *const Unresolved, latest_visit: usize) !?A {
     const hk = ctx.experts.hook;
-    if (u.pred.ctx != null and u.pred_visit > latest_visit) issuePrefetch(ctx, u) catch {};
+    if (!u.pred_issued and u.pred.ctx != null and u.pred_visit > latest_visit) issuePrefetch(ctx, u) catch {};
     var sc = ctx.scope();
     defer sc.deinit();
     const t0 = w_mod.readStart();
@@ -2903,4 +2943,131 @@ test "dsv41 BiasHostCache: ping-pong eff_bias runs zero-alloc under closed Coole
     const out_dry = try applyHostPenalty(&sc, ctx, 0, b_bos, false, hk, PenMock.penHost);
     try t.expectEqual(cache[0].eff[turn_before_dry].?.ctx, out_dry.ctx);
     try t.expectEqual(turn_before_dry, cache[0].eff_turn);
+}
+
+test "dsv41 prefetch: lead=6 fires at SpecRing D=3..4 without suppression, widens m=2 for rows>=4, and pollSpecPrefetches dispatches GPU-written preds once" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const nax = exl3.kernels.gemmNaxOn();
+
+    // 1. effectivePrefetchLead preserves lead=6 across multi-row widths on both NAX and non-NAX.
+    try t.expectEqual(@as(u8, if (nax) 6 else 7), effectivePrefetchLead(6, 1, true, true));
+    try t.expectEqual(@as(u8, 6), effectivePrefetchLead(6, 2, true, true));
+    try t.expectEqual(@as(u8, 6), effectivePrefetchLead(6, 8, true, true));
+    try t.expectEqual(@as(u8, 0), effectivePrefetchLead(0, 8, true, true));
+
+    // 2. effectivePrefetchM widens 1 -> 2 for rows >= 4 while keeping 1 for rows < 4 and 0 when disabled.
+    try t.expectEqual(@as(usize, 0), effectivePrefetchM(0, 8));
+    try t.expectEqual(@as(usize, 1), effectivePrefetchM(1, 1));
+    try t.expectEqual(@as(usize, 1), effectivePrefetchM(1, 3));
+    try t.expectEqual(@as(usize, 2), effectivePrefetchM(1, 4));
+    try t.expectEqual(@as(usize, 2), effectivePrefetchM(1, 8));
+    try t.expectEqual(@as(usize, 3), effectivePrefetchM(3, 8));
+
+    // 3. pollSpecPrefetches dispatches GPU-written pred tensors early at D=3 and D=4 without suppression
+    //    or double-issue, while skipping overtaken entries (pred_visit <= latest_visit).
+    const E: usize = 8;
+    const rows: usize = 8;
+    const bias_vals = [_]f32{ 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7 };
+    var pred_vals: [rows * E]f32 = undefined;
+    for (0..rows) |r| {
+        for (0..E) |e| pred_vals[r * E + e] = @as(f32, @floatFromInt((r + e) % E)) * 0.25;
+    }
+
+    const owned = mlx.engine.widePhase();
+    const b_arr = try mlx.newData(&bias_vals, &.{ 1, ci(E) }, .float32);
+    defer _ = mlx.mlx_array_free(b_arr);
+    const pred0 = try mlx.newData(&pred_vals, &.{ ci(rows), ci(E) }, .float32);
+    defer _ = mlx.mlx_array_free(pred0);
+    const pred1 = try mlx.newData(&pred_vals, &.{ ci(rows), ci(E) }, .float32);
+    defer _ = mlx.mlx_array_free(pred1);
+    const pred_overtaken = try mlx.newData(&pred_vals, &.{ ci(rows), ci(E) }, .float32);
+    defer _ = mlx.mlx_array_free(pred_overtaken);
+    owned.end();
+
+    var layers: [10]Layer = @splat(std.mem.zeroes(Layer));
+    for (&layers) |*ly| ly.gate_bias = b_arr;
+
+    const Rec = struct {
+        calls: usize = 0,
+        last_layer: usize = 0,
+        last_rows: usize = 0,
+        last_m: usize = 0,
+        fn pf(ptr: *anyopaque, layer: usize, _: []const u16, _: []const f32, r: usize, _: usize, m: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            self.last_layer = layer;
+            self.last_rows = r;
+            self.last_m = m;
+        }
+    };
+    var rec: Rec = .{};
+    const hk: Experts.Hook = .{
+        .ctx = &rec,
+        .apply = undefined,
+        .lease = undefined,
+        .release = undefined,
+        .prefetch = Rec.pf,
+    };
+    const exp: Experts = .{ .hook = hk };
+    var cfg: Config = .{ .layers = layers.len, .experts = E, .top_k = 4 };
+    const ctx: MoeCtx = .{
+        .gpa = t.allocator,
+        .s = s,
+        .cfg = &cfg,
+        .layers = &layers,
+        .experts = &exp,
+        .dspark = null,
+        .act = .bfloat16,
+        .fused = true,
+        .shared_fold = true,
+        .sync_layers = false,
+        .route_spec = true,
+        .route_spec_rebuilds = 3,
+        .prefetch_lead_rows = 6,
+        .prefetch_n = 8,
+        .prefetch_m = 1,
+        .pipe_depth = 0,
+        .rows = .{},
+        .prefill_int8 = false,
+        .trace = null,
+        .tap = null,
+        .profile = null,
+    };
+
+    const Entry = struct {
+        u: Unresolved,
+        visit: usize,
+        uses_fixed_undo: bool = false,
+        idx_submitted: bool = true,
+        pub fn dropUndo(_: *@This()) void {}
+        pub fn deinit(_: *@This()) void {}
+    };
+    var ring: SpecRing(Entry) = .{};
+    // Populate D = 4 ring: visits 0, 1, 2, 3 (latest_visit = 3).
+    // Entry 0 predicts visit 6 (> 3) -> MUST fire with m=2 (rows=8).
+    // Entry 1 predicts visit 7 (> 3) -> MUST fire with m=2.
+    // Entry 2 has overtaken pred_visit 3 (<= 3) -> MUST be suppressed and marked pred_issued=true.
+    ring.push(.{ .u = .{ .li = 0, .map = &.{}, .h = none, .idx = none, .wts = none, .pred = pred0, .pred_layer = 6, .pred_visit = 6 }, .visit = 0 });
+    ring.push(.{ .u = .{ .li = 1, .map = &.{}, .h = none, .idx = none, .wts = none, .pred = pred1, .pred_layer = 7, .pred_visit = 7 }, .visit = 1 });
+    ring.push(.{ .u = .{ .li = 2, .map = &.{}, .h = none, .idx = none, .wts = none, .pred = pred_overtaken, .pred_layer = 3, .pred_visit = 3 }, .visit = 2 });
+    ring.push(.{ .u = .{ .li = 3, .map = &.{}, .h = none, .idx = none, .wts = none }, .visit = 3 });
+
+    try t.expect(mlx.engine.isWritten(pred0));
+    pollSpecPrefetches(ctx, &ring);
+    try t.expectEqual(@as(usize, 2), rec.calls);
+    try t.expectEqual(@as(usize, 7), rec.last_layer);
+    try t.expectEqual(@as(usize, 8), rec.last_rows);
+    try t.expectEqual(@as(usize, 2), rec.last_m);
+    try t.expect(ring.at(0).u.pred_issued);
+    try t.expect(ring.at(1).u.pred_issued);
+    try t.expect(ring.at(2).u.pred_issued);
+
+    // Calling pollSpecPrefetches a second time must be a strict no-op (zero duplicate enqueues).
+    pollSpecPrefetches(ctx, &ring);
+    try t.expectEqual(@as(usize, 2), rec.calls);
 }

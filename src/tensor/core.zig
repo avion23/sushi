@@ -1938,6 +1938,13 @@ pub fn hostRead(t: *const Tensor) Error![]u8 {
     return s.sched.hostRead(t, dryOn(), refusal(), execEnv(s));
 }
 
+/// Non-blocking check: returns true iff the pass that last wrote `t` has already completed on the GPU without error
+/// (and any pending RDMA transfer has completed). Never commits an open pass or waits.
+pub fn isWritten(t: *const Tensor) bool {
+    const s = &(state orelse return true);
+    return s.sched.isWritten(t, execEnv(s));
+}
+
 /// Waits only until the submitted pass that last wrote `t` finishes on the GPU, leaving later submitted passes
 /// in flight and skipping `evalPoint`.
 pub fn waitWritten(t: *const Tensor) Error!void {
