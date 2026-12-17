@@ -1503,7 +1503,7 @@ fn draftPass(
         return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
     }
     const hout = try w_mod.hcCollapse(&sc, x, pre); // [B, dim]
-    const local_logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [B, local_vocab] f32
+    const local_logits = try m.head.applyF32Out(&sc, try sc.rms(hout, ds.norm, c.eps)); // [B, local_vocab] f32
     const sharded = m.vocabSharded();
     const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
     const fused = dsv41_model.fusedOn(&sc, m);
@@ -1773,7 +1773,7 @@ pub fn draftBatch(
         return;
     }
     const hout = try w_mod.hcCollapse(&sc, x, pre); // [total_b, dim]
-    const local_logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [total_b, local_vocab] f32
+    const local_logits = try m.head.applyF32Out(&sc, try sc.rms(hout, ds.norm, c.eps)); // [total_b, local_vocab] f32
     const sharded = m.vocabSharded();
     const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
     const fused = dsv41_model.fusedOn(&sc, m);

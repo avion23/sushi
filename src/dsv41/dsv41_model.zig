@@ -4478,7 +4478,10 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
             _ = mlx.mlx_array_free(p.targets[t]);
             p.targets[t] = none;
         }
-        const tgt = try sc.astype(try sc.mean(try sc.astype(p.x, .float32), 1, false), m.act);
+        // Stage rings only keep the trailing `c.window` rows (`commitMain`), so slice `p.x` before
+        // widening to `.float32` instead of converting all `L` rows of a wide prefill chunk.
+        const x_tgt = if (p.st.verify == null and L > c.window) try sc.slice(p.x, 0, L - c.window, L) else p.x;
+        const tgt = try sc.astype(try sc.mean(try sc.astype(x_tgt, .float32), 1, false), m.act);
         if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS and p.targets_fixed and pf.targets[t] != null) {
             p.targets[t] = try store_mod.storeFixed(&pf.targets[t], tgt, pf.target_cap, sc.s);
         } else {
@@ -4694,7 +4697,11 @@ pub fn advancePass(m: *Model, p: *Pass) !void {
             } else {
                 v.mh = msc.out(main_rows);
             }
-        } else try commitMain(&msc, m, p.st, main_rows, p.p0, if (L > exl3.kernels.DECODE_ROWS_MAX) .wait else .lazy);
+        } else {
+            const main_n = dim(main_rows, 0);
+            const main_p0 = p.p0 + (L - main_n);
+            try commitMain(&msc, m, p.st, main_rows, main_p0, if (L > exl3.kernels.DECODE_ROWS_MAX) .wait else .lazy);
+        }
     }
 }
 
@@ -4787,7 +4794,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
 
 pub fn projectHead(sc: *Scope, m: *Model, xs: A, ps: A) !A {
     const hn = try sc.rms(try w_mod.hcCollapse(sc, xs, ps), m.norm, m.cfg.eps);
-    return m.head.apply(sc, try sc.astype(hn, .float32));
+    return m.head.applyF32Out(sc, hn);
 }
 
 /// `headLogits`, submitted.
