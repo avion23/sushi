@@ -74,8 +74,37 @@ pub fn BulkFor(comptime Engine: type) type {
             defer owners.deinit(self.allocator);
             var reads: std.ArrayList(io_mod.BatchRead) = .empty;
             defer reads.deinit(self.allocator);
-            errdefer for (owners.items) |owned| self.allocator.free(owned.bytes);
 
+            // Pass 1: total contiguous bytes for all preloaded expert scales so one pinned mmap slab backs all entries.
+            var grand_total: usize = 0;
+            for (self.layers, 0..) |layer, li| {
+                if (!layer.active or layer.grouped == null) continue;
+                const layer_index: u16 = @intCast(li);
+                for (0..self.geometry.experts) |e| {
+                    const expert: u16 = @intCast(e);
+                    if (self.isDropped(layer_index, expert)) continue;
+                    if (k.at(layer_index, expert).* != null) continue;
+                    var total: usize = 0;
+                    var usable = true;
+                    for (0..quant.component_count) |ci| {
+                        if (ci % 3 == 0) continue;
+                        if (!self.store.componentPresent(ci)) continue;
+                        const source = self.store.spanAt(layer_index, expert, ci);
+                        if (source.strided != null) {
+                            usable = false;
+                            break;
+                        }
+                        total += @intCast(source.len);
+                    }
+                    if (!usable or total == 0) continue;
+                    grand_total = try std.math.add(usize, grand_total, total);
+                }
+            }
+
+            var slab = try io_mod.PinnedScaleSlab.init(grand_total);
+            errdefer slab.deinit();
+
+            // Pass 2: carve slices from the contiguous pinned slab and schedule sorted direct batch reads.
             for (self.layers, 0..) |layer, li| {
                 if (!layer.active or layer.grouped == null) continue;
                 const layer_index: u16 = @intCast(li);
@@ -99,11 +128,8 @@ pub fn BulkFor(comptime Engine: type) type {
                         total += @intCast(source.len);
                     }
                     if (!usable or total == 0) continue;
-                    const bytes = try self.allocator.alloc(u8, total);
-                    owners.append(self.allocator, .{ .bytes = bytes, .entry = entry }) catch |err| {
-                        self.allocator.free(bytes);
-                        return err;
-                    };
+                    const bytes = try slab.allocSlice(total);
+                    try owners.append(self.allocator, .{ .bytes = bytes, .entry = entry });
                     var at: usize = 0;
                     for (0..quant.component_count) |ci| {
                         if (ci % 3 == 0 or lens[ci] == 0) continue;
@@ -128,6 +154,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 const workers = if (self.io_pool) |p| p.opts.workers else FILL_WORKERS;
                 try io_mod.preadBatch(self.allocator, reads.items, workers);
             }
+            k.slab = slab;
             for (owners.items) |owned| {
                 owned.entry.* = owned.bytes;
                 k.bytes += owned.bytes.len;

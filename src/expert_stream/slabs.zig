@@ -218,13 +218,20 @@ pub const KeptScales = struct {
     read: u64 = 0,
     /// Misses filled from here.
     served: u64 = 0,
+    /// Contiguous page-aligned `mmap` + `wired_pin` backing slab for preloaded scales.
+    slab: io_mod.PinnedScaleSlab = .{},
 
     pub fn at(self: *KeptScales, layer: u16, expert: usize) *?[]u8 {
         return &self.entries[@as(usize, layer) * self.experts + expert];
     }
 
     pub fn deinit(self: *KeptScales, allocator: std.mem.Allocator) void {
-        for (self.entries) |entry| if (entry) |bytes| allocator.free(bytes);
+        for (self.entries) |entry| {
+            if (entry) |bytes| {
+                if (!self.slab.contains(bytes)) allocator.free(bytes);
+            }
+        }
+        self.slab.deinit();
         allocator.free(self.entries);
     }
 };
