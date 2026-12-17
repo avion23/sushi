@@ -651,7 +651,7 @@ const static_specs = [_]KernelSpec{
         .fc_filter = hcPrefillUpMixFcFilter,
     },
 
-    // ── src/sparse_select.zig (5 shared kernels; DSv41 index_tile kernels live in src/dsv41/metallib.zig) ──
+    // ── src/sparse_select.zig (6 shared kernels; DSv41 index_tile kernels live in src/dsv41/metallib.zig) ──
     .{
         .name = "sushi_topk",
         .header = sparse.TOPK_HEADER,
@@ -712,6 +712,19 @@ const static_specs = [_]KernelSpec{
             .{ .name = "out_ids", .ty = fix(.int32) },
             .{ .name = "out_vals", .ty = fix(.float32) },
         },
+        .params = &.{.{ .name = "TG", .kind = .fc_int }},
+    },
+    .{
+        .name = "sushi_topk_fold_ids",
+        .header = sparse.TOPK_HEADER,
+        .source = sparse.TOPK_FOLD_IDS_SOURCE,
+        .inputs = &.{
+            .{ .name = "scores", .ty = fix(.float32) },
+            .{ .name = "prev_ids", .ty = fix(.int32) },
+            .{ .name = "prev_vals", .ty = fix(.float32) },
+            .{ .name = "kk", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "out_ids", .ty = fix(.int32) }},
         .params = &.{.{ .name = "TG", .kind = .fc_int }},
     },
     .{

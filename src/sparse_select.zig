@@ -431,26 +431,41 @@ pub const TOPK_MERGE_SOURCE = TOPK_PRE ++
     \\
 ++ TOPK_BODY;
 
+fn topkFoldSource(comptime emit_vals: bool) [:0]const u8 {
+    return TOPK_PRE ++
+        \\const int l = threadgroup_position_in_grid.y;
+        \\const int _fold_kp = kk[2], _fold_base = kk[1], _fold_nt = scores_shape[1];
+        \\const int n = _fold_kp + _fold_nt;
+        \\const auto xr = scores + size_t(l) * _fold_nt;
+        \\const auto pir = prev_ids + size_t(l) * _fold_kp;
+        \\const auto pvr = prev_vals + size_t(l) * _fold_kp;
+        \\const size_t _fold_ro = size_t(l) * kk[0];
+        \\#define ELEM(i) sushi_key((i) < _fold_kp ? pvr[(i)] : xr[(i) - _fold_kp])
+        \\
+    ++ (if (emit_vals)
+        \\#define EMIT(p, i) do { \
+        \\  const int _i = (i); \
+        \\  const bool _p = _i < _fold_kp; \
+        \\  out_ids[_fold_ro + (p)] = _p ? pir[_i] : (_fold_base + (_i - _fold_kp)); \
+        \\  out_vals[_fold_ro + (p)] = _p ? pvr[_i] : xr[_i - _fold_kp]; \
+        \\} while (0)
+        \\
+    else
+        \\#define EMIT(p, i) do { \
+        \\  const int _i = (i); \
+        \\  out_ids[_fold_ro + (p)] = (_i < _fold_kp) ? pir[_i] : (_fold_base + (_i - _fold_kp)); \
+        \\} while (0)
+        \\
+    ) ++ TOPK_BODY;
+}
+
 /// Fused single-pass running top-k fold: selects the K largest of `prev_vals ++ scores` per row in ascending true-id
 /// order (all `prev_ids` precede `base`, both lists ascending, so virtual index order preserves exact lower-id ties),
 /// emitting both `out_ids` `[L, K]` int32 and `out_vals` `[L, K]` f32 in one launch (`kk = {K, base, k_prev}`).
-pub const TOPK_FOLD_SOURCE = TOPK_PRE ++
-    \\const int l = threadgroup_position_in_grid.y;
-    \\const int _fold_kp = kk[2], _fold_base = kk[1], _fold_nt = scores_shape[1];
-    \\const int n = _fold_kp + _fold_nt;
-    \\const auto xr = scores + size_t(l) * _fold_nt;
-    \\const auto pir = prev_ids + size_t(l) * _fold_kp;
-    \\const auto pvr = prev_vals + size_t(l) * _fold_kp;
-    \\const size_t _fold_ro = size_t(l) * kk[0];
-    \\#define ELEM(i) sushi_key((i) < _fold_kp ? pvr[(i)] : xr[(i) - _fold_kp])
-    \\#define EMIT(p, i) do { \
-    \\  const int _i = (i); \
-    \\  const bool _p = _i < _fold_kp; \
-    \\  out_ids[_fold_ro + (p)] = _p ? pir[_i] : (_fold_base + (_i - _fold_kp)); \
-    \\  out_vals[_fold_ro + (p)] = _p ? pvr[_i] : xr[_i - _fold_kp]; \
-    \\} while (0)
-    \\
-++ TOPK_BODY;
+pub const TOPK_FOLD_SOURCE = topkFoldSource(true);
+
+/// Final-tile `TOPK_FOLD_SOURCE` when `keep_vals == false`: emits `out_ids` `[L, K]` int32 only, skipping `out_vals`.
+pub const TOPK_FOLD_IDS_SOURCE = topkFoldSource(false);
 
 pub const TOPK_HEADER = metal_keys.HEADER ++
     \\inline uint sushi_key(float f) { return sushi_float_key_nan_high(f); }
@@ -646,6 +661,7 @@ var topk_below_def = Def{ .name = "sushi_topk_below", .ins = &.{ "x", "kk", "len
 var topk_chunk_def = Def{ .name = "sushi_topk_chunk", .ins = &.{ "x", "kk" }, .outs = &.{"out"}, .source = TOPK_CHUNK_SOURCE, .header = TOPK_HEADER };
 var topk_merge_def = Def{ .name = "sushi_topk_merge", .ins = &.{ "x", "ids", "kk" }, .outs = &.{"out"}, .source = TOPK_MERGE_SOURCE, .header = TOPK_HEADER };
 var topk_fold_def = Def{ .name = "sushi_topk_fold", .ins = &.{ "scores", "prev_ids", "prev_vals", "kk" }, .outs = &.{ "out_ids", "out_vals" }, .source = TOPK_FOLD_SOURCE, .header = TOPK_HEADER };
+var topk_fold_ids_def = Def{ .name = "sushi_topk_fold_ids", .ins = &.{ "scores", "prev_ids", "prev_vals", "kk" }, .outs = &.{"out_ids"}, .source = TOPK_FOLD_IDS_SOURCE, .header = TOPK_HEADER };
 var idx_score_def = Def{ .name = "sushi_index_scores", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_SCORE_SOURCE };
 var idx_tile_def = Def{ .name = "sushi_index_tile", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_SOURCE };
 
@@ -851,7 +867,7 @@ pub fn topkIndices(s: mlx.mlx_stream, x: A, k: usize) !A {
 /// in one launch, returning `{ ids, vals }` (`[L, k]`). When `prev_ids` is null, passes a 1-element dummy with `k_prev = 0`.
 pub const FoldOut = struct { ids: A, vals: A };
 
-pub fn topkFold(s: mlx.mlx_stream, scores: A, prev_ids: ?A, prev_vals: ?A, base: usize, k: usize) !FoldOut {
+fn topkFoldLaunch(s: mlx.mlx_stream, def: *Def, scores: A, prev_ids: ?A, prev_vals: ?A, base: usize, k: usize, out: []A, comptime with_vals: bool) !void {
     const L = dim(scores, 0);
     const n_tile = dim(scores, 1);
     const k_prev: usize = if (prev_ids) |pi| dim(pi, 1) else 0;
@@ -868,22 +884,36 @@ pub fn topkFold(s: mlx.mlx_stream, scores: A, prev_ids: ?A, prev_vals: ?A, base:
     };
     const pi = prev_ids orelse dummy_i;
     const pv = prev_vals orelse dummy_f;
-    var o: [2]A = undefined;
+    const id_spec = OutSpec{ .shape = &.{ ci(L), ci(k_eff) }, .dt = .int32 };
+    const outs: []const OutSpec = if (with_vals)
+        &.{ id_spec, .{ .shape = &.{ ci(L), ci(k_eff) }, .dt = .float32 } }
+    else
+        &.{id_spec};
     try launch(
         s,
-        &topk_fold_def,
+        def,
         &.{ scores, pi, pv, kk },
-        &.{
-            .{ .shape = &.{ ci(L), ci(k_eff) }, .dt = .int32 },
-            .{ .shape = &.{ ci(L), ci(k_eff) }, .dt = .float32 },
-        },
+        outs,
         .{ topk_tg, L, 1 },
         .{ topk_tg, 1, 1 },
         &.{.{ .name = "TG", .v = ci(topk_tg) }},
         &.{},
-        &o,
+        out,
     );
+}
+
+pub fn topkFold(s: mlx.mlx_stream, scores: A, prev_ids: ?A, prev_vals: ?A, base: usize, k: usize) !FoldOut {
+    var o: [2]A = undefined;
+    try topkFoldLaunch(s, &topk_fold_def, scores, prev_ids, prev_vals, base, k, &o, true);
     return .{ .ids = o[0], .vals = o[1] };
+}
+
+/// Fused `Running.folded` for the final tile when `keep_vals == false`: emits `out_ids` `[L, k]` only,
+/// skipping `out_vals` buffer allocation and global writes.
+pub fn topkFoldIds(s: mlx.mlx_stream, scores: A, prev_ids: ?A, prev_vals: ?A, base: usize, k: usize) !A {
+    var o: [1]A = undefined;
+    try topkFoldLaunch(s, &topk_fold_ids_def, scores, prev_ids, prev_vals, base, k, &o, false);
+    return o[0];
 }
 
 /// `topkIndices` of `x` `[rows, n]`, which `topkSplits` leaves in one threadgroup a row, with every pick not under its

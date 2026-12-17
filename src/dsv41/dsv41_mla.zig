@@ -435,11 +435,11 @@ const Running = struct {
         if (mlx.streamIsGpu(ts.s)) {
             const prev_ids: ?A = if (self.ids.ctx != null) self.ids else null;
             const prev_vals: ?A = if (self.vals.ctx != null) self.vals else null;
-            const f = try sparse.topkFold(ts.s, try ts.astype(scores, .float32), prev_ids, prev_vals, base, k);
+            const scores_f32 = try ts.astype(scores, .float32);
             if (!keep_vals) {
-                _ = mlx.mlx_array_free(f.vals);
-                return .{ .ids = f.ids, .vals = none };
+                return .{ .ids = try sparse.topkFoldIds(ts.s, scores_f32, prev_ids, prev_vals, base, k), .vals = none };
             }
+            const f = try sparse.topkFold(ts.s, scores_f32, prev_ids, prev_vals, base, k);
             return .{ .ids = f.ids, .vals = f.vals };
         }
         const local = try kernels.topkIndices(ts, scores, @min(k, dim(scores, 1)));
@@ -3416,8 +3416,20 @@ test "dsv41_mla: TOPK_BODY 11+11+10 TG compaction and topkFold match exact refer
         try std.testing.expectEqualSlices(i32, want, got);
     }
 
-    // Verify fused `sparse.topkFold` across 3 tiles matches whole-row CPU reference bit-for-bit (including cross-tile ties).
+    // Verify fused `sparse.topkFold` and `sparse.topkFoldIds` across 3 tiles match whole-row CPU reference bit-for-bit (including cross-tile ties).
     {
+        const catalog = @import("../metallib_catalog.zig");
+        var res: catalog.Resolved = undefined;
+        const fold_ins = [_]catalog.RuntimeInput{
+            .{ .name = "scores", .dtype = .float32 },
+            .{ .name = "prev_ids", .dtype = .int32 },
+            .{ .name = "prev_vals", .dtype = .float32 },
+            .{ .name = "kk", .dtype = .int32 },
+        };
+        const fold_targs = [_]catalog.RuntimeTarg{.{ .name = "TG", .value = .{ .int = @intCast(sparse.topk_tg) } }};
+        try std.testing.expect(catalog.resolve("sushi_topk_fold_ids", &fold_ins, &.{.int32}, &fold_targs, &res));
+        try std.testing.expect(!catalog.resolve("sushi_topk_fold_ids", &fold_ins, &.{ .int32, .float32 }, &fold_targs, &res));
+
         const tile: usize = 2048;
         const nb: usize = 3 * tile;
         const k: usize = 512;
@@ -3428,24 +3440,64 @@ test "dsv41_mla: TOPK_BODY 11+11+10 TG compaction and topkFold match exact refer
         h[nb - 3] = 100.0;
         const want = try cpuRefTopk(gpa, h, k);
         defer gpa.free(want);
-        var prev_ids: ?A = null;
-        var prev_vals: ?A = null;
-        defer if (prev_ids) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        defer if (prev_vals) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        var t0: usize = 0;
-        while (t0 < nb) : (t0 += tile) {
-            const sl = try sc.floats(h[t0 .. t0 + tile], &.{ 1, ci(tile) });
-            const f = try sparse.topkFold(s, sl, prev_ids, prev_vals, t0, k);
-            if (prev_ids) |a| _ = mlx.mlx_array_free(a);
-            if (prev_vals) |a| _ = mlx.mlx_array_free(a);
-            prev_ids = f.ids;
-            prev_vals = f.vals;
+
+        const was_eng = mlx.engine.enabled;
+        defer mlx.engine.enabled = was_eng;
+        for ([_]bool{ false, true }) |use_cooler| {
+            mlx.engine.enabled = use_cooler;
+            const strm = if (use_cooler) mlx.engine.stream() else mlx.gpuStream();
+            const host_g = mlx.engine.enter(strm);
+            defer host_g.end();
+            var lsc = Scope.plain(gpa, strm);
+            defer lsc.deinit();
+
+            var prev_ids: ?A = null;
+            var prev_vals: ?A = null;
+            defer if (prev_ids) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            defer if (prev_vals) |a| {
+                _ = mlx.mlx_array_free(a);
+            };
+            var t0: usize = 0;
+            while (t0 < nb) : (t0 += tile) {
+                const sl = try lsc.floats(h[t0 .. t0 + tile], &.{ 1, ci(tile) });
+                const is_last = t0 + tile >= nb;
+                if (is_last) {
+                    const f_ref = try sparse.topkFold(strm, sl, prev_ids, prev_vals, t0, k);
+                    defer _ = mlx.mlx_array_free(f_ref.ids);
+                    defer _ = mlx.mlx_array_free(f_ref.vals);
+                    const ids_only = try sparse.topkFoldIds(strm, sl, prev_ids, prev_vals, t0, k);
+                    defer _ = mlx.mlx_array_free(ids_only);
+                    const got_ref = try sc_mod.hostI32(f_ref.ids);
+                    const got_ids = try sc_mod.hostI32(ids_only);
+                    try std.testing.expectEqualSlices(i32, want, got_ref);
+                    try std.testing.expectEqualSlices(i32, got_ref, got_ids);
+
+                    // Also verify single-tile (prev_ids == null, prev_vals == null) and n <= k cases.
+                    const one_ref = try sparse.topkFold(strm, sl, null, null, t0, k);
+                    defer _ = mlx.mlx_array_free(one_ref.ids);
+                    defer _ = mlx.mlx_array_free(one_ref.vals);
+                    const one_ids = try sparse.topkFoldIds(strm, sl, null, null, t0, k);
+                    defer _ = mlx.mlx_array_free(one_ids);
+                    try std.testing.expectEqualSlices(i32, try sc_mod.hostI32(one_ref.ids), try sc_mod.hostI32(one_ids));
+
+                    const small = try lsc.floats(h[0..128], &.{ 1, 128 });
+                    const small_ref = try sparse.topkFold(strm, small, null, null, 64, k);
+                    defer _ = mlx.mlx_array_free(small_ref.ids);
+                    defer _ = mlx.mlx_array_free(small_ref.vals);
+                    const small_ids = try sparse.topkFoldIds(strm, small, null, null, 64, k);
+                    defer _ = mlx.mlx_array_free(small_ids);
+                    try std.testing.expectEqualSlices(i32, try sc_mod.hostI32(small_ref.ids), try sc_mod.hostI32(small_ids));
+                } else {
+                    const f = try sparse.topkFold(strm, sl, prev_ids, prev_vals, t0, k);
+                    if (prev_ids) |a| _ = mlx.mlx_array_free(a);
+                    if (prev_vals) |a| _ = mlx.mlx_array_free(a);
+                    prev_ids = f.ids;
+                    prev_vals = f.vals;
+                }
+            }
         }
-        try std.testing.expectEqualSlices(i32, want, try sc_mod.hostI32(prev_ids.?));
     }
 }
 

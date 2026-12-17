@@ -65,6 +65,18 @@ pub const ATTN_DEC_PACKED_SPAN_SOURCE: [:0]const u8 = replaceExact(
     "out[dsv41_head_at(meta[7] + i, h, H, meta[1], OG) * D + d] = ov;",
 );
 
+pub const ATTN_DEC_SIMD_SPAN_SOURCE: [:0]const u8 = replaceExact(
+    @embedFile("../kernels/dsv41/dsv41_attn_decode_simd.metal"),
+    "const size_t dst_off = dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + fn;",
+    "const size_t dst_off = dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + fn;",
+);
+
+pub const ATTN_DEC_SIMD_PACKED_SPAN_SOURCE: [:0]const u8 = replaceExact(
+    @embedFile("../kernels/dsv41/dsv41_attn_decode_simd_packed.metal"),
+    "const size_t dst_off = dsv41_head_at(l, head, H, meta[1], OG) * D + d0 + fn;",
+    "const size_t dst_off = dsv41_head_at(meta[7] + l, head, H, meta[1], OG) * D + d0 + fn;",
+);
+
 pub const ATTN_MERGE_SPAN_SOURCE: [:0]const u8 = replaceExact(
     kernels.ATTN_MERGE_SOURCE,
     "*(device metal::vec<OT, 2>*)(out + dsv41_head_at(i, h, H, meta[1], OG) * D + c0) = metal::vec<OT, 2>(OT(v0), OT(v1));",
@@ -612,6 +624,8 @@ pub const KV_ROW_RING_IP_BATCH_SOURCE: [:0]const u8 = replaceExact(kernels.KV_RO
 // Split-K phase 1 defs reuse the existing precompiled `dsv41_attn_split*` entries in `sushi.metallib`.
 var attn_split_def = Def{ .name = "dsv41_attn_split", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_SOURCE };
 var attn_split_packed_def = Def{ .name = "dsv41_attn_split_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_PACKED_SOURCE, .header = qat_mod.PACK_HEADER };
+var attn_split_simd_def = Def{ .name = "dsv41_attn_split_simd", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_split_simd.metal") };
+var attn_split_simd_packed_def = Def{ .name = "dsv41_attn_split_simd_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_split_simd_packed.metal"), .header = qat_mod.PACK_HEADER };
 var attn_split_nax_def = Def{ .name = "dsv41_attn_split_nax", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_NAX_SOURCE, .header = kernels.ATTN_NAX_HEADER };
 var attn_split_nax_ms4_def = Def{ .name = "dsv41_attn_split_nax_ms4", .ins = &.{ "q", "ring0", "comp0", "topk0", "ring1", "comp1", "topk1", "ring2", "comp2", "topk2", "ring3", "comp3", "topk3", "rows", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = ATTN_SPLIT_NAX_MS4_SOURCE, .header = kernels.ATTN_NAX_HEADER };
 var attn_split_nax_packed_def = Def{ .name = "dsv41_attn_split_nax_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = kernels.ATTN_SPLIT_NAX_PACKED_SOURCE, .header = kernels.ATTN_NAX_HEADER ++ "\n" ++ kernels.ATTN_NAX_FP4_PACK_HEADER };
@@ -619,6 +633,8 @@ var attn_split_nax_packed_def = Def{ .name = "dsv41_attn_split_nax_packed", .ins
 // Strided-destination output defs registered in `src/dsv41/metallib.zig`.
 var attn_dec_span_def = Def{ .name = "dsv41_attn_decode_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SPAN_SOURCE, .header = kernels.HEADS_HEADER };
 var attn_dec_packed_span_def = Def{ .name = "dsv41_attn_decode_packed_span", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_PACKED_SPAN_SOURCE, .header = kernels.HEADS_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_dec_simd_span_def = Def{ .name = "dsv41_attn_decode_simd_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SIMD_SPAN_SOURCE, .header = kernels.ATTN_DSPARK_SIMD_EPI_HEADER };
+var attn_dec_simd_packed_span_def = Def{ .name = "dsv41_attn_decode_simd_packed_span", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_SIMD_PACKED_SPAN_SOURCE, .header = kernels.ATTN_DSPARK_SIMD_EPI_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
 var attn_merge_span_def = Def{ .name = "dsv41_attn_merge_span", .ins = &.{ "pacc", "pm", "pl", "sink", "meta", "freqs" }, .outs = &.{"out"}, .source = ATTN_MERGE_SPAN_SOURCE, .header = kernels.HEADS_HEADER };
 var attn_merge_span_ms4_def = Def{ .name = "dsv41_attn_merge_span_ms4", .ins = &.{ "pacc", "pm", "pl", "sink", "meta", "freqs" }, .outs = &.{"out"}, .source = mergeMs4Source(ATTN_MERGE_SPAN_SOURCE), .header = kernels.HEADS_HEADER };
 var attn_dec_nax_span_def = Def{ .name = "dsv41_attn_dec_nax_span", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SPAN_SOURCE, .header = kernels.ATTN_DEC_NAX_EPI_HEADER };
@@ -676,22 +692,36 @@ pub const TARGET_CONCURRENT_TGS = mla_plan.TARGET_CONCURRENT_TGS;
 /// 2-way split-K to halve per-threadgroup sequential scan latency.
 pub const LONG_KV_SPLIT_MIN_LEN: usize = 16_384;
 
+pub const AttnKind = enum { scalar, simd, nax };
+
 /// Concurrency-aware effective split-K count for a joined MLA decode row attending `k_len` keys
 /// within a joined batch of `total_rows` active rows and `heads` query heads.
 /// - At `total_rows <= 6` (`1x` single-stream / small batches): 100% identical to solo
-///   `kernels.attnDecode` (`eff_splits = 1` at `k_len <= 160`, `4..16` on NAX `H=64`, `attnSplits` on SIMD).
+///   `kernels.attnDecode` (`eff_splits = 1` at `k_len <= 160` NAX / `<= 64` SIMD, `4..16` on NAX `H=64`,
+///   `attnSimdSplits` with `head_blocks < 4` boost on SIMD, `attnSplits` on scalar).
 /// - At higher concurrency (`total_rows > 6`): caps split-K to `ceil(64 / (total_rows * tgs_per_row))`
 ///   with a floor of `2` only at very long KV (`k_len >= 16384`), eliminating `pacc` partial
 ///   write+read traffic and `attn_merge_span` dispatches when active rows already saturate the GPU.
-pub fn effectiveSplits(k_len: usize, total_rows: usize, heads: usize, use_nax: bool) usize {
-    const raw: usize = if (use_nax) kernels.attnNaxSplits(k_len) else kernels.attnSplits(k_len);
+pub fn effectiveSplits(k_len: usize, total_rows: usize, heads: usize, kind: AttnKind) usize {
+    const raw: usize = switch (kind) {
+        .nax => kernels.attnNaxSplits(k_len),
+        .simd => kernels.attnSimdSplits(k_len),
+        .scalar => kernels.attnSplits(k_len),
+    };
     if (raw <= 1) return 1;
-    const tgs_per_row: usize = if (use_nax) @max(@as(usize, 1), heads / 16) else @max(@as(usize, 1), heads);
+    const tgs_per_row: usize = switch (kind) {
+        .nax, .simd => @max(@as(usize, 1), heads / 16),
+        .scalar => @max(@as(usize, 1), heads),
+    };
     if (total_rows <= SOLO_SPLIT_ROWS_MAX) {
-        return if (use_nax)
-            @max(raw, @min(@as(usize, 16), (@as(usize, 16) + tgs_per_row - 1) / tgs_per_row))
-        else
-            raw;
+        return switch (kind) {
+            .nax => @max(raw, @min(@as(usize, 16), (@as(usize, 16) + tgs_per_row - 1) / tgs_per_row)),
+            .simd => if (tgs_per_row < 4)
+                @max(raw, @min(@as(usize, 16), (@as(usize, 16) + tgs_per_row - 1) / tgs_per_row))
+            else
+                raw,
+            .scalar => raw,
+        };
     }
     const active_tgs = total_rows *| tgs_per_row;
     const occ_cap: usize = if (active_tgs >= TARGET_CONCURRENT_TGS)
@@ -702,9 +732,9 @@ pub fn effectiveSplits(k_len: usize, total_rows: usize, heads: usize, use_nax: b
     return @min(raw, @max(occ_cap, long_kv_cap));
 }
 
-fn rowSplits(a: kernels.DecodeArgs, K: usize, r: usize, total_rows: usize, heads: usize, use_nax: bool) usize {
+fn rowSplits(a: kernels.DecodeArgs, K: usize, r: usize, total_rows: usize, heads: usize, kind: AttnKind) usize {
     const k_len = a.window + if (a.ratio > 0) @min(K, (a.p0 + r + 1) / a.ratio) else K;
-    return effectiveSplits(k_len, total_rows, heads, use_nax);
+    return effectiveSplits(k_len, total_rows, heads, kind);
 }
 
 pub const SpanSlot = struct { args: kernels.DecodeArgs, first: usize };
@@ -777,7 +807,7 @@ fn decodeChunk(sc: *Scope, q: A, slots: []const SpanSlot, L: usize, dst: SpanDst
             const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
             if (a.apart and dim(a.q, 0) > 1 and a.ratio > 0 and K > 0) break :blk false;
             for (0..dim(a.q, 0)) |r| {
-                max_splits = @max(max_splits, rowSplits(a, K, r, sizing_rows, H, true));
+                max_splits = @max(max_splits, rowSplits(a, K, r, sizing_rows, H, .nax));
             }
         }
         break :blk true;
@@ -859,16 +889,24 @@ pub fn attnDecodeSpan(sc: *Scope, a: kernels.DecodeArgs, dst: SpanDst) !A {
     const L = dim(a.q, 0);
     if (L == 0 or dst.rows == 0 or dst.first > dst.rows or L > dst.rows - dst.first) return error.TensorShape;
     const H = dim(a.q, 1);
+    const D = dim(a.q, 2);
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
+    const q_dt = mlx.mlx_array_dtype(a.q);
+    const ring_dt = mlx.mlx_array_dtype(a.ring);
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
-    const use_nax = a.nax and kernels.attnDecodeNaxFits(H, dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
+    const kind: AttnKind = if (a.nax and kernels.attnDecodeNaxFits(H, D, q_dt, ring_dt, packed_comp, a.pack_group))
+        .nax
+    else if (kernels.attnDecodeSimdFits(H, D, q_dt, ring_dt, packed_comp, a.pack_group))
+        .simd
+    else
+        .scalar;
 
     var cur_into = dst.into;
     var r0: usize = 0;
     while (r0 < L) {
-        const s0 = rowSplits(a, K, r0, dst.rows, H, use_nax);
+        const s0 = rowSplits(a, K, r0, dst.rows, H, kind);
         var r1 = r0 + 1;
-        while (r1 < L and rowSplits(a, K, r1, dst.rows, H, use_nax) == s0 and !(a.apart and a.ratio > 0 and K > 0 and r1 == 1)) r1 += 1;
+        while (r1 < L and rowSplits(a, K, r1, dst.rows, H, kind) == s0 and !(a.apart and a.ratio > 0 and K > 0 and r1 == 1)) r1 += 1;
         var g = a;
         if (r0 > 0 or r1 < L) {
             g.q = try sc.slice(a.q, 0, r0, r1);
@@ -890,6 +928,7 @@ fn attnDecodeSpanSplit(sc: *Scope, a: kernels.DecodeArgs, splits: usize, dst: Sp
     const H = dim(a.q, 1);
     const D = dim(a.q, 2);
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
+    const q_dt = mlx.mlx_array_dtype(a.q);
     const kt = mlx.mlx_array_dtype(a.ring);
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
     if (!kernels.attnDecodeFits(D)) return error.TensorShape;
@@ -907,8 +946,11 @@ fn attnDecodeSpanSplit(sc: *Scope, a: kernels.DecodeArgs, splits: usize, dst: Sp
     const out_shape: [3]c_int = if (og > 0) .{ ci(og), ci(dst.rows), ci(H / og * D) } else .{ ci(dst.rows), ci(H), ci(D) };
     const out_spec = [_]OutSpec{.{ .shape = &out_shape, .dt = a.out_dt, .into = dst.into }};
 
-    if (a.nax and kernels.attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
+    if (a.nax and kernels.attnDecodeNaxFits(H, D, q_dt, kt, packed_comp, a.pack_group)) {
         return attnDecodeNaxSpanSplit(sc, a, splits, L, H, D, dst.rows, kt, packed_comp, comp, ids, meta, scal, freqs, og, &out_spec);
+    }
+    if (kernels.attnDecodeSimdFits(H, D, q_dt, kt, packed_comp, a.pack_group)) {
+        return attnDecodeSimdSpanSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, &out_spec);
     }
 
     const grid: Grid = .{ H * attn_dec_nsg * 32, L, splits };
@@ -940,6 +982,63 @@ fn attnDecodeSpanSplit(sc: *Scope, a: kernels.DecodeArgs, splits: usize, dst: Sp
     var o: [1]A = undefined;
     const merge_tg = (D / 2 + 31) / 32 * 32;
     try launch(sc, &attn_merge_span_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &out_spec, .{ merge_tg, H, L }, .{ merge_tg, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
+    }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
+    return o[0];
+}
+
+fn attnDecodeSimdSpanSplit(
+    sc: *Scope,
+    a: kernels.DecodeArgs,
+    splits: usize,
+    L: usize,
+    H: usize,
+    D: usize,
+    kt: mlx.mlx_dtype,
+    packed_comp: bool,
+    comp: A,
+    ids: A,
+    meta: A,
+    scal: A,
+    freqs: A,
+    og: usize,
+    out_spec: []const OutSpec,
+) !A {
+    const hb: usize = 16;
+    const nsg: usize = 8;
+    const tile_k: usize = 16;
+    if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
+    const head_blocks = H / hb;
+    const eff_splits: usize = @max(@as(usize, 1), splits);
+    const grid: Grid = .{ head_blocks * nsg * 32, L, eff_splits };
+    const tg: Grid = .{ nsg * 32, 1, 1 };
+    const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
+    const pack_tm = [_]Tmpl{ .{ .name = "G", .v = ci(a.pack_group) }, .{ .name = "MODE", .v = qat_mod.packMode(a.pack_mode) } };
+    if (eff_splits == 1) {
+        const tm = common ++ [_]Tmpl{ .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) } };
+        const dts: []const TDtype = &.{ .{ .name = "T", .dt = kt }, .{ .name = "OT", .dt = a.out_dt } };
+        var o: [1]A = undefined;
+        if (packed_comp) {
+            try launch(sc, &attn_dec_simd_packed_span_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs }, out_spec, grid, tg, &(tm ++ pack_tm), dts, &o);
+        } else {
+            try launch(sc, &attn_dec_simd_span_def, &.{ a.q, a.ring, comp, ids, a.sink, meta, scal, freqs }, out_spec, grid, tg, &tm, dts, &o);
+        }
+        return o[0];
+    }
+    const part_outs = [_]OutSpec{
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits), ci(D) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+    };
+    var parts: [3]A = undefined;
+    if (packed_comp) {
+        try launch(sc, &attn_split_simd_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal }, &part_outs, grid, tg, &(common ++ pack_tm), &.{.{ .name = "T", .dt = kt }}, &parts);
+    } else {
+        try launch(sc, &attn_split_simd_def, &.{ a.q, a.ring, comp, ids, meta, scal }, &part_outs, grid, tg, &common, &.{.{ .name = "T", .dt = kt }}, &parts);
+    }
+    var o: [1]A = undefined;
+    const merge_tg = (D / 2 + 31) / 32 * 32;
+    try launch(sc, &attn_merge_span_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, out_spec, .{ merge_tg, H, L }, .{ merge_tg, 1, 1 }, &.{
         .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
     }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
     return o[0];
@@ -1320,8 +1419,8 @@ pub const WarmSpec = struct {
 
 /// Precompiles every joined MLA span, multi-query KV-share, compressed-KV dedup/unpack, and batched-ring
 /// Metal pipeline for `spec` before `core.seal()`:
-/// - unpacked single-split (`dsv41_attn_dec_nax_span` or `dsv41_attn_decode_span`), split-K
-///   (`dsv41_attn_split[_nax]` + `dsv41_attn_merge_span`), and multi-query (`dsv41_attn_dec_nax_span_mq`),
+/// - unpacked single-split (`dsv41_attn_dec_nax_span`, `dsv41_attn_decode_simd_span`, or `dsv41_attn_decode_span`),
+///   split-K (`dsv41_attn_split[_simd|_nax]` + `dsv41_attn_merge_span`), and multi-query (`dsv41_attn_dec_nax_span_mq`),
 /// - packed FP4 (`fp4_e4m3`, `G = 16`) single-split, split-K, and multi-query (`*_packed_span[_mq]`),
 /// - `dsv41_topk_dedup` + `dsv41_unpack_picks_unique`, and
 /// - `dsv41_kv_row_ring_ip_batch`.
@@ -1441,6 +1540,8 @@ const testing = std.testing;
 test "dsv41_mla_joined: comptime Metal source derivations contain expected span/batch patches" {
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_SPAN_SOURCE, "dsv41_head_at(meta[7] + i, h, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_PACKED_SPAN_SOURCE, "dsv41_head_at(meta[7] + i, h, H, meta[1], OG)") != null);
+    try testing.expect(std.mem.indexOf(u8, ATTN_DEC_SIMD_SPAN_SOURCE, "dsv41_head_at(meta[7] + l, head, H, meta[1], OG)") != null);
+    try testing.expect(std.mem.indexOf(u8, ATTN_DEC_SIMD_PACKED_SPAN_SOURCE, "dsv41_head_at(meta[7] + l, head, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_MERGE_SPAN_SOURCE, "dsv41_head_at(meta[7] + i, h, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_NAX_SPAN_SOURCE, "dsv41_head_at(meta[7] + l, head, H, meta[1], OG)") != null);
     try testing.expect(std.mem.indexOf(u8, ATTN_DEC_NAX_PACKED_SPAN_SOURCE, "dsv41_head_at(meta[7] + l, head, H, meta[1], OG)") != null);
@@ -1472,7 +1573,7 @@ test "dsv41_mla_joined: attnDecodeNaxSpanMqFits & unpackPicksDedupFits enforce 1
     try testing.expect(!unpackPicksDedupFits(2, 512, 1024, 512, 16, .float16));
 }
 
-test "dsv41_mla_joined: effectiveSplits pins concurrency cap across total_rows x k_len (NAX + SIMD)" {
+test "dsv41_mla_joined: effectiveSplits pins concurrency cap across total_rows x k_len (NAX + SIMD + scalar)" {
     const H: usize = 64;
     const rows_grid = [_]usize{ 1, 4, 6, 8, 16, 24, 32 };
     const klen_grid = [_]usize{ 512, 4096, 32768, 131072 };
@@ -1490,10 +1591,23 @@ test "dsv41_mla_joined: effectiveSplits pins concurrency cap across total_rows x
         .{ 1, 1, 2, 2 }, // total_rows = 24
         .{ 1, 1, 2, 2 }, // total_rows = 32
     };
-    // SIMD (H = 64 -> 64 TGs/row):
+    // 16-head SIMD (H = 64 -> head_blocks = 4):
+    // - total_rows <= 6: 100% unchanged vs solo (`attnSimdSplits`: 10 at 512, 16 at >= 4096).
+    // - total_rows = 8: capped to 2 splits (64 TGs across 64 cores).
+    // - total_rows >= 16: capped to 1 split for k_len < 16k and 2 for k_len >= 16k.
+    const want_simd = [rows_grid.len][klen_grid.len]usize{
+        .{ 10, 16, 16, 16 }, // total_rows = 1
+        .{ 10, 16, 16, 16 }, // total_rows = 4
+        .{ 10, 16, 16, 16 }, // total_rows = 6
+        .{ 2, 2, 2, 2 }, // total_rows = 8
+        .{ 1, 1, 2, 2 }, // total_rows = 16
+        .{ 1, 1, 2, 2 }, // total_rows = 24
+        .{ 1, 1, 2, 2 }, // total_rows = 32
+    };
+    // Scalar (H = 64 -> 64 TGs/row):
     // - total_rows <= 6: 100% unchanged vs solo (`attnSplits`: 3 at 512, 8 at >= 4096).
     // - total_rows >= 8: 512+ TGs already saturate GPU -> 1 split for k_len < 16k, 2 for k_len >= 16k.
-    const want_simd = [rows_grid.len][klen_grid.len]usize{
+    const want_scalar = [rows_grid.len][klen_grid.len]usize{
         .{ 3, 8, 8, 8 }, // total_rows = 1
         .{ 3, 8, 8, 8 }, // total_rows = 4
         .{ 3, 8, 8, 8 }, // total_rows = 6
@@ -1505,22 +1619,34 @@ test "dsv41_mla_joined: effectiveSplits pins concurrency cap across total_rows x
 
     for (rows_grid, 0..) |tr, ri| {
         for (klen_grid, 0..) |kl, ki| {
-            try testing.expectEqual(want_nax[ri][ki], effectiveSplits(kl, tr, H, true));
-            try testing.expectEqual(want_simd[ri][ki], effectiveSplits(kl, tr, H, false));
+            try testing.expectEqual(want_nax[ri][ki], effectiveSplits(kl, tr, H, .nax));
+            try testing.expectEqual(want_simd[ri][ki], effectiveSplits(kl, tr, H, .simd));
+            try testing.expectEqual(want_scalar[ri][ki], effectiveSplits(kl, tr, H, .scalar));
         }
     }
 
     // DSv4.1 live window-only (128) & sparse (128 + 512 = 640) layers, tiny context (64), and 16k boundary.
-    try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 1, H, true));
-    try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 32, H, true));
-    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 1, H, true));
-    try testing.expectEqual(@as(usize, 4), effectiveSplits(640, 6, H, true));
-    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 8, H, true));
-    try testing.expectEqual(@as(usize, 2), effectiveSplits(640, 8, H, true));
-    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 16, H, true));
-    try testing.expectEqual(@as(usize, 1), effectiveSplits(640, 32, H, true));
-    try testing.expectEqual(@as(usize, 1), effectiveSplits(LONG_KV_SPLIT_MIN_LEN - 1, 16, H, true));
-    try testing.expectEqual(@as(usize, 2), effectiveSplits(LONG_KV_SPLIT_MIN_LEN, 16, H, true));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 1, H, .nax));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 32, H, .nax));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 1, H, .nax));
+    try testing.expectEqual(@as(usize, 4), effectiveSplits(640, 6, H, .nax));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 8, H, .nax));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(640, 8, H, .nax));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 16, H, .nax));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(640, 32, H, .nax));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(LONG_KV_SPLIT_MIN_LEN - 1, 16, H, .nax));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(LONG_KV_SPLIT_MIN_LEN, 16, H, .nax));
+
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(64, 1, H, .simd));
+    try testing.expectEqual(@as(usize, 3), effectiveSplits(80, 1, H, .simd));
+    try testing.expectEqual(@as(usize, 4), effectiveSplits(128, 1, H, .simd));
+    try testing.expectEqual(@as(usize, 10), effectiveSplits(640, 6, H, .simd));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(128, 8, H, .simd));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(640, 8, H, .simd));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(128, 16, H, .simd));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(640, 32, H, .simd));
+    try testing.expectEqual(@as(usize, 1), effectiveSplits(LONG_KV_SPLIT_MIN_LEN - 1, 16, H, .simd));
+    try testing.expectEqual(@as(usize, 2), effectiveSplits(LONG_KV_SPLIT_MIN_LEN, 16, H, .simd));
 }
 
 test "dsv41_mla_joined: effectiveSplits preserves exact 1x solo guardrail and TP head-slice occupancy" {
@@ -1528,20 +1654,25 @@ test "dsv41_mla_joined: effectiveSplits preserves exact 1x solo guardrail and TP
     for ([_]usize{ 16, 32, 64 }) |heads| {
         const hb = heads / 16;
         for ([_]usize{ 1, 2, 4, 6 }) |tr| {
-            for ([_]usize{ 64, 128, 512, 640, 4096, 32768, 131072 }) |kl| {
+            for ([_]usize{ 64, 80, 128, 512, 640, 4096, 32768, 131072 }) |kl| {
                 const raw_nax = kernels.attnNaxSplits(kl);
                 const solo_nax = if (raw_nax > 1) @max(raw_nax, @min(@as(usize, 16), (@as(usize, 16) + hb - 1) / hb)) else raw_nax;
-                try testing.expectEqual(solo_nax, effectiveSplits(kl, tr, heads, true));
-                try testing.expectEqual(kernels.attnSplits(kl), effectiveSplits(kl, tr, heads, false));
+                const raw_simd = kernels.attnSimdSplits(kl);
+                const solo_simd = if (raw_simd > 1 and hb < 4) @max(raw_simd, @min(@as(usize, 16), (@as(usize, 16) + hb - 1) / hb)) else raw_simd;
+                try testing.expectEqual(solo_nax, effectiveSplits(kl, tr, heads, .nax));
+                try testing.expectEqual(solo_simd, effectiveSplits(kl, tr, heads, .simd));
+                try testing.expectEqual(kernels.attnSplits(kl), effectiveSplits(kl, tr, heads, .scalar));
             }
         }
     }
 
     // Narrow-head TP=2 slice (H = 32 -> head_blocks = 2): scales splits down smoothly to keep >= 64 TGs.
-    try testing.expectEqual(@as(usize, 4), effectiveSplits(640, 8, 32, true));
-    try testing.expectEqual(@as(usize, 2), effectiveSplits(640, 16, 32, true));
-    try testing.expectEqual(@as(usize, 1), effectiveSplits(640, 32, 32, true));
-    try testing.expectEqual(@as(usize, 2), effectiveSplits(32768, 32, 32, true));
+    for ([_]AttnKind{ .nax, .simd }) |kind| {
+        try testing.expectEqual(@as(usize, 4), effectiveSplits(640, 8, 32, kind));
+        try testing.expectEqual(@as(usize, 2), effectiveSplits(640, 16, 32, kind));
+        try testing.expectEqual(@as(usize, 1), effectiveSplits(640, 32, 32, kind));
+        try testing.expectEqual(@as(usize, 2), effectiveSplits(32768, 32, 32, kind));
+    }
 }
 
 test "dsv41_mla_joined: metallib catalog resolves all 6 span and batch specs and rejects OOB" {
@@ -1661,12 +1792,22 @@ test "dsv41_mla_joined: metallib catalog resolves all 6 span and batch specs and
         .{ .name = "OG", .value = .{ .int = 8 } },
     };
     try testing.expect(catalog.resolve("dsv41_attn_dec_nax_span", &dec_ins, &.{.bfloat16}, &nax_targs, &res));
+    try testing.expect(catalog.resolve("dsv41_attn_decode_simd_span", &dec_ins, &.{.bfloat16}, &nax_targs, &res));
+
+    var simd_bad = nax_targs;
+    simd_bad[0].value = .{ .int = 544 };
+    try testing.expect(!catalog.resolve("dsv41_attn_decode_simd_span", &dec_ins, &.{.bfloat16}, &simd_bad, &res));
 
     const nax_pk_targs = nax_targs ++ [_]catalog.RuntimeTarg{
         .{ .name = "G", .value = .{ .int = 16 } },
         .{ .name = "MODE", .value = .{ .int = 2 } },
     };
     try testing.expect(catalog.resolve("dsv41_attn_dec_nax_packed_span", &dec_pk_ins, &.{.bfloat16}, &nax_pk_targs, &res));
+    try testing.expect(catalog.resolve("dsv41_attn_decode_simd_packed_span", &dec_pk_ins, &.{.bfloat16}, &nax_pk_targs, &res));
+
+    var simd_pk_bad = nax_pk_targs;
+    simd_pk_bad[9].value = .{ .int = 4 };
+    try testing.expect(!catalog.resolve("dsv41_attn_decode_simd_packed_span", &dec_pk_ins, &.{.bfloat16}, &simd_pk_bad, &res));
 
     // Multi-query NAX span specs (`D=512, NSG=16` and `D=256, NSG=8`), plus mismatched NSG rejection.
     const nax_mq_512 = [_]catalog.RuntimeTarg{
@@ -2073,6 +2214,238 @@ test "dsv41_mla_joined: warmSpanPipelines precompiles single-split, split-K merg
     try testing.expect(try kvRowRingBatchInPlace(&sc, kv, w, freqs, pos, 64, 1e-6, true, &targets));
     try sc_mod.evalAll(&.{ o1, o2, o_mq, p1, p2, p_mq, upk.rows, upk.ids, r0, r1, r2 });
     try testing.expectEqual(after_warm, core.pipelines);
+}
+
+test "dsv41_mla_joined: warmSpanPipelines precompiles 16-head SIMD D=512 span PSOs when attn_nax = false" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+
+    const spec: WarmSpec = .{
+        .heads = 64,
+        .head_dim = 512,
+        .rope_dim = 64,
+        .o_groups = 8,
+        .act = .bfloat16,
+        .sink_dt = .float32,
+        .qat_on = true,
+        .attn_nax = false,
+    };
+    try warmSpanPipelines(testing.allocator, s, spec);
+    const after_warm = core.pipelines;
+
+    // Re-warming and direct single-split, split-K, and high-concurrency SIMD span launches compile 0 new PSOs.
+    try warmSpanPipelines(testing.allocator, s, spec);
+    try testing.expectEqual(after_warm, core.pipelines);
+
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const q = try sc.zeros(&.{ 3, 64, 512 }, .bfloat16);
+    const ring = try sc.zeros(&.{ 96, 512 }, .bfloat16);
+    const sink = try sc.zeros(&.{ 1, 64, 1 }, .float32);
+    const freqs = try sc.zeros(&.{32}, .float32);
+    const args: kernels.DecodeArgs = .{
+        .q = q,
+        .ring = ring,
+        .sink = sink,
+        .p0 = 0,
+        .window = 4,
+        .scale = 1.0 / @sqrt(@as(f32, 512.0)),
+        .freqs = freqs,
+        .rd = 64,
+        .qat_fp8 = true,
+        .out_dt = .bfloat16,
+        .groups = 8,
+        .nax = false,
+    };
+    const o1 = try attnDecodeSpanSplit(&sc, args, 1, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
+    const o2 = try attnDecodeSpanSplit(&sc, args, 2, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
+    const o_hi = try attnDecodeSpan(&sc, args, .{ .into = sc_mod.none, .first = 0, .rows = 16 });
+    const ccodes = try sc.zeros(&.{ 4, 256 }, .uint8);
+    const cscales = try sc.zeros(&.{ 4, 32 }, .uint8);
+    const topk = try sc.ints(&.{ 0, 1, 1, 2, 2, 3 }, &.{ 3, 2 });
+    var pk_args = args;
+    pk_args.comp = ccodes;
+    pk_args.comp_scales = cscales;
+    pk_args.comp_n = 4;
+    pk_args.pack_mode = .fp4_e4m3;
+    pk_args.pack_group = 16;
+    pk_args.topk = topk;
+    const p1 = try attnDecodeSpanSplit(&sc, pk_args, 1, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
+    const p2 = try attnDecodeSpanSplit(&sc, pk_args, 2, .{ .into = sc_mod.none, .first = 0, .rows = 3 });
+    const upk = try unpackPicksDedup(&sc, ccodes, cscales, topk, 4, .fp4_e4m3, 16, .bfloat16);
+    const kv = try sc.zeros(&.{ 3, 512 }, .bfloat16);
+    const w = try sc.zeros(&.{512}, .bfloat16);
+    const pos = try sc.ints(&.{ 0, 1, 2 }, &.{3});
+    const r0 = try sc.zeros(&.{ 8, 512 }, .bfloat16);
+    const r1 = try sc.zeros(&.{ 8, 512 }, .bfloat16);
+    const r2 = try sc.zeros(&.{ 8, 512 }, .bfloat16);
+    const targets = [_]RingTarget{
+        .{ .ring = r0, .cap = 8, .row = 0, .rows = 1 },
+        .{ .ring = r1, .cap = 8, .row = 1, .rows = 1 },
+        .{ .ring = r2, .cap = 8, .row = 2, .rows = 1 },
+    };
+    try testing.expect(try kvRowRingBatchInPlace(&sc, kv, w, freqs, pos, 64, 1e-6, true, &targets));
+    try sc_mod.evalAll(&.{ o1, o2, o_hi, p1, p2, upk.rows, upk.ids, r0, r1, r2 });
+    try testing.expectEqual(after_warm, core.pipelines);
+}
+
+test "dsv41_mla_joined: attnDecodeSpan D=512 nax=false SIMD matches attnDecode + concat (single + split-K, unpacked + FP4 packed, groups=8 & 0, RoPE + QAT)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    var prng = std.Random.DefaultPrng.init(0x9d51);
+    const rnd = prng.random();
+
+    const H: usize = 64;
+    const D: usize = 512;
+    const rd: usize = 64;
+    const og: usize = 8;
+    const window: usize = 64;
+    const cap: usize = 80;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    // 1. Solo guardrail (total_rows = 6 <= SOLO_SPLIT_ROWS_MAX): segment 0 has k_len <= 64 (splits=1),
+    //    segments 1..3 have k_len = 264 (split-K) -> bit-identical to solo kernels.attnDecode + concat.
+    const seg_rows = [_]usize{ 1, 2, 2, 1 };
+    const seg_p0s = [_]usize{ 31, 40, 120, 200 };
+    const seg_win = [_]usize{ 32, window, window, window };
+    const total_rows: usize = 6;
+
+    const sink = try makeF32(&sc, rnd, &.{ 1, H, 1 }, 0.5);
+    const freqs = try makeF32(&sc, rnd, &.{rd / 2}, 0.05);
+    const q_all = try makeBf16(&sc, rnd, &.{ total_rows, H, D }, 0.5);
+
+    var rings: [seg_rows.len]A = undefined;
+    var comps_unp: [seg_rows.len]A = undefined;
+    var pk_codes: [seg_rows.len]A = undefined;
+    var pk_scales: [seg_rows.len]A = undefined;
+    var topks: [seg_rows.len]A = undefined;
+    const nc: usize = 240;
+    for (0..seg_rows.len) |i| {
+        rings[i] = try makeBf16(&sc, rnd, &.{ cap, D }, 0.5);
+        const K: usize = if (i == 0) 0 else 200;
+        if (K == 0) {
+            comps_unp[i] = sc_mod.none;
+            pk_codes[i] = sc_mod.none;
+            pk_scales[i] = sc_mod.none;
+            topks[i] = sc_mod.none;
+            continue;
+        }
+        const raw_c = try qat_mod.qat(&sc, try makeBf16(&sc, rnd, &.{ ci(nc), D }, 0.5), .fp4_e4m3, 16);
+        const pk = try qat_mod.packFp4(&sc, raw_c, .fp4_e4m3, 16);
+        comps_unp[i] = raw_c;
+        pk_codes[i] = pk.codes;
+        pk_scales[i] = pk.scales;
+        const p = try sc.a.alloc(i32, seg_rows[i] * K);
+        defer sc.a.free(p);
+        for (p, 0..) |*v, j| v.* = if (j % 17 == 0) -1 else @intCast((j * 7 + i * 13) % nc);
+        topks[i] = try sc.ints(p, &.{ ci(seg_rows[i]), ci(K) });
+    }
+
+    for ([_]bool{ false, true }) |packed_mode| {
+        for ([_]usize{ og, 0 }) |groups| {
+            var ref_parts: [seg_rows.len]A = undefined;
+            var span_out: A = sc_mod.none;
+            var row_off: usize = 0;
+            for (0..seg_rows.len) |i| {
+                const q_i = try sc.slice(q_all, 0, row_off, row_off + seg_rows[i]);
+                var grouped_ref = false;
+                var grouped_span = false;
+                const has_comp = i != 0;
+                const args: kernels.DecodeArgs = .{
+                    .q = q_i,
+                    .ring = rings[i],
+                    .comp = if (packed_mode and has_comp) pk_codes[i] else comps_unp[i],
+                    .comp_scales = if (packed_mode and has_comp) pk_scales[i] else sc_mod.none,
+                    .comp_n = if (packed_mode and has_comp) nc else 0,
+                    .pack_mode = .fp4_e4m3,
+                    .pack_group = if (packed_mode and has_comp) 16 else 0,
+                    .topk = topks[i],
+                    .sink = sink,
+                    .p0 = seg_p0s[i],
+                    .window = seg_win[i],
+                    .scale = scale,
+                    .freqs = freqs,
+                    .rd = rd,
+                    .qat_fp8 = true,
+                    .out_dt = .bfloat16,
+                    .groups = groups,
+                    .grouped = &grouped_ref,
+                    .nax = false,
+                };
+                ref_parts[i] = try kernels.attnDecode(&sc, args);
+                try testing.expectEqual(groups > 0, grouped_ref);
+
+                var span_args = args;
+                span_args.grouped = &grouped_span;
+                const out = try attnDecodeSpan(&sc, span_args, .{ .into = span_out, .first = row_off, .rows = total_rows });
+                try testing.expectEqual(groups > 0, grouped_span);
+                if (span_out.ctx == null) span_out = out;
+                row_off += seg_rows[i];
+            }
+            const ref_cat = try sc.concat(&ref_parts, if (groups > 0) 1 else 0);
+            const got_f = try sc_mod.hostF32(try sc.astype(span_out, .float32));
+            const ref_f = try sc_mod.hostF32(try sc.astype(ref_cat, .float32));
+            try testing.expectEqualSlices(f32, ref_f, got_f);
+        }
+    }
+
+    // 2. High-concurrency (total_rows = 16 > SOLO_SPLIT_ROWS_MAX): effectiveSplits caps splits to 1
+    //    (exercising single-split `dsv41_attn_decode_simd[_packed]_span` even for k_len = 264 > 64)
+    //    and matches split-K solo `attnDecode` within BF16 / QAT rounding tolerance.
+    const hi_rows: usize = 16;
+    const q_hi = try makeBf16(&sc, rnd, &.{ hi_rows, H, D }, 0.5);
+    for ([_]bool{ false, true }) |packed_mode| {
+        var ref_parts: [4]A = undefined;
+        var span_out: A = sc_mod.none;
+        for (0..4) |si| {
+            const args: kernels.DecodeArgs = .{
+                .q = try sc.slice(q_hi, 0, si * 2, si * 2 + 2),
+                .ring = rings[1],
+                .comp = if (packed_mode) pk_codes[1] else comps_unp[1],
+                .comp_scales = if (packed_mode) pk_scales[1] else sc_mod.none,
+                .comp_n = if (packed_mode) nc else 0,
+                .pack_mode = .fp4_e4m3,
+                .pack_group = if (packed_mode) 16 else 0,
+                .topk = try sc.slice(topks[1], 0, 0, 2),
+                .sink = sink,
+                .p0 = 100 + si,
+                .window = window,
+                .scale = scale,
+                .freqs = freqs,
+                .rd = rd,
+                .qat_fp8 = true,
+                .out_dt = .bfloat16,
+                .groups = og,
+                .nax = false,
+            };
+            ref_parts[si] = try kernels.attnDecode(&sc, args);
+            try testing.expectEqual(@as(usize, 1), rowSplits(args, 200, 0, hi_rows, H, .simd));
+            const out = try attnDecodeSpan(&sc, args, .{ .into = span_out, .first = si * 2, .rows = hi_rows });
+            if (span_out.ctx == null) span_out = out;
+        }
+        const ref_cat = try sc.concat(&ref_parts, 1);
+        const span_slice = try sc.slice(span_out, 1, 0, 8);
+        const got_f = try sc_mod.hostF32(try sc.astype(span_slice, .float32));
+        const ref_f = try sc_mod.hostF32(try sc.astype(ref_cat, .float32));
+        var peak: f64 = 1e-6;
+        var max_err: f64 = 0.0;
+        for (ref_f, got_f) |r, g| {
+            try testing.expect(std.math.isFinite(g));
+            peak = @max(peak, @abs(@as(f64, r)));
+            max_err = @max(max_err, @abs(@as(f64, r) - @as(f64, g)));
+        }
+        try testing.expect(max_err / peak <= 0.0625);
+    }
 }
 
 test "dsv41_mla_joined: unpackPicksDedup matches qat.unpackPicks bit-identically across L=2..6, overlaps, holes, and OOB" {
@@ -2804,7 +3177,7 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
         for (slots[0..cc.n]) |sl| {
             const k_cnt = if (sl.args.topk.ctx != null) dim(sl.args.topk, 1) else 0;
             for (0..dim(sl.args.q, 0)) |rr| {
-                try testing.expectEqual(@as(usize, 4), rowSplits(sl.args, k_cnt, rr, total_rows, H, true));
+                try testing.expectEqual(@as(usize, 4), rowSplits(sl.args, k_cnt, rr, total_rows, H, .nax));
             }
         }
         const got_arr = try decodeBatch(&sc, q_all, slots[0..cc.n]);
@@ -2922,7 +3295,7 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
                 v_exact = try attnDecodeSpanSplit(&sc, va, 2, .{ .into = v_exact, .first = f, .rows = v_rows });
                 v_mq = try attnDecodeSpan(&sc, va, .{ .into = v_mq, .first = f, .rows = v_rows });
             }
-            try testing.expectEqual(@as(usize, 1), rowSplits(v_slots[0].args, 96, 0, v_rows, H, true));
+            try testing.expectEqual(@as(usize, 1), rowSplits(v_slots[0].args, 96, 0, v_rows, H, .nax));
             const v_got = try decodeBatch(&sc, q16, &v_slots);
             const v_got_f = try sc_mod.hostF32(try sc.astype(v_got, .float32));
             const v_exact_f = try sc_mod.hostF32(try sc.astype(v_exact, .float32));
@@ -2949,8 +3322,8 @@ test "dsv41_mla_joined: decodeBatch ms4 matches attnDecodeSpan across n=1..4, D=
         five.window = 521;
         five.ring = try makeBf16(&sc, rnd, &.{ 521, D }, 0.5);
         five.p0 = 520;
-        try testing.expectEqual(@as(usize, 4), rowSplits(four, 0, 0, 2, H, true));
-        try testing.expectEqual(@as(usize, 5), rowSplits(five, 120, 0, 2, H, true));
+        try testing.expectEqual(@as(usize, 4), rowSplits(four, 0, 0, 2, H, .nax));
+        try testing.expectEqual(@as(usize, 5), rowSplits(five, 120, 0, 2, H, .nax));
         try checkBatchMatchesSpan(&sc, q2, &.{ .{ .args = four, .first = 0 }, .{ .args = five, .first = 1 } });
 
         // 3c. Packed FP4 comp_scales != null.
@@ -3037,7 +3410,7 @@ test "dsv41_mla_joined: MS4 4x8 and 8x8 QAT FP8 match two-split spans byte-for-b
             for (&ids, 0..) |*id, j| id.* = @intCast((j * 3 + i) % 32);
             args.topk = try sc.ints(&ids, &.{ 8, 16 });
         }
-        try testing.expectEqual(@as(usize, if (short) 1 else 8), rowSplits(args, if (short) 0 else 16, 0, 1, H, true));
+        try testing.expectEqual(@as(usize, if (short) 1 else 8), rowSplits(args, if (short) 0 else 16, 0, 1, H, .nax));
         slots[7 - i] = .{ .first = first, .args = args };
     }
     var invalid = slots;
