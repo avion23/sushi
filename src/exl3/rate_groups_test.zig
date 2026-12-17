@@ -6209,6 +6209,8 @@ test "exl3 rate groups: staged prefill (moePrefillStaged and moePrefillSharedFus
     try t.expectEqual(@as(usize, rates.len), rec.group_calls);
 
     rg.unified_simdmat_rg_force = null;
+    try t.expect(!rg.canUseUnifiedSimdmatRg(&f.rb, dec));
+    rg.unified_simdmat_rg_force = true;
     try t.expect(rg.canUseUnifiedSimdmatRg(&f.rb, dec));
     rec.reset();
     const calls0 = rg.unified_simdmat_rg_calls;
@@ -6235,7 +6237,7 @@ test "exl3 rate groups: staged prefill (moePrefillStaged and moePrefillSharedFus
     const ref_sh = (try rg.moePrefillSharedFusedStagedTo(s, xb, f.slots, f.scores, f.topk(), 7, se, stages, .bfloat16)) orelse return error.TestUnexpectedResult;
     defer _ = mlx.mlx_array_free(ref_sh);
 
-    rg.unified_simdmat_rg_force = null;
+    rg.unified_simdmat_rg_force = true;
     rec.reset();
     const calls1 = rg.unified_simdmat_rg_calls;
     const comb1 = rg.combineCount();
