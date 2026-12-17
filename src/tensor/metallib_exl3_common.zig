@@ -645,18 +645,59 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\__attribute__((always_inline)) static inline void smat_group_fc(uint N, const device uint *words, uint g, thread half2 *p) {
     \\  if (EXL3_LANE_FIRST == 1u) {
     \\    if (EXL3_WIDTH_N(N) == 18u) {
-    \\      const uint W = N / 2u;
-    \\      const uint low = W & (0u - W);
-    \\      const bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
-    \\      const ulong bits = exl3_window(words, (g + 1u)*W, W, full);
-    \\      for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh_fc<Scaled>(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u*j+1u))), N);
+    \\      if (N == 64u) {
+    \\        const uint even = g & ~1u;
+    \\        const uint2 pr = *(const device uint2 *)(words + even);
+    \\        const bool odd = (g & 1u) != 0u;
+    \\        const uint curr = odd ? pr.y : pr.x;
+    \\        const uint prev = odd ? pr.x : words[(g + 31u) & 31u];
+    \\        p[0] = smat_pairh_fc<Scaled>(uint2(0u, (prev << 8u) | (curr >> 24u)), 64u);
+    \\        p[1] = smat_pairh_fc<Scaled>(uint2(0u, (prev << 16u) | (curr >> 16u)), 64u);
+    \\        p[2] = smat_pairh_fc<Scaled>(uint2(0u, curr >> 8u), 64u);
+    \\        p[3] = smat_pairh_fc<Scaled>(uint2(0u, curr), 64u);
+    \\      } else {
+    \\        const uint W = N / 2u;
+    \\        const uint low = W & (0u - W);
+    \\        const bool full = exl3_lane_sh(N, 1u) + 18u > 32u + (low < 32u ? low : 32u);
+    \\        ulong bits;
+    \\        if (full && (N & 3u) == 0u) {
+    \\          const uint end = W * g + W;
+    \\          const uint last = (end - 1u) >> 5u;
+    \\          const uint prev = last == 0u ? W - 1u : last - 1u;
+    \\          const uint s = (0u - end) & 31u;
+    \\          const uint even = prev & ~1u;
+    \\          const bool odd = (prev & 1u) != 0u;
+    \\          const uint2 pr = *(const device uint2 *)(words + even);
+    \\          const uint c = odd ? pr.x : words[prev == 0u ? W - 1u : prev - 1u];
+    \\          const uint b = odd ? pr.y : pr.x;
+    \\          const uint a = odd ? words[last] : pr.y;
+    \\          bits = as_type<ulong>(uint2(smat_funnel(a, b, s), smat_funnel(b, c, s)));
+    \\        } else {
+    \\          bits = exl3_window(words, (g + 1u) * W, W, full);
+    \\        }
+    \\        SMAT_UNROLL for (uint j = 0u; j < 4u; ++j) p[j] = smat_pairh_fc<Scaled>(uint2(0u, uint(bits >> exl3_lane_sh(N, 2u * j + 1u))), N);
+    \\      }
     \\    } else if (N == 64u) {
-    \\      const uint curr = words[g];
-    \\      const uint prev = words[(g + 31u) & 31u];
-    \\      p[0] = smat_pairh_fc<Scaled>(uint2(0u, (prev << 8u) | (curr >> 24u)), N);
-    \\      p[1] = smat_pairh_fc<Scaled>(uint2(0u, curr >> 16u), N);
-    \\      p[2] = smat_pairh_fc<Scaled>(uint2(0u, curr >> 8u), N);
-    \\      p[3] = smat_pairh_fc<Scaled>(uint2(0u, curr), N);
+    \\      const uint even = g & ~1u;
+    \\      const uint2 pr = *(const device uint2 *)(words + even);
+    \\      const bool odd = (g & 1u) != 0u;
+    \\      const uint curr = odd ? pr.y : pr.x;
+    \\      const uint prev = odd ? pr.x : words[(g + 31u) & 31u];
+    \\      p[0] = smat_pairh_fc<Scaled>(uint2(0u, (prev << 8u) | (curr >> 24u)), 64u);
+    \\      p[1] = smat_pairh_fc<Scaled>(uint2(0u, curr >> 16u), 64u);
+    \\      p[2] = smat_pairh_fc<Scaled>(uint2(0u, curr >> 8u), 64u);
+    \\      p[3] = smat_pairh_fc<Scaled>(uint2(0u, curr), 64u);
+    \\    } else if (N == 32u) {
+    \\      const uint w_idx = g >> 1u;
+    \\      const uint even = w_idx & ~1u;
+    \\      const uint2 pr = *(const device uint2 *)(words + even);
+    \\      const bool odd_w = (w_idx & 1u) != 0u;
+    \\      const uint cur = odd_w ? pr.y : pr.x;
+    \\      const uint lo = (g & 1u) ? cur : (((odd_w ? pr.x : words[(w_idx + 15u) & 15u]) << 16u) | (cur >> 16u));
+    \\      p[0] = smat_pair_fc<Scaled>(lo, 0u, 12u, 32u);
+    \\      p[1] = smat_pair_fc<Scaled>(lo, 0u, 8u, 32u);
+    \\      p[2] = smat_pair_fc<Scaled>(lo, 0u, 4u, 32u);
+    \\      p[3] = smat_pair_fc<Scaled>(lo, 0u, 0u, 32u);
     \\    } else if (N <= 42u) {
     \\      const uint W = N / 2u;
     \\      const uint lo = uint(exl3_window(words, W * g + W, W, false));
@@ -670,13 +711,33 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\      const uint last = (end - 1u) >> 5u;
     \\      const uint prev = last == 0u ? W - 1u : last - 1u;
     \\      const uint s = (0u - end) & 31u;
-    \\      const uint a = words[last], b = words[prev];
-    \\      const uint w0 = smat_funnel(a, b, s);
     \\      const uint sh0 = W - exl3_end(N, 1u);
     \\      const uint sh1 = W - exl3_end(N, 3u);
     \\      const uint low = W & (0u - W);
     \\      const bool need_third = sh0 + 16u > 32u + (low < 32u ? low : 32u);
-    \\      const uint w1 = need_third ? smat_funnel(b, words[prev == 0u ? W - 1u : prev - 1u], s) : (b >> s);
+    \\      uint a, b, w1;
+    \\      if (need_third && (N & 3u) == 0u) {
+    \\        const uint even = prev & ~1u;
+    \\        const bool odd = (prev & 1u) != 0u;
+    \\        const uint2 pr = *(const device uint2 *)(words + even);
+    \\        const uint c = odd ? pr.x : words[prev == 0u ? W - 1u : prev - 1u];
+    \\        b = odd ? pr.y : pr.x;
+    \\        a = odd ? words[last] : pr.y;
+    \\        w1 = smat_funnel(b, c, s);
+    \\      } else {
+    \\        if ((N & 3u) == 0u) {
+    \\          if ((prev & 1u) == 0u) {
+    \\            const uint2 pr = *(const device uint2 *)(words + prev);
+    \\            b = pr.x; a = pr.y;
+    \\          } else {
+    \\            a = words[last]; b = words[prev];
+    \\          }
+    \\        } else {
+    \\          a = words[last]; b = words[prev];
+    \\        }
+    \\        w1 = need_third ? smat_funnel(b, words[prev == 0u ? W - 1u : prev - 1u], s) : (b >> s);
+    \\      }
+    \\      const uint w0 = smat_funnel(a, b, s);
     \\      p[0] = smat_pairh_fc<Scaled>(uint2(0u, smat_funnel(w0, w1, sh0)), N);
     \\      p[1] = smat_pairh_fc<Scaled>(uint2(0u, (sh1 <= 16u) ? (w0 >> sh1) : smat_funnel(w0, w1, sh1)), N);
     \\      p[2] = smat_pair_fc<Scaled>(w0, 0u, W - exl3_end(N, 5u), N);
@@ -684,26 +745,82 @@ pub const FC_SMAT_FRAGS: []const u8 =
     \\    }
     \\    return;
     \\  }
-    \\  if (N == 64u) {
-    \\    const uint cur = words[g];
-    \\    const uint prev = words[(g + 31u) & 31u];
+    \\  if (N == 32u) {
+    \\    const uint w_idx = g >> 1u;
+    \\    const uint even = w_idx & ~1u;
+    \\    const uint2 pr = *(const device uint2 *)(words + even);
+    \\    const bool odd_w = (w_idx & 1u) != 0u;
+    \\    const uint cur = odd_w ? pr.y : pr.x;
+    \\    const uint lo = (g & 1u) ? cur : (((odd_w ? pr.x : words[(w_idx + 15u) & 15u]) << 16u) | (cur >> 16u));
+    \\    p[0] = smat_pair_fc<Scaled>(lo, 14u, 12u, 32u);
+    \\    p[1] = smat_pair_fc<Scaled>(lo, 10u, 8u, 32u);
+    \\    p[2] = smat_pair_fc<Scaled>(lo, 6u, 4u, 32u);
+    \\    p[3] = smat_pair_fc<Scaled>(lo, 2u, 0u, 32u);
+    \\  } else if (N == 64u) {
+    \\    const uint even = g & ~1u;
+    \\    const uint2 pr = *(const device uint2 *)(words + even);
+    \\    const bool odd = (g & 1u) != 0u;
+    \\    const uint cur = odd ? pr.y : pr.x;
+    \\    const uint prev = odd ? pr.x : words[(g + 31u) & 31u];
     \\    const uint hi = (cur >> 16u) | (prev << 16u);
-    \\    p[0] = smat_pair_fc<Scaled>(hi, 12u, 8u, N);
-    \\    p[1] = smat_pair_fc<Scaled>(hi, 4u, 0u, N);
-    \\    p[2] = smat_pair_fc<Scaled>(cur, 12u, 8u, N);
-    \\    p[3] = smat_pair_fc<Scaled>(cur, 4u, 0u, N);
+    \\    p[0] = smat_pair_fc<Scaled>(hi, 12u, 8u, 64u);
+    \\    p[1] = smat_pair_fc<Scaled>(hi, 4u, 0u, 64u);
+    \\    p[2] = smat_pair_fc<Scaled>(cur, 12u, 8u, 64u);
+    \\    p[3] = smat_pair_fc<Scaled>(cur, 4u, 0u, 64u);
     \\  } else if (N == 80u) {
     \\    const uint end = 40u * g + 40u;
     \\    const uint last = (end - 1u) >> 5u;
     \\    const uint prev = last - 1u;
-    \\    const uint third = prev == 0u ? 39u : prev - 1u;
+    \\    const uint even = prev & ~1u;
+    \\    const bool odd = (prev & 1u) != 0u;
+    \\    const uint2 pr = *(const device uint2 *)(words + even);
+    \\    const uint c = odd ? pr.x : words[prev == 0u ? 39u : prev - 1u];
+    \\    const uint b = odd ? pr.y : pr.x;
+    \\    const uint a = odd ? words[last] : pr.y;
     \\    const uint s = (0u - end) & 31u;
-    \\    const uint a = words[last], b = words[prev], c = words[third];
     \\    const ulong bits = as_type<ulong>(uint2(smat_funnel(a, b, s), smat_funnel(b, c, s)));
     \\    p[0] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 35u), uint(bits >> 30u)), 80u);
     \\    p[1] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 25u), uint(bits >> 20u)), 80u);
     \\    p[2] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 15u), uint(bits >> 10u)), 80u);
     \\    p[3] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 5u), uint(bits)), 80u);
+    \\  } else if (N == 96u) {
+    \\    const uint end = 48u * g + 48u;
+    \\    const uint last = (end - 1u) >> 5u;
+    \\    const uint prev = last - 1u;
+    \\    uint w0, w1;
+    \\    if ((g & 1u) != 0u) {
+    \\      if ((prev & 1u) == 0u) {
+    \\        const uint2 pr = *(const device uint2 *)(words + prev);
+    \\        w1 = pr.x; w0 = pr.y;
+    \\      } else {
+    \\        w1 = words[prev]; w0 = words[last];
+    \\      }
+    \\    } else {
+    \\      const uint even = prev & ~1u;
+    \\      const bool odd = (prev & 1u) != 0u;
+    \\      const uint2 pr = *(const device uint2 *)(words + even);
+    \\      const uint c = odd ? pr.x : words[prev == 0u ? 47u : prev - 1u];
+    \\      const uint b = odd ? pr.y : pr.x;
+    \\      const uint a = odd ? words[last] : pr.y;
+    \\      w0 = (b << 16u) | (a >> 16u);
+    \\      w1 = (c << 16u) | (b >> 16u);
+    \\    }
+    \\    const ulong bits = as_type<ulong>(uint2(w0, w1));
+    \\    p[0] = smat_pairh_fc<Scaled>(uint2(w1 >> 10u, w1 >> 4u), 96u);
+    \\    p[1] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 30u), uint(bits >> 24u)), 96u);
+    \\    p[2] = smat_pairh_fc<Scaled>(uint2(uint(bits >> 18u), w0 >> 12u), 96u);
+    \\    p[3] = smat_pair_fc<Scaled>(w0, 6u, 0u, 96u);
+    \\  } else if (N == 128u) {
+    \\    const uint wbase = g << 1u;
+    \\    const uint4 v = *(const device uint4 *)(words + (wbase & ~3u));
+    \\    const bool odd = (g & 1u) != 0u;
+    \\    const uint w1 = odd ? v.z : v.x;
+    \\    const uint w0 = odd ? v.w : v.y;
+    \\    const uint prev = odd ? v.y : words[(wbase + 63u) & 63u];
+    \\    p[0] = smat_pairh_fc<Scaled>(uint2((prev << 8u) | (w1 >> 24u), w1 >> 16u), 128u);
+    \\    p[1] = smat_pair_fc<Scaled>(w1, 8u, 0u, 128u);
+    \\    p[2] = smat_pairh_fc<Scaled>(uint2((w1 << 8u) | (w0 >> 24u), w0 >> 16u), 128u);
+    \\    p[3] = smat_pair_fc<Scaled>(w0, 8u, 0u, 128u);
     \\  } else if (exl3_end(N, 3u) - exl3_end(N, 0u) > 32u - EXL3_WIDTH_N(N) || N / 2u - exl3_end(N, 4u) > 32u - EXL3_WIDTH_N(N)) {
     \\    const uint W = N / 2u;
     \\    const uint end = W * g + W;
