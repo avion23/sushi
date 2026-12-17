@@ -64,7 +64,7 @@ pub fn BulkFor(comptime Engine: type) type {
         /// contiguous offset. Atomic on error: OOM or I/O failure leaves `kept` and its counters untouched.
         pub fn preloadKeptScales(self: *Engine) !void {
             const k = &(self.kept orelse return);
-            if (self.kept_scales_preloaded or self.plan.resident) return;
+            if (self.kept_scales_preloaded or self.plan.resident or k.slab.bytes.len != 0) return;
             if (self.store.quantized == null or self.fds.len == 0) {
                 self.kept_scales_preloaded = true;
                 return;
@@ -101,7 +101,9 @@ pub fn BulkFor(comptime Engine: type) type {
                 }
             }
 
-            var slab = try io_mod.PinnedScaleSlab.init(grand_total);
+            // Contiguous page-aligned mmap without `mlock`: eliminates ~18k fragmented heap allocs
+            // and VM page-fault spikes without burning 680 MB of `vm.user_wire_limit` quota.
+            var slab = try io_mod.PinnedScaleSlab.initMapped(grand_total, false);
             errdefer slab.deinit();
 
             // Pass 2: carve slices from the contiguous pinned slab and schedule sorted direct batch reads.
@@ -154,7 +156,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 const workers = if (self.io_pool) |p| p.opts.workers else FILL_WORKERS;
                 try io_mod.preadBatch(self.allocator, reads.items, workers);
             }
-            k.slab = slab;
+            if (slab.bytes.len != 0) k.slab = slab;
             for (owners.items) |owned| {
                 owned.entry.* = owned.bytes;
                 k.bytes += owned.bytes.len;

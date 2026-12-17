@@ -664,7 +664,7 @@ pub fn Rounds(comptime A: type) type {
                 } else {
                     self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
                     if (block == null)
-                        policy.observePlain(verify_ms)
+                        policy.observePlain(streamedVerifyMs(policy, 1, verify_ms))
                     else
                         policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, streamedVerifyMs(policy, @intCast(rows), verify_ms));
                 }

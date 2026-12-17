@@ -122,6 +122,8 @@ pub const GroupCache = struct {
     swap_starved: []u8,
     tick: u64 = 0,
     next_prefetch_seq: u64 = 0,
+    /// Consecutive non-workspace miss rounds with zero protected hits; prevents decode topic-shift lock-in.
+    prob_evict_streak: u16 = 0,
 
     pub fn empty(allocator: std.mem.Allocator) GroupCache {
         return .{
@@ -178,6 +180,7 @@ pub const GroupCache = struct {
     pub fn reset(self: *GroupCache) void {
         self.tick = 0;
         self.next_prefetch_seq = 0;
+        self.prob_evict_streak = 0;
         @memset(self.expert_to_slot, -1);
         @memset(self.slot_to_expert, std.math.maxInt(u16));
         @memset(self.ages, 0);
@@ -223,10 +226,15 @@ pub const GroupCache = struct {
         self.prefetch_seq[slot] = 0;
     }
 
-    /// Protected-segment capacity for 2-segment SLRU: 75% of slots when `capacity >= 4` (leaving >= 25%
-    /// probationary slots to absorb cold scans and prefill bursts), or `0` (pure LRU) for tiny `capacity < 4`.
+    /// Protected-segment capacity for 2-segment SLRU:
+    /// - `capacity < 6`: `0` (pure LRU; avoids tiny probationary starvation)
+    /// - `6..31` (e.g. 16-18 slot rate-group pools on 64 GB Macs): `50%` so 8-row decode verify
+    ///   passes and topic shifts always have >= 8-9 probationary slots without thrashing
+    /// - `>= 32`: `62.5%` (`5/8`), leaving `37.5%` probationary headroom.
     pub inline fn protectedCap(capacity: usize) usize {
-        return if (capacity < 4) 0 else (capacity * 3) / 4;
+        if (capacity < 6) return 0;
+        if (capacity < 32) return capacity / 2;
+        return (capacity * 5) / 8;
     }
 
     pub inline fn isProtected(self: *const GroupCache, slot: usize) bool {
@@ -266,6 +274,40 @@ pub const GroupCache = struct {
         }
     }
 
+    /// Prefill / workspace-burst hit update: refreshes recency without promoting probationary experts
+    /// into the protected decode segment (already-protected experts retain `PROTECTED_BIT`).
+    fn touchHitWorkspace(self: *GroupCache, slot: u16) void {
+        const tick = self.nextTick();
+        if (self.isProtected(slot)) {
+            self.ages[slot] = PROTECTED_BIT | tick;
+        } else {
+            self.ages[slot] = tick;
+        }
+    }
+
+    fn demoteOneProtected(self: *GroupCache, pinned_last: []const usize) bool {
+        var best_unpinned: ?usize = null;
+        var best_unpinned_age: u64 = std.math.maxInt(u64);
+        var best_any: ?usize = null;
+        var best_any_age: u64 = std.math.maxInt(u64);
+        for (self.slot_to_expert, 0..) |e, i| {
+            if (e == std.math.maxInt(u16) or !self.isProtected(i)) continue;
+            const a = self.ages[i];
+            if (best_any == null or a < best_any_age) {
+                best_any = i;
+                best_any_age = a;
+            }
+            if (!self.isPinned(i, pinned_last) and (best_unpinned == null or a < best_unpinned_age)) {
+                best_unpinned = i;
+                best_unpinned_age = a;
+            }
+        }
+        const victim_i = best_unpinned orelse best_any orelse return false;
+        self.ages[victim_i] &= AGE_MASK;
+        self.prefetch_seq[victim_i] = 0;
+        return true;
+    }
+
     /// Enforces the SLRU protected-segment cap by demoting the oldest protected slots back to
     /// probationary (`ages[slot] &= AGE_MASK`) so at least `capacity - protectedCap(capacity)`
     /// probationary slots remain available for scan absorption and working-set turnover.
@@ -278,25 +320,7 @@ pub const GroupCache = struct {
             if (e != std.math.maxInt(u16) and self.isProtected(i)) prot_count += 1;
         }
         while (prot_count > max_prot) : (prot_count -= 1) {
-            var best_unpinned: ?usize = null;
-            var best_unpinned_age: u64 = std.math.maxInt(u64);
-            var best_any: ?usize = null;
-            var best_any_age: u64 = std.math.maxInt(u64);
-            for (self.slot_to_expert, 0..) |e, i| {
-                if (e == std.math.maxInt(u16) or !self.isProtected(i)) continue;
-                const a = self.ages[i];
-                if (best_any == null or a < best_any_age) {
-                    best_any = i;
-                    best_any_age = a;
-                }
-                if (!self.isPinned(i, pinned_last) and (best_unpinned == null or a < best_unpinned_age)) {
-                    best_unpinned = i;
-                    best_unpinned_age = a;
-                }
-            }
-            const victim_i = best_unpinned orelse best_any orelse break;
-            self.ages[victim_i] &= AGE_MASK;
-            self.prefetch_seq[victim_i] = 0;
+            if (!self.demoteOneProtected(pinned_last)) break;
         }
     }
 
@@ -515,13 +539,19 @@ pub const GroupCache = struct {
         const workspace = union_ids.len > self.slot_to_expert.len;
         const bindings_start = scratch.bindings.items.len;
         var hits: usize = 0;
+        var protected_hits: usize = 0;
         var misses: usize = 0;
         for (union_ids) |expert| {
             const raw_slot = self.expert_to_slot[expert];
             if (raw_slot >= 0 and self.ready[@intCast(raw_slot)]) {
                 const slot: u16 = @intCast(raw_slot);
                 scratch.bindings.appendAssumeCapacity(.{ .expert = expert, .slot = slot, .hit = true });
-                self.touchHit(slot);
+                if (self.isProtected(slot)) protected_hits += 1;
+                if (workspace) {
+                    self.touchHitWorkspace(slot);
+                } else {
+                    self.touchHit(slot);
+                }
                 hits += 1;
             } else {
                 if (raw_slot >= 0) self.evict(@intCast(raw_slot));
@@ -531,6 +561,20 @@ pub const GroupCache = struct {
         }
         const bindings = scratch.bindings.items[bindings_start..];
 
+        if (!workspace) {
+            if (protected_hits > 0) {
+                self.prob_evict_streak = 0;
+            } else if (misses > 0 and protectedCap(self.slot_to_expert.len) > 0) {
+                const prob_cap: usize = self.slot_to_expert.len - protectedCap(self.slot_to_expert.len);
+                self.prob_evict_streak = self.prob_evict_streak +| @as(u16, @intCast(@min(misses, std.math.maxInt(u16))));
+                if (self.prob_evict_streak >= prob_cap) {
+                    // Miss-pressure decay: sustained decode misses with zero protected hits indicate a
+                    // working-set phase shift, so gradually demote stale protected slots to probationary.
+                    _ = self.demoteOneProtected(last);
+                    self.prob_evict_streak = 0;
+                }
+            }
+        }
         if (misses > 0) self.demoteExcessProtected(last);
         var admission_cap = self.slot_to_expert.len - hits;
         if (workspace and protectedCap(self.slot_to_expert.len) > 0) {
@@ -764,6 +808,7 @@ pub const CacheSnapshot = struct {
     prefetch_seq: []u64,
     tick: u64,
     next_prefetch_seq: u64,
+    prob_evict_streak: u16,
 
     pub fn take(allocator: std.mem.Allocator, cache: *const GroupCache) !CacheSnapshot {
         const expert_to_slot = try allocator.dupe(i32, cache.expert_to_slot);
@@ -783,6 +828,7 @@ pub const CacheSnapshot = struct {
             .prefetch_seq = prefetch_seq,
             .tick = cache.tick,
             .next_prefetch_seq = cache.next_prefetch_seq,
+            .prob_evict_streak = cache.prob_evict_streak,
         };
     }
 
@@ -794,6 +840,7 @@ pub const CacheSnapshot = struct {
         @memcpy(cache.prefetch_seq, self.prefetch_seq);
         cache.tick = self.tick;
         cache.next_prefetch_seq = self.next_prefetch_seq;
+        cache.prob_evict_streak = self.prob_evict_streak;
     }
 
     pub fn deinit(self: *CacheSnapshot, allocator: std.mem.Allocator) void {
@@ -811,7 +858,7 @@ pub const AgedSlot = struct { slot: u16, age: u64 };
 /// What puts a cache back as it was before a `resolve`. Experts that all sit ready only touch their slots' ages and
 /// the tick, which a log of those ages undoes; a miss can move any slot and takes a full copy.
 pub const CacheUndo = union(enum) {
-    touched: struct { tick: u64, first: usize, end: usize },
+    touched: struct { tick: u64, prob_evict_streak: u16, first: usize, end: usize },
     full: CacheSnapshot,
 
     /// The log is the caller's, kept across routes; `experts` are the group-local ids about to be resolved.
@@ -822,7 +869,7 @@ pub const CacheUndo = union(enum) {
                 const slot: u16 = @intCast(cache.expert_to_slot[expert]);
                 try aged.append(allocator, .{ .slot = slot, .age = cache.ages[slot] });
             }
-            return .{ .touched = .{ .tick = cache.tick, .first = first, .end = aged.items.len } };
+            return .{ .touched = .{ .tick = cache.tick, .prob_evict_streak = cache.prob_evict_streak, .first = first, .end = aged.items.len } };
         }
         return .{ .full = try CacheSnapshot.take(allocator, cache) };
     }
@@ -841,6 +888,7 @@ pub const CacheUndo = union(enum) {
             .touched => |t| {
                 for (aged[t.first..t.end]) |entry| cache.ages[entry.slot] = entry.age;
                 cache.tick = t.tick;
+                cache.prob_evict_streak = t.prob_evict_streak;
             },
             .full => |*snapshot| snapshot.restore(cache),
         }
@@ -2448,15 +2496,16 @@ test "GroupCache SLRU: 200-expert cold burst does not evict protected hot decode
     const E: u16 = 384;
     const cap: u16 = 32;
     const prot_cap = GroupCache.protectedCap(cap);
-    try t.expectEqual(@as(usize, 24), prot_cap);
+    try t.expectEqual(@as(usize, 20), prot_cap);
+    try t.expectEqual(@as(usize, 9), GroupCache.protectedCap(18));
 
     var cache = try GroupCache.init(t.allocator, cap, E);
     defer cache.deinit();
     var scratch: RouteScratch = .{};
     defer scratch.deinit(t.allocator);
 
-    // 1. Seed 24 hot decode experts (0..23) and promote all 24 into protected via a 2nd demand hit.
-    var hot: [24]u16 = undefined;
+    // 1. Seed 20 hot decode experts (0..19) and promote all 20 into protected via a 2nd demand hit.
+    var hot: [20]u16 = undefined;
     for (&hot, 0..) |*e, i| e.* = @intCast(i);
     for (0..2) |_| {
         try scratch.begin(t.allocator, hot.len, E);
@@ -2470,34 +2519,19 @@ test "GroupCache SLRU: 200-expert cold burst does not evict protected hot decode
     }
     try assertConservation(&cache);
 
-    // 2. Single 200-expert cold prefill workspace burst (experts 100..299): MUST NOT evict any of the 24 protected hot experts.
+    // 2. Two consecutive 200-expert cold prefill workspace bursts (experts 100..299):
+    //    MUST NOT promote burst experts into protected or evict any of the 20 protected hot experts.
     var burst: [200]u16 = undefined;
     for (&burst, 0..) |*e, i| e.* = @intCast(100 + i);
-    try scratch.begin(t.allocator, burst.len, E);
-    const rb = try cache.resolveInto(&scratch, &burst, false);
-    try t.expect(rb.workspace);
-    try t.expectEqual(@as(usize, 0), rb.hits);
-    try t.expectEqual(@as(usize, 200 - (cap - prot_cap)), rb.declined);
-    for (rb.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
-    scratch.end();
-    try assertConservation(&cache);
-    for (hot) |e| {
-        const raw = cache.expert_to_slot[e];
-        try t.expect(raw >= 0);
-        try t.expect(cache.ready[@intCast(raw)]);
-        try t.expect(cache.isProtected(@intCast(raw)));
-    }
-
-    // 3. 200 sequential cold decode misses (50 steps x 4 distinct cold experts 180..379, !workspace):
-    //    none were admitted in step 2 (only 100..107 entered probationary), so STILL zero evictions of 0..23.
-    for (0..50) |step| {
-        const base: u16 = @intCast(180 + step * 4);
-        const picks = [_]u16{ base, base + 1, base + 2, base + 3 };
-        try scratch.begin(t.allocator, picks.len, E);
-        const r = try cache.resolveInto(&scratch, &picks, false);
-        try t.expect(!r.workspace);
-        try t.expectEqual(@as(usize, 0), r.declined);
-        for (r.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
+    for (0..2) |chunk_idx| {
+        try scratch.begin(t.allocator, burst.len, E);
+        const rb = try cache.resolveInto(&scratch, &burst, false);
+        try t.expect(rb.workspace);
+        if (chunk_idx == 0) {
+            try t.expectEqual(@as(usize, 0), rb.hits);
+            try t.expectEqual(@as(usize, 200 - (cap - prot_cap)), rb.declined);
+        }
+        for (rb.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
         scratch.end();
         try assertConservation(&cache);
     }
@@ -2508,14 +2542,14 @@ test "GroupCache SLRU: 200-expert cold burst does not evict protected hot decode
         try t.expect(cache.isProtected(@intCast(raw)));
     }
 
-    // 4. Speculative prefetch also avoids evicting protected hot experts while probationary slots exist.
+    // 3. Speculative prefetch also avoids evicting protected hot experts while probationary slots exist.
     var pf = try cache.resolvePrefetch(t.allocator, &.{ 350, 351, 352, 353 });
     defer pf.deinit(t.allocator);
     for (pf.bindings) |b| if (!b.hit) if (b.slot) |sl| cache.markReady(sl);
     try assertConservation(&cache);
     for (hot) |e| try t.expect(cache.expert_to_slot[e] >= 0);
 
-    // 5. Genuine working-set shift: repeated hits on new experts (50..57) promote them to protected and demote oldest old hot experts.
+    // 4. Genuine working-set shift: repeated hits on new experts (50..57) promote them to protected and demote oldest old hot experts.
     const new_hot = [_]u16{ 50, 51, 52, 53, 54, 55, 56, 57 };
     for (0..3) |_| {
         try scratch.begin(t.allocator, new_hot.len, E);
@@ -2537,6 +2571,46 @@ test "GroupCache SLRU: 200-expert cold burst does not evict protected hot decode
     try assertConservation(&cache);
 }
 
+test "GroupCache SLRU: 18-slot pool converges cleanly on decode topic shift via miss-pressure decay" {
+    const t = std.testing;
+    const E: u16 = 128;
+    const cap: u16 = 18;
+    const prot_cap = GroupCache.protectedCap(cap);
+    try t.expectEqual(@as(usize, 9), prot_cap);
+
+    var cache = try GroupCache.init(t.allocator, cap, E);
+    defer cache.deinit();
+    var scratch: RouteScratch = .{};
+    defer scratch.deinit(t.allocator);
+
+    // Seed 9 old-topic protected experts (0..8).
+    const old_topic = [_]u16{ 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+    for (0..2) |_| {
+        try scratch.begin(t.allocator, old_topic.len, E);
+        const r = try cache.resolveInto(&scratch, &old_topic, false);
+        for (r.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
+        scratch.end();
+    }
+    for (old_topic) |e| try t.expect(cache.isProtected(@intCast(cache.expert_to_slot[e])));
+
+    // New decode topic cycles across 12 distinct experts (20..31 > 9 probationary slots) in 3-expert steps.
+    // Miss-pressure decay must gradually demote stale old-topic protected experts so the new topic lands in cache.
+    for (0..12) |step| {
+        const base: u16 = 20 + @as(u16, @intCast((step * 3) % 12));
+        const picks = [_]u16{ base, base + 1, base + 2 };
+        try scratch.begin(t.allocator, picks.len, E);
+        const r = try cache.resolveInto(&scratch, &picks, false);
+        for (r.bindings) |b| if (!b.hit) cache.markReady(b.slot.?);
+        scratch.end();
+        try assertConservation(&cache);
+    }
+    var new_resident: usize = 0;
+    for (20..32) |e| {
+        if (cache.expert_to_slot[e] >= 0) new_resident += 1;
+    }
+    try t.expect(new_resident >= 10);
+}
+
 test "GroupCache SLRU: CacheUndo restores identical slot, age, protected bit, and prefetch state across hit promotions and miss demotions" {
     const t = std.testing;
     const cap: u16 = 8;
@@ -2549,13 +2623,13 @@ test "GroupCache SLRU: CacheUndo restores identical slot, age, protected bit, an
     defer aged.deinit(t.allocator);
     try aged.ensureTotalCapacity(t.allocator, 32);
 
-    // Fill all 8 slots (probationary), then promote 0..5 to protected.
+    // Fill all 8 slots (probationary), then promote 0..3 to protected (`protectedCap(8) == 4`).
     try scratch.begin(t.allocator, 8, E);
     const r0 = try cache.resolveInto(&scratch, &.{ 0, 1, 2, 3, 4, 5, 6, 7 }, false);
     for (r0.bindings) |b| cache.markReady(b.slot.?);
     scratch.end();
-    try scratch.begin(t.allocator, 6, E);
-    const r1 = try cache.resolveInto(&scratch, &.{ 0, 1, 2, 3, 4, 5 }, false);
+    try scratch.begin(t.allocator, 4, E);
+    const r1 = try cache.resolveInto(&scratch, &.{ 0, 1, 2, 3 }, false);
     _ = r1;
     scratch.end();
 

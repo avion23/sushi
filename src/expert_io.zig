@@ -1021,6 +1021,13 @@ pub const PinnedScaleSlab = struct {
     pin_state: wired_pin.PinState = .none,
 
     pub fn init(total_bytes: usize) !PinnedScaleSlab {
+        return initMapped(total_bytes, true);
+    }
+
+    /// Maps a single contiguous page-aligned anonymous slab for host-resident `KeptScales`.
+    /// When `pin_memory` is false, advises `MADV_WILLNEED` without consuming `mlock` (`vm.user_wire_limit`)
+    /// quota (host-only scale copies never drop under IOGPU residency pressure).
+    pub fn initMapped(total_bytes: usize, pin_memory: bool) !PinnedScaleSlab {
         if (total_bytes == 0) return .{};
         const mapped_u64 = try checkedPageRoundUp(total_bytes);
         const mapped_len = std.math.cast(usize, mapped_u64) orelse return error.Overflow;
@@ -1032,7 +1039,12 @@ pub const PinnedScaleSlab = struct {
             -1,
             0,
         );
-        const pin_state = wired_pin.pin(mapped.ptr, mapped.len);
+        const pin_state: wired_pin.PinState = if (pin_memory)
+            wired_pin.pin(mapped.ptr, mapped.len)
+        else blk: {
+            std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.WILLNEED) catch {};
+            break :blk .none;
+        };
         return .{
             .bytes = @alignCast(mapped),
             .used = 0,
