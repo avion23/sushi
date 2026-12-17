@@ -9,6 +9,7 @@ const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const kernels = @import("dsv41_kernels.zig");
+const sparse = @import("../sparse_select.zig");
 const mla_joined = @import("dsv41_mla_joined.zig");
 const exl3 = @import("sushi_exl3");
 const store_mod = @import("dsv41_store.zig");
@@ -429,18 +430,32 @@ const Running = struct {
 
     /// The running set with the top-`k` of `scores` (columns are ids `base` on) folded in, as handles outliving `ts`.
     /// The running ids all precede the tile's and both lists ascend, so a tie on the merged row goes to the lower id
-    /// as on the whole row.
-    fn folded(self: *const Running, ts: *Scope, scores: A, base: usize, k: usize) !Running {
-        const local = try kernels.topkIndices(ts, scores, @min(k, dim(scores, 1)));
-        var ids = try ts.add(local, try ts.i(ci(base)));
-        var vals = try ts.takeAlong(scores, local, -1);
-        if (self.ids.ctx != null) {
-            ids = try ts.concat(&.{ self.ids, ids }, -1);
-            vals = try ts.concat(&.{ self.vals, vals }, -1);
-            const keep = try kernels.topkIndices(ts, vals, @min(k, dim(vals, 1)));
-            ids = try ts.takeAlong(ids, keep, -1);
-            vals = try ts.takeAlong(vals, keep, -1);
+    /// as on the whole row. When `keep_vals` is false, the final `vals` handle is omitted (last tile of `picks`).
+    fn folded(self: *const Running, ts: *Scope, scores: A, base: usize, k: usize, keep_vals: bool) !Running {
+        if (!mlx.engine.isStream(ts.s) and mlx.streamIsGpu(ts.s)) {
+            const prev_ids: ?A = if (self.ids.ctx != null) self.ids else null;
+            const prev_vals: ?A = if (self.vals.ctx != null) self.vals else null;
+            const f = try sparse.topkFold(ts.s, try ts.astype(scores, .float32), prev_ids, prev_vals, base, k);
+            if (!keep_vals) {
+                _ = mlx.mlx_array_free(f.vals);
+                return .{ .ids = f.ids, .vals = none };
+            }
+            return .{ .ids = f.ids, .vals = f.vals };
         }
+        const local = try kernels.topkIndices(ts, scores, @min(k, dim(scores, 1)));
+        var ids = if (base == 0) local else try ts.add(local, try ts.i(ci(base)));
+        if (self.ids.ctx == null) {
+            if (!keep_vals) return .{ .ids = ts.out(ids), .vals = none };
+            const vals = try ts.takeAlong(scores, local, -1);
+            return .{ .ids = ts.out(ids), .vals = ts.out(vals) };
+        }
+        var vals = try ts.takeAlong(scores, local, -1);
+        ids = try ts.concat(&.{ self.ids, ids }, -1);
+        vals = try ts.concat(&.{ self.vals, vals }, -1);
+        const keep = try kernels.topkIndices(ts, vals, @min(k, dim(vals, 1)));
+        ids = try ts.takeAlong(ids, keep, -1);
+        if (!keep_vals) return .{ .ids = ts.out(ids), .vals = none };
+        vals = try ts.takeAlong(vals, keep, -1);
         return .{ .ids = ts.out(ids), .vals = ts.out(vals) };
     }
 };
@@ -464,6 +479,7 @@ fn indexStreamMode(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale:
     var t0: usize = 0;
     while (t0 < nb) : (t0 += tile) {
         const t1 = @min(nb, t0 + tile);
+        const is_last = t1 >= nb;
         var ts = sc.child();
         defer ts.deinit();
         var scores = if (wide_nax)
@@ -473,23 +489,43 @@ fn indexStreamMode(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale:
         var next_blocks = Running{};
         errdefer next_blocks.free();
         if (kb > 0) {
-            var piece = try blockMax(&ts, scores, bs);
-            const last = try ts.op1(mlx.mlx_floor, try ts.div(try ts.astype(try ts.sub(lens, try ts.i(1)), .float32), try ts.f(@floatFromInt(bs))));
-            const bidx = try ts.astype(try ts.reshape(try ts.arange(t0 / bs, t0 / bs + dim(piece, 1)), &.{ 1, ci(dim(piece, 1)) }), .float32);
-            piece = try ts.where(try ts.op2(mlx.mlx_equal, bidx, last), try ts.f(std.math.inf(f32)), piece);
-            next_blocks = try blocks.folded(&ts, piece, t0 / bs, kb);
+            const piece = if (mlx.streamIsGpu(ts.s)) blk: {
+                const lens_tile = if (t0 == 0) lens else try ts.sub(lens, try ts.i(ci(t0)));
+                break :blk try kernels.blockMaxPin(&ts, scores, lens_tile, bs);
+            } else blk: {
+                var p = try blockMax(&ts, scores, bs);
+                const last = try ts.op1(mlx.mlx_floor, try ts.div(try ts.astype(try ts.sub(lens, try ts.i(1)), .float32), try ts.f(@floatFromInt(bs))));
+                const bidx = try ts.astype(try ts.reshape(try ts.arange(t0 / bs, t0 / bs + dim(p, 1)), &.{ 1, ci(dim(p, 1)) }), .float32);
+                p = try ts.where(try ts.op2(mlx.mlx_equal, bidx, last), try ts.f(std.math.inf(f32)), p);
+                break :blk p;
+            };
+            next_blocks = try blocks.folded(&ts, piece, t0 / bs, kb, true);
         }
         if (mask.ctx != null) {
             var o = mlx.mlx_array_new();
             const rep = try ts.res(mlx.mlx_repeat_axis(&o, try ts.slice(mask, -1, t0 / bs, (t1 + bs - 1) / bs), ci(bs), -1, ts.s), &o);
             scores = try ts.where(try ts.slice(rep, -1, 0, t1 - t0), scores, try ts.f(-std.math.inf(f32)));
         }
-        var next = try picks.folded(&ts, scores, t0, k);
+        var next = try picks.folded(&ts, scores, t0, k, !is_last);
         errdefer next.free();
-        const done = [_]A{ next.ids, next.vals, next_blocks.ids, next_blocks.vals };
-        const ev = if (kb > 0) &done else done[0..2];
+        var done: [4]A = undefined;
+        var n_done: usize = 0;
+        done[n_done] = next.ids;
+        n_done += 1;
+        if (next.vals.ctx != null) {
+            done[n_done] = next.vals;
+            n_done += 1;
+        }
+        if (kb > 0) {
+            done[n_done] = next_blocks.ids;
+            n_done += 1;
+            if (next_blocks.vals.ctx != null) {
+                done[n_done] = next_blocks.vals;
+                n_done += 1;
+            }
+        }
         // On Cooler, submitting the pass frees the tile's pool buffers for the next tile without draining the GPU.
-        if (mlx.engine.isStream(sc.s)) try w_mod.submitAll(ev) else try evalAll(ev);
+        if (mlx.engine.isStream(sc.s)) try w_mod.submitAll(done[0..n_done]) else try evalAll(done[0..n_done]);
         picks.free();
         picks = next;
         if (kb > 0) {
@@ -549,10 +585,17 @@ fn indexStreamWindowed(
             const cols = try ts.reshape(try ts.arange(t0, t1), &.{ 1, ci(t1 - t0) });
             scores = try ts.where(try ts.ge(cols, row_lo_local), scores, try ts.f(-std.math.inf(f32)));
         }
-        var next = try picks.folded(&ts, scores, t0, k);
+        var next = try picks.folded(&ts, scores, t0, k, t1 < tail_nb);
         errdefer next.free();
-        const done = [_]A{ next.ids, next.vals };
-        if (mlx.engine.isStream(sc.s)) try w_mod.submitAll(&done) else try evalAll(&done);
+        var done: [2]A = undefined;
+        var n_done: usize = 0;
+        done[n_done] = next.ids;
+        n_done += 1;
+        if (next.vals.ctx != null) {
+            done[n_done] = next.vals;
+            n_done += 1;
+        }
+        if (mlx.engine.isStream(sc.s)) try w_mod.submitAll(done[0..n_done]) else try evalAll(done[0..n_done]);
         picks.free();
         picks = next;
     }
@@ -565,7 +608,7 @@ fn indexStreamWindowed(
 /// scored against the latest index-key owner's keys. The candidate source also publishes its pinned
 /// blocks in `cand`; later index sources score only inside them.
 /// `keys_end`: the position the scanned keys end at, `p0 + Ls` but for a row shard, which scores its span's keys.
-fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usize, keys_end: usize, cand: *A, sh: *Shared, pre: ?PreIdx) !A {
+fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usize, keys_end: usize, cand: *A, sh: *Shared, pre: ?PreIdx, hoisted_idx_k: A) !A {
     const c = ctx.cfg;
     const Ls = dim(if (pre) |p| p.q else x, 0);
     const r: usize = ctx.ratio(li);
@@ -653,6 +696,11 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
     // The scan's top-k launch gives the picks already masked to each query's groups.
     var below = none;
     const wide_nax = indexWideNaxOn(sc, ctx, rows, Ls, q);
+    const gather_fits = blk: {
+        const pk = rows.pack orelse break :blk false;
+        break :blk ctx.fusedOn(sc) and bs > 0 and ih > 0 and ih <= 32 and ihd >= 4 and ihd <= 128 and ihd % 4 == 0 and
+            pk.group >= 2 and pk.group % 2 == 0 and ihd % pk.group == 0;
+    };
     if (masked and mlx.mlx_array_dtype(cand.*) == .int32 and rows.pack != null) {
         const pk = rows.pack.?;
         const keys = try sc.slice(rows.buf.array, 0, 0, nb);
@@ -668,7 +716,7 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
         _ = index_streams.fetchAdd(1, .monotonic);
         const kb = if (is_source and (nb + bs - 1) / bs > c.cand_blocks) c.cand_blocks else 0;
         const ids_only = kb > 0 and rows.pack != null and ctx.trace == null and (c.cand_blocks -| 1) * bs >= c.index_topk and
-            ((wide_nax and nb > (3 * kb * bs) / 2) or (nb > 2 * kb * bs and indexNaxOn(ctx, rows.pack.?, q, nb, true)));
+            ((wide_nax and nb > (3 * kb * bs) / 2) or (nb > 2 * kb * bs and indexNaxOn(ctx, rows.pack.?, q, nb, true)) or (gather_fits and nb > (5 * kb * bs) / 2));
         const got = try indexStreamMode(sc, rows, nb, q, wts, wscale, p0, r, kk, ctx.index_stream_tile, if (masked) cand.* else none, bs, kb, lens, ids_only, wide_nax);
         if (is_source) {
             if (cand.ctx != null) _ = mlx.mlx_array_free(cand.*);
@@ -687,13 +735,16 @@ fn indexer(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, qr: A, p0: usi
                 try kernels.indexScoresPacked(sc, q, keys, key_scales, wts, wscale, p0, r, pk.mode, pk.group);
         } else if (wide_nax)
             try kernels.indexScoresWideNax(sc, q, try sc.slice(rows.buf.array, 0, 0, nb), try sc.slice(rows.sbuf.array, 0, 0, nb), wts, wscale, p0, r, 0)
-        else
-            try indexScores(sc, ctx.fused, q, try rows.rows(sc, nb), wts, wscale, p0, r);
+        else blk: {
+            const keys = if (hoisted_idx_k.ctx != null) try sc.slice(hoisted_idx_k, 0, 0, nb) else try rows.rows(sc, nb);
+            break :blk try indexScores(sc, ctx.fused, q, keys, wts, wscale, p0, r);
+        };
         if (is_source) {
             // A decode block's later layers score only the picked blocks' keys, so they get the ids; the picks are the
             // masked whole scan's while the blocks hold more reachable keys than a query keeps. Wide prefill also emits
-            // ids when `nb` exceeds 1.5x the candidate window so later layers score only candidate blocks via wide gather.
-            const emit_ids = (packed_scan or (wide_nax and nb > (3 * c.cand_blocks * bs) / 2)) and ctx.trace == null and (c.cand_blocks -| 1) * bs >= c.index_topk;
+            // ids when `nb` exceeds the gather crossover (1.5x on NAX, 2.5x on non-NAX scalar gather) so later layers
+            // score only candidate blocks directly from packed FP4 without unpacking or streaming.
+            const emit_ids = (packed_scan or (wide_nax and nb > (3 * c.cand_blocks * bs) / 2) or (gather_fits and nb > (5 * c.cand_blocks * bs) / 2)) and ctx.trace == null and (c.cand_blocks -| 1) * bs >= c.index_topk;
             const picks = if (emit_ids)
                 (if (ctx.fused and mlx.streamIsGpu(sc.s) and (p0 + 1) / r >= c.cand_blocks * bs)
                     try candidateBlockIdsKnownReach(sc, ctx.fused, scores, lens, bs, c.cand_blocks)
@@ -793,7 +844,7 @@ pub const Picks = struct {
     comp_rows: A = none,
     topk: A = none,
     store: ?*const Rows = null,
-    comp_n: usize = 0,
+    comp_n: ?usize = null,
     ratio: usize = 0,
 
     pub fn any(self: Picks) bool {
@@ -815,14 +866,14 @@ pub fn canCacheUnpacked(pf_opt: ?*const store_mod.PassFixed, c: *const Config, s
 /// when it owns one (unless `sp_picked`), else applies the loop-window filter to picks handed down from
 /// above. The top-k half of `compressedPicks`, factored out so the offload wide-prefill sub-tiling can
 /// make a span's picks once and then unpack them in sub-span slices.
-fn ensureSpanTopk(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0: usize, a: usize, b: usize, sh: *Shared, si: usize, pre_idx: ?PreIdx, sp_picked: bool) !void {
+fn ensureSpanTopk(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0: usize, a: usize, b: usize, sh: *Shared, si: usize, pre_idx: ?PreIdx, sp_picked: bool, hoisted_idx_k: A) !void {
     const ly = &ctx.layers[li];
     const r = ly.ratio;
     const clen = (p0 + b) / r;
     if (ly.idx != null and clen > 0 and !sp_picked) {
         const x_span = if (pre_idx != null) none else if (a == 0 and b == dim(h, 0)) h else try sc.slice(h, 0, a, b);
         const qr_span = if (pre_idx != null) none else if (a == 0 and b == dim(qr, 0)) qr else try sc.slice(qr, 0, a, b);
-        const sp = try indexer(sc, ctx, st, li, x_span, qr_span, p0 + a, p0 + b, &sh.cand[si], sh, pre_idx);
+        const sp = try indexer(sc, ctx, st, li, x_span, qr_span, p0 + a, p0 + b, &sh.cand[si], sh, pre_idx, hoisted_idx_k);
         try setTopk(sc, ctx, sh, si, sp, ly.ratio, b - a);
     } else if (sh.loop_window > 0 and !(si < sh.topk_windowed.len and sh.topk_windowed[si]) and clen > 0 and sh.topk[si].ctx != null) {
         // Non-indexer core layer inheriting `topk` from a pre-core layer on `q >= 1`: drop picks older than
@@ -853,6 +904,10 @@ fn ensureSpanTopk(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, 
 /// when this layer owns one, else the one a layer above handed down (`sh`). `raw`: a packed store is handed over
 /// as it is, for the kernel that decodes the picks itself. `sp_picked`: `spIndexSpans` already made this layer's picks.
 pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0: usize, a: usize, b: usize, sh: *Shared, si: usize, raw: bool, pre_idx: ?PreIdx, sp_picked: bool) !Picks {
+    return compressedPicksWith(sc, ctx, st, li, h, qr, p0, a, b, sh, si, raw, pre_idx, sp_picked, none);
+}
+
+fn compressedPicksWith(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0: usize, a: usize, b: usize, sh: *Shared, si: usize, raw: bool, pre_idx: ?PreIdx, sp_picked: bool, hoisted_idx_k: A) !Picks {
     const c = ctx.cfg;
     const ly = &ctx.layers[li];
     const r = ly.ratio;
@@ -861,7 +916,7 @@ pub fn compressedPicks(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr
     // all retained tokens already live in the SWA ring, so skip both the indexer and compressed KV.
     if (sh.loop_window > 0 and sh.loop_window <= c.window) return .{};
     const clen = (p0 + b) / r;
-    try ensureSpanTopk(sc, ctx, st, li, h, qr, p0, a, b, sh, si, pre_idx, sp_picked);
+    try ensureSpanTopk(sc, ctx, st, li, h, qr, p0, a, b, sh, si, pre_idx, sp_picked, hoisted_idx_k);
     if (clen == 0 or sh.topk[si].ctx == null) return .{};
     const src = c.latest(li, Config.isKvSource);
     const comp = &st.layers[src].comp.?;
@@ -1017,7 +1072,7 @@ fn spIndexSpans(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, p0
                 _ = mlx.mlx_array_free(cand);
                 cand = none;
             };
-            const pick = try indexer(&ssc, ctx, st, li, try ssc.slice(h, 0, r0, r0 + n), try ssc.slice(qr, 0, r0, r0 + n), p0 + r0, p0 + b, &cand, sh, null);
+            const pick = try indexer(&ssc, ctx, st, li, try ssc.slice(h, 0, r0, r0 + n), try ssc.slice(qr, 0, r0, r0 + n), p0 + r0, p0 + b, &cand, sh, null, none);
             if (is_source) {
                 cands[j] = cand;
                 cand = none;
@@ -1183,120 +1238,123 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
         if (full_span) {
             const epilogue: ?kernels.Epilogue = if (fold) .{ .freqs = rope, .rd = rd, .pos0 = p0, .qat = ctx.qat_on, .og = c.o_groups } else null;
             heads[0] = try fullSpanHeads(sc, ctx, st, li, h, qr, q, kv, p0, span, sh, sp_picked, hoisted_comp, scale, epilogue);
-        } else for (0..n_spans) |si| {
-            // A span's intermediates (the gathered rows above all) are released once its heads are made, not held
-            // to the layer's end.
-            var ssc = sc.child();
-            defer ssc.deinit();
-            const a = si * span;
-            const b = @min(L, a + span);
-            const Ls = b - a;
-            const lo = windowLo(p0 + a, window, sh.floor);
-            const wk = p0 + b - lo;
-            const keys_w = try windowKeys(&ssc, ls, kv, lo, p0, b);
-            // With SSD KV offload a wide span is unpacked in runtime-sized sub-tiles (the offload
-            // window can't hold a whole wide span's picks); at or under the sub-span the span goes
-            // through `compressedPicks` with `raw_wide = false` so it unpacks via the runtime.
-            const skip_comp = sh.loop_window > 0 and sh.loop_window <= c.window;
-            const span_src = if (ly.ratio > 0 and !skip_comp) c.latest(li, Config.isKvSource) else null;
-            const span_comp: ?*const Rows = if (span_src) |src| if (st.layers[src].comp) |*comp| comp else null else null;
-            const off_rt = if (span_comp != null and span_comp.?.pack != null) st.offload_rt else null;
-            const clen: usize = if (ly.ratio > 0) (p0 + b) / ly.ratio else 0;
-            const sub_span: usize = if (off_rt) |rt| rt.maxPrefillSubSpan(c.index_topk, clen) else 0;
-            if (off_rt != null and Ls > sub_span) {
-                const rt = off_rt.?;
-                const src = span_src.?;
-                const comp = span_comp.?;
-                const pk = comp.pack.?;
-                // The span's picks are made once over [a, b), then sliced per sub-tile below.
-                try ensureSpanTopk(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, null, sp_picked);
-                const ord = dsv41_offload.kvSourceOrdinal(c, src) orelse return error.Dsv41OffloadInvalidLayer;
-                const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
-                const ratio = sh.topk_ratio[si];
-                var local_heads: [16]A = undefined;
-                const sub_heads = try scratch(A, sc.a, &local_heads, if (write_grouped) 0 else (Ls + sub_span - 1) / sub_span);
-                defer if (sub_heads.len > local_heads.len) sc.a.free(sub_heads);
-                var sa = a;
-                while (sa < b) {
-                    const sb = @min(b, sa + sub_span);
-                    const sLs = sb - sa;
-                    var sub_sc = ssc.child();
-                    defer sub_sc.deinit();
-                    var sub_picks: Picks = .{ .ratio = ratio };
-                    if (clen > 0 and sh.topk[si].ctx != null) {
-                        const topk_sub = try sub_sc.astype(try sub_sc.slice(sh.topk[si], 0, sa - a, sb - a), .int32);
-                        const u = try rt.unpackPicks(&sub_sc, slot, ord, topk_sub, clen, pk.mode, pk.group, comp.dtype, true);
-                        sub_picks = .{ .topk = u.ids, .comp_rows = u.rows, .ratio = ratio };
+        } else {
+            const hoisted_idx_k: A = try tryHoistFp4IdxK(&hoist_sc, ctx, st, li, ly, sh, p0, L, n_spans, span, sp_picked);
+            for (0..n_spans) |si| {
+                // A span's intermediates (the gathered rows above all) are released once its heads are made, not held
+                // to the layer's end.
+                var ssc = sc.child();
+                defer ssc.deinit();
+                const a = si * span;
+                const b = @min(L, a + span);
+                const Ls = b - a;
+                const lo = windowLo(p0 + a, window, sh.floor);
+                const wk = p0 + b - lo;
+                const keys_w = try windowKeys(&ssc, ls, kv, lo, p0, b);
+                // With SSD KV offload a wide span is unpacked in runtime-sized sub-tiles (the offload
+                // window can't hold a whole wide span's picks); at or under the sub-span the span goes
+                // through `compressedPicks` with `raw_wide = false` so it unpacks via the runtime.
+                const skip_comp = sh.loop_window > 0 and sh.loop_window <= c.window;
+                const span_src = if (ly.ratio > 0 and !skip_comp) c.latest(li, Config.isKvSource) else null;
+                const span_comp: ?*const Rows = if (span_src) |src| if (st.layers[src].comp) |*comp| comp else null else null;
+                const off_rt = if (span_comp != null and span_comp.?.pack != null) st.offload_rt else null;
+                const clen: usize = if (ly.ratio > 0) (p0 + b) / ly.ratio else 0;
+                const sub_span: usize = if (off_rt) |rt| rt.maxPrefillSubSpan(c.index_topk, clen) else 0;
+                if (off_rt != null and Ls > sub_span) {
+                    const rt = off_rt.?;
+                    const src = span_src.?;
+                    const comp = span_comp.?;
+                    const pk = comp.pack.?;
+                    // The span's picks are made once over [a, b), then sliced per sub-tile below.
+                    try ensureSpanTopk(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, null, sp_picked, hoisted_idx_k);
+                    const ord = dsv41_offload.kvSourceOrdinal(c, src) orelse return error.Dsv41OffloadInvalidLayer;
+                    const slot: u8 = if (plan_api.session.mode == .dry or core.dryOn()) 0 else (try st.ensureOffloadSlot()) orelse return error.Dsv41OffloadNoSlot;
+                    const ratio = sh.topk_ratio[si];
+                    var local_heads: [16]A = undefined;
+                    const sub_heads = try scratch(A, sc.a, &local_heads, if (write_grouped) 0 else (Ls + sub_span - 1) / sub_span);
+                    defer if (sub_heads.len > local_heads.len) sc.a.free(sub_heads);
+                    var sa = a;
+                    while (sa < b) {
+                        const sb = @min(b, sa + sub_span);
+                        const sLs = sb - sa;
+                        var sub_sc = ssc.child();
+                        defer sub_sc.deinit();
+                        var sub_picks: Picks = .{ .ratio = ratio };
+                        if (clen > 0 and sh.topk[si].ctx != null) {
+                            const topk_sub = try sub_sc.astype(try sub_sc.slice(sh.topk[si], 0, sa - a, sb - a), .int32);
+                            const u = try rt.unpackPicks(&sub_sc, slot, ord, topk_sub, clen, pk.mode, pk.group, comp.dtype, true);
+                            sub_picks = .{ .topk = u.ids, .comp_rows = u.rows, .ratio = ratio };
+                        }
+                        if (pf) |p| try p.mark(.indexer, &.{ keys_w, sub_picks.comp_rows, sub_picks.topk });
+                        const sK = if (sub_picks.any()) dim(sub_picks.topk, 1) else 0;
+                        const sub_epi: ?kernels.Epilogue = if (fold) .{
+                            .freqs = rope,
+                            .rd = rd,
+                            .pos0 = p0 + sa,
+                            .qat = ctx.qat_on,
+                            .og = c.o_groups,
+                            .span = if (write_grouped) .{ .into = if (si == 0 and sa == a) none else heads[0], .first = sa, .rows = L } else null,
+                        } else null;
+                        const sub_head = if (one_pass)
+                            try fusedHeads(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks, scale, ctx.act, sub_epi, ctx.attn_nax and kernels.attnNaxFits(H, hd))
+                        else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + sK <= kernels.attn_softmax_max_cols)
+                            try kernels.attnWide(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act)
+                        else blk: {
+                            // Only this fallback reads the band: the fused and wide arms build it in the kernel.
+                            const band = try windowBand(&sub_sc, wk, sLs, p0 + sa - lo, window);
+                            break :blk try attnCore(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, band, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act);
+                        };
+                        if (write_grouped) {
+                            if (si == 0 and sa == a) heads[0] = try sc.share(sub_head);
+                        } else {
+                            sub_heads[(sa - a) / sub_span] = try ssc.share(sub_head);
+                        }
+                        if (L > NARROW_ROWS) try w_mod.submit(sub_head);
+                        if (pf) |p| try p.mark(.core, &.{sub_head});
+                        if (ctx.trace) |t| if (si == 0 and sa == a) {
+                            try t.put("sa_q_{d}", .{li}, try sub_sc.slice(q, 0, sa, sb));
+                            try t.put("sa_kv_{d}", .{li}, keys_w);
+                            try t.put("sa_o_{d}", .{li}, sub_head);
+                        };
+                        sa = sb;
                     }
-                    if (pf) |p| try p.mark(.indexer, &.{ keys_w, sub_picks.comp_rows, sub_picks.topk });
-                    const sK = if (sub_picks.any()) dim(sub_picks.topk, 1) else 0;
-                    const sub_epi: ?kernels.Epilogue = if (fold) .{
-                        .freqs = rope,
-                        .rd = rd,
-                        .pos0 = p0 + sa,
-                        .qat = ctx.qat_on,
-                        .og = c.o_groups,
-                        .span = if (write_grouped) .{ .into = if (si == 0 and sa == a) none else heads[0], .first = sa, .rows = L } else null,
-                    } else null;
-                    const sub_head = if (one_pass)
-                        try fusedHeads(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks, scale, ctx.act, sub_epi, ctx.attn_nax and kernels.attnNaxFits(H, hd))
-                    else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + sK <= kernels.attn_softmax_max_cols)
-                        try kernels.attnWide(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, p0 + sa - lo, window, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act)
-                    else blk: {
-                        // Only this fallback reads the band: the fused and wide arms build it in the kernel.
-                        const band = try windowBand(&sub_sc, wk, sLs, p0 + sa - lo, window);
-                        break :blk try attnCore(&sub_sc, ly.sink, try sub_sc.slice(q, 0, sa, sb), keys_w, band, sub_picks.comp_rows, sub_picks.topk, scale, ctx.act);
-                    };
-                    if (write_grouped) {
-                        if (si == 0 and sa == a) heads[0] = try sc.share(sub_head);
-                    } else {
-                        sub_heads[(sa - a) / sub_span] = try ssc.share(sub_head);
-                    }
-                    if (L > NARROW_ROWS) try w_mod.submit(sub_head);
-                    if (pf) |p| try p.mark(.core, &.{sub_head});
-                    if (ctx.trace) |t| if (si == 0 and sa == a) {
-                        try t.put("sa_q_{d}", .{li}, try sub_sc.slice(q, 0, sa, sb));
-                        try t.put("sa_kv_{d}", .{li}, keys_w);
-                        try t.put("sa_o_{d}", .{li}, sub_head);
-                    };
-                    sa = sb;
+                    if (!write_grouped) heads[si] = try sc.concat(sub_heads, if (fold) 1 else 0);
+                    continue;
                 }
-                if (!write_grouped) heads[si] = try sc.concat(sub_heads, if (fold) 1 else 0);
-                continue;
+                const raw_wide = off_rt == null and one_pass and span_comp != null and span_comp.?.dtype == .bfloat16;
+                var picks = try compressedPicksWith(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, raw_wide, null, sp_picked, hoisted_idx_k);
+                if (hoisted_comp.ctx != null and picks.store != null) {
+                    picks.comp_rows = hoisted_comp;
+                    picks.store = null;
+                }
+                if (pf) |p| try p.mark(.indexer, &.{ keys_w, picks.comp_rows, picks.topk });
+                const K = if (picks.any()) dim(picks.topk, 1) else 0;
+                const epilogue: ?kernels.Epilogue = if (fold) .{
+                    .freqs = rope,
+                    .rd = rd,
+                    .pos0 = p0 + a,
+                    .qat = ctx.qat_on,
+                    .og = c.o_groups,
+                    .span = if (write_grouped) .{ .into = if (si == 0) none else heads[0], .first = a, .rows = L } else null,
+                } else null;
+                const head = if (one_pass)
+                    try fusedHeads(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks, scale, ctx.act, epilogue, ctx.attn_nax and kernels.attnNaxFits(H, hd))
+                else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + K <= kernels.attn_softmax_max_cols)
+                    try kernels.attnWide(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks.comp_rows, picks.topk, scale, ctx.act)
+                else blk: {
+                    // Only this fallback reads the band: the fused and wide arms build it in the kernel.
+                    const band = try windowBand(&ssc, wk, Ls, p0 + a - lo, window);
+                    break :blk try attnCore(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, band, picks.comp_rows, picks.topk, scale, ctx.act);
+                };
+                if (!write_grouped or si == 0) heads[si] = try sc.share(head);
+                if (L > NARROW_ROWS) try w_mod.submit(head);
+                if (pf) |p| try p.mark(.core, &.{head});
+                if (ctx.trace) |t| if (si == 0) {
+                    try t.put("sa_q_{d}", .{li}, try ssc.slice(q, 0, a, b));
+                    try t.put("sa_kv_{d}", .{li}, keys_w);
+                    try t.put("sa_o_{d}", .{li}, head);
+                };
             }
-            const raw_wide = off_rt == null and one_pass and span_comp != null and span_comp.?.dtype == .bfloat16;
-            var picks = try compressedPicks(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, raw_wide, null, sp_picked);
-            if (hoisted_comp.ctx != null and picks.store != null) {
-                picks.comp_rows = hoisted_comp;
-                picks.store = null;
-            }
-            if (pf) |p| try p.mark(.indexer, &.{ keys_w, picks.comp_rows, picks.topk });
-            const K = if (picks.any()) dim(picks.topk, 1) else 0;
-            const epilogue: ?kernels.Epilogue = if (fold) .{
-                .freqs = rope,
-                .rd = rd,
-                .pos0 = p0 + a,
-                .qat = ctx.qat_on,
-                .og = c.o_groups,
-                .span = if (write_grouped) .{ .into = if (si == 0) none else heads[0], .first = a, .rows = L } else null,
-            } else null;
-            const head = if (one_pass)
-                try fusedHeads(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks, scale, ctx.act, epilogue, ctx.attn_nax and kernels.attnNaxFits(H, hd))
-            else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + K <= kernels.attn_softmax_max_cols)
-                try kernels.attnWide(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks.comp_rows, picks.topk, scale, ctx.act)
-            else blk: {
-                // Only this fallback reads the band: the fused and wide arms build it in the kernel.
-                const band = try windowBand(&ssc, wk, Ls, p0 + a - lo, window);
-                break :blk try attnCore(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, band, picks.comp_rows, picks.topk, scale, ctx.act);
-            };
-            if (!write_grouped or si == 0) heads[si] = try sc.share(head);
-            if (L > NARROW_ROWS) try w_mod.submit(head);
-            if (pf) |p| try p.mark(.core, &.{head});
-            if (ctx.trace) |t| if (si == 0) {
-                try t.put("sa_q_{d}", .{li}, try ssc.slice(q, 0, a, b));
-                try t.put("sa_kv_{d}", .{li}, keys_w);
-                try t.put("sa_o_{d}", .{li}, head);
-            };
         }
     }
     try ls.win.write(kv, p0, sc.s);
@@ -1402,15 +1460,21 @@ fn fullSpanHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, q
     var rows_local: [64]usize = undefined;
     const rows = try scratch(usize, sc.a, &rows_local, n_spans);
     defer if (rows.len > rows_local.len) sc.a.free(rows);
-    for (0..n_spans) |si| {
-        var ssc = sc.child();
-        defer ssc.deinit();
-        const a = si * span;
-        const b = @min(L, a + span);
-        rows[si] = b - a;
-        const picks = try compressedPicks(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, true, null, sp_picked);
-        // Raw picks are `sh.topk[si]` itself, which outlives the span's scope.
-        topks[si] = if (picks.any()) picks.topk else none;
+    // Hoist FP4 index-key unpack once across all spans in its own child scope so it frees before `windowKeys`/`fusedHeads`.
+    {
+        var idx_hoist_sc = sc.child();
+        defer idx_hoist_sc.deinit();
+        const hoisted_idx_k = try tryHoistFp4IdxK(&idx_hoist_sc, ctx, st, li, ly, sh, p0, L, n_spans, span, sp_picked);
+        for (0..n_spans) |si| {
+            var ssc = sc.child();
+            defer ssc.deinit();
+            const a = si * span;
+            const b = @min(L, a + span);
+            rows[si] = b - a;
+            const picks = try compressedPicksWith(&ssc, ctx, st, li, h, qr, p0, a, b, sh, si, true, null, sp_picked, hoisted_idx_k);
+            // Raw picks are `sh.topk[si]` itself, which outlives the span's scope.
+            topks[si] = if (picks.any()) picks.topk else none;
+        }
     }
     var fsc = sc.child();
     defer fsc.deinit();
@@ -1922,7 +1986,7 @@ pub fn fusedHeads(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: usize
     const pk = rows.pack.?;
     const codes_cap = dim(rows.buf.array, 0);
     const scales_cap = dim(rows.sbuf.array, 0);
-    const live = @min(if (picks.comp_n > 0) picks.comp_n else rows.used, @min(codes_cap, scales_cap));
+    const live = @min(picks.comp_n orelse rows.used, @min(codes_cap, scales_cap));
     if (live == 0) return kernels.attnFused(sc, sink, q, keys_w, wp, window, none, none, scale, out_dt, epi, nax);
     const codes = if (live < codes_cap) try sc.slice(rows.buf.array, 0, 0, live) else rows.buf.array;
     const scales = if (live < scales_cap) try sc.slice(rows.sbuf.array, 0, 0, live) else rows.sbuf.array;
@@ -3060,6 +3124,40 @@ fn tryHoistFp4Comp(
     return try kernels.dequantCompFp4(hoist_sc, codes_live, scales_live, hd, pk.group, pk.mode, .bfloat16);
 }
 
+/// Hoists FP4 index-key unpack (`dsv41_unpack_fp4`) once across all `n_spans` of an indexer layer when non-NAX wide
+/// prefill would otherwise unpack `[0, nb)` redundantly for every span (8x..16x per chunk). Bounded to
+/// `nb_total <= ctx.index_stream_tile` so transient peak bytes never exceed the existing single-span budget.
+fn tryHoistFp4IdxK(
+    hoist_sc: *Scope,
+    ctx: AttnCtx,
+    st: *const State,
+    li: usize,
+    ly: *const Layer,
+    sh: *const Shared,
+    p0: usize,
+    L: usize,
+    n_spans: usize,
+    span: usize,
+    sp_picked: bool,
+) !A {
+    const c = ctx.cfg;
+    if (!ctx.fusedOn(hoist_sc) or ly.idx == null or ly.ratio == 0 or sp_picked or n_spans <= 1) return none;
+    if (span <= NARROW_ROWS or sh.loop_window > 0) return none;
+    const nb_total = (p0 + L) / ly.ratio;
+    if (nb_total == 0 or nb_total > ctx.index_stream_tile) return none;
+    const owner = c.latest(li, Config.isOwner);
+    const rows = &(st.layers[owner].idx_k orelse return none);
+    const pk = rows.pack orelse return none;
+    if (kernels.indexWideOn() and ctx.index_nax and ctx.qat_on and
+        kernels.indexNaxFits(pk.mode, pk.group, c.index_heads, c.index_head_dim)) return none;
+    const cs = c.cand_source;
+    if (cs >= 0 and li > @as(usize, @intCast(cs)) and sh.cand.len > 0 and sh.cand[0].ctx != null and mlx.mlx_array_dtype(sh.cand[0]) == .int32) return none;
+    if (rows.buf.array.ctx == null or rows.sbuf.array.ctx == null) return none;
+    const nb_cap = @min(dim(rows.buf.array, 0), dim(rows.sbuf.array, 0));
+    if (nb_total > nb_cap) return none;
+    return rows.rows(hoist_sc, nb_total);
+}
+
 test "dsv41_mla: tryHoistFp4Comp returns none cleanly when nc_total == 0 and comp_ref.buf is unallocated" {
     const testing = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
@@ -3192,4 +3290,393 @@ test "sparse_select full_scan, padding_example, and skip_mask (SparseSelectSound
     const below_k = try sc_mod.hostI32(try kernels.topkIndicesBelow(&sc, x_skip, 1, 3, lens_cov));
     try std.testing.expectEqualSlices(i32, &.{ 1, 2, 3 }, raw_k);
     try std.testing.expectEqualSlices(i32, raw_k, below_k);
+}
+
+test "dsv41_mla: Picks.comp_n=0 ignores stale rows.used in fusedHeads" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(std.testing.allocator, s);
+    defer sc.deinit();
+
+    const L: usize = 20;
+    const H: usize = 16;
+    const hd: usize = 64;
+    const wk: usize = 20;
+    var prng = std.Random.DefaultPrng.init(0xc000);
+    const rnd = prng.random();
+    const mk = struct {
+        fn call(scope: *Scope, a: std.mem.Allocator, r: std.Random, shape: []const c_int, scale: f32) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = r.floatNorm(f32) * scale;
+            return scope.astype(try scope.floats(buf, shape), .bfloat16);
+        }
+    }.call;
+    const q = try mk(&sc, std.testing.allocator, rnd, &.{ ci(L), ci(H), ci(hd) }, 0.5);
+    const keys_w = try mk(&sc, std.testing.allocator, rnd, &.{ ci(wk), ci(hd) }, 0.5);
+    const sink = try sc.zeros(&.{ci(H)}, .float32);
+    // Packed store with stale `used = 4` non-zero rows; explicit `comp_n = 0` must attend window-only.
+    var store = Rows{ .width = hd, .dtype = .bfloat16, .pack = .{ .mode = .fp4_e4m3, .group = 16 } };
+    defer store.deinit();
+    try store.append(&sc, try mk(&sc, std.testing.allocator, rnd, &.{ 4, ci(hd) }, 10.0));
+    const topk = try sc.zeros(&.{ ci(L), 4 }, .int32);
+    const scale = 1.0 / @sqrt(@as(f32, hd));
+    const want = try sc_mod.hostF32(try fusedHeads(&sc, sink, q, keys_w, 0, 16, .{}, scale, .float32, null, false));
+    const got = try sc_mod.hostF32(try fusedHeads(&sc, sink, q, keys_w, 0, 16, .{ .topk = topk, .store = &store, .comp_n = 0 }, scale, .float32, null, false));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+}
+
+test "dsv41_mla: TOPK_BODY 11+11+10 TG compaction and topkFold match exact reference across all fallback paths and ties" {
+    try mlx.requireGpu();
+    const gpa = std.testing.allocator;
+    const cpuRefTopk = struct {
+        fn call(a: std.mem.Allocator, row: []const f32, k: usize) ![]i32 {
+            const Pair = struct { key: u32, idx: i32 };
+            const ps = try a.alloc(Pair, row.len);
+            defer a.free(ps);
+            for (row, 0..) |f, i| {
+                const u: u32 = @bitCast(f);
+                const key: u32 = if (std.math.isNan(f))
+                    0xFFFF_FFFF
+                else if ((u & 0x8000_0000) != 0)
+                    ~u
+                else
+                    u ^ 0x8000_0000;
+                ps[i] = .{ .key = key, .idx = @intCast(i) };
+            }
+            std.mem.sort(Pair, ps, {}, struct {
+                fn less(_: void, x: Pair, y: Pair) bool {
+                    if (x.key != y.key) return x.key > y.key;
+                    return x.idx < y.idx;
+                }
+            }.less);
+            const out = try a.alloc(i32, @min(k, row.len));
+            for (out, 0..) |*v, i| v.* = ps[i].idx;
+            std.mem.sort(i32, out, {}, std.sort.asc(i32));
+            return out;
+        }
+    }.call;
+
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(gpa, s);
+    defer sc.deinit();
+    try sparse.probeTopk(s);
+    var prng = std.Random.DefaultPrng.init(0x70f1);
+    const rnd = prng.random();
+
+    // Cover: (1) n <= 2048 single-scan TG path, (2) n > 2048 11-bit TG-compacted path,
+    // (3) n > 2048 with >2048 keys sharing top 11 bits (22-bit TG-compacted fallback),
+    // (4) n > 2048 with >2048 exact ties (full 3-pass global fallback + lower-index tie-break),
+    // (5) extreme floats (-inf, -0.0, +0.0, +inf, NaN).
+    const cases = [_]struct { n: usize, k: usize, mode: enum { rand, dense_hi11, heavy_ties, extremes } }{
+        .{ .n = 1024, .k = 512, .mode = .rand },
+        .{ .n = 2048, .k = 127, .mode = .extremes },
+        .{ .n = 4099, .k = 512, .mode = .rand },
+        .{ .n = 5000, .k = 1500, .mode = .dense_hi11 },
+        .{ .n = 5000, .k = 2048, .mode = .heavy_ties },
+        .{ .n = 16384, .k = 512, .mode = .rand },
+    };
+    for (cases) |tc| {
+        const h = try gpa.alloc(f32, tc.n);
+        defer gpa.free(h);
+        switch (tc.mode) {
+            .rand => for (h) |*v| {
+                v.* = rnd.floatNorm(f32);
+            },
+            .dense_hi11 => for (h, 0..) |*v, i| {
+                // 3500 values packed into [1.0, 1.125) sharing identical top 11 float bits.
+                v.* = if (i < 3500) 1.0 + @as(f32, @floatFromInt(i)) * 1e-5 else rnd.floatNorm(f32) * 0.1;
+            },
+            .heavy_ties => {
+                @memset(h, 2.0);
+                for (0..300) |i| h[tc.n - 1 - i] = 10.0 + @as(f32, @floatFromInt(i % 7));
+                for (0..500) |i| h[i * 7] = -std.math.inf(f32);
+            },
+            .extremes => {
+                for (h) |*v| v.* = rnd.floatNorm(f32);
+                h[0] = -std.math.inf(f32);
+                h[1] = -0.0;
+                h[2] = 0.0;
+                h[3] = std.math.inf(f32);
+                h[4] = std.math.nan(f32);
+                h[5] = std.math.nan(f32);
+            },
+        }
+        const want = try cpuRefTopk(gpa, h, tc.k);
+        defer gpa.free(want);
+        const x = try sc.floats(h, &.{ 1, ci(tc.n) });
+        const got = try sc_mod.hostI32(try kernels.topkIndices(&sc, x, tc.k));
+        try std.testing.expectEqualSlices(i32, want, got);
+    }
+
+    // Verify fused `sparse.topkFold` across 3 tiles matches whole-row CPU reference bit-for-bit (including cross-tile ties).
+    {
+        const tile: usize = 2048;
+        const nb: usize = 3 * tile;
+        const k: usize = 512;
+        const h = try gpa.alloc(f32, nb);
+        defer gpa.free(h);
+        for (h, 0..) |*v, i| v.* = @floatFromInt((i * 37) % 19); // heavy ties across all 3 tiles
+        h[50] = -std.math.inf(f32);
+        h[nb - 3] = 100.0;
+        const want = try cpuRefTopk(gpa, h, k);
+        defer gpa.free(want);
+        var prev_ids: ?A = null;
+        var prev_vals: ?A = null;
+        defer if (prev_ids) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        defer if (prev_vals) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        var t0: usize = 0;
+        while (t0 < nb) : (t0 += tile) {
+            const sl = try sc.floats(h[t0 .. t0 + tile], &.{ 1, ci(tile) });
+            const f = try sparse.topkFold(s, sl, prev_ids, prev_vals, t0, k);
+            if (prev_ids) |a| _ = mlx.mlx_array_free(a);
+            if (prev_vals) |a| _ = mlx.mlx_array_free(a);
+            prev_ids = f.ids;
+            prev_vals = f.vals;
+        }
+        try std.testing.expectEqualSlices(i32, want, try sc_mod.hostI32(prev_ids.?));
+    }
+}
+
+test "dsv41_mla: tryHoistFp4IdxK bounds and non-NAX ids_only gather parity with bool-masked indexStream" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const gpa = std.testing.allocator;
+    var sc = Scope.plain(gpa, s);
+    defer sc.deinit();
+
+    // 1. tryHoistFp4IdxK returns none cleanly when nb_total == 0 / unallocated or > index_stream_tile.
+    {
+        var cfg: Config = .{
+            .layers = 1,
+            .dim = 512,
+            .q_lora = 128,
+            .head_dim = 512,
+            .heads = 16,
+            .rope_dim = 64,
+            .index_heads = 32,
+            .index_head_dim = 128,
+            .index_topk = 8,
+            .window = 64,
+            .eps = 1e-6,
+        };
+        cfg.ratios[0] = 2;
+        cfg.kv_sources = 1;
+        cfg.index_sources = 1;
+        var ly: Layer = std.mem.zeroes(Layer);
+        ly.ratio = 2;
+        ly.idx = std.mem.zeroes(@TypeOf(ly.idx.?));
+        var ls = [_]store_mod.LState{.{
+            .win = .{ .buf = .{ .array = none }, .cap = 0, .width = 0, .dt = .bfloat16 },
+            .idx_k = .{ .width = 128, .dtype = .bfloat16, .pack = .{ .group = 32, .mode = .fp4_ue8m0 } },
+        }};
+        const st: State = .{ .gpa = gpa, .layers = &ls };
+        const rope: Rope = .{ .freqs = none };
+        const ctx: AttnCtx = .{
+            .gpa = gpa,
+            .s = s,
+            .cfg = &cfg,
+            .layers = (&ly)[0..1],
+            .rope_plain = &rope,
+            .rope_yarn = &rope,
+            .act = .bfloat16,
+            .qat_on = true,
+            .fused = true,
+            .on_engine = true,
+            .attn_f16 = false,
+            .attn_nax = false,
+            .index_nax = false,
+            .index_nax_keys = 0,
+            .index_stream_tile = 256,
+            .attn_epilogue = false,
+            .attn_apart = false,
+            .rows = .{},
+            .prefill_int8 = false,
+            .max_joined_rows = 64,
+            .pass_fixed = null,
+            .trace = null,
+            .tap = null,
+            .profile = null,
+        };
+        var sh = try Shared.init(gpa, 2);
+        defer sh.deinit(gpa);
+        // Unallocated buf -> none
+        try std.testing.expect((try tryHoistFp4IdxK(&sc, ctx, &st, 0, &ly, &sh, 0, 1, 2, 32, false)).ctx == null);
+        // nb_total > index_stream_tile -> none
+        try std.testing.expect((try tryHoistFp4IdxK(&sc, ctx, &st, 0, &ly, &sh, 500, 64, 2, 32, false)).ctx == null);
+    }
+
+    // 2. Non-NAX ids_only stream + indexScoresGather vs bool-masked indexStream bit-for-bit parity.
+    {
+        const L: usize = 25;
+        const nb: usize = 768;
+        const tile: usize = 256;
+        const bs: usize = 8;
+        const kb: usize = 32; // kb * bs = 256; nb = 768 > 2.5 * 256
+        const kk: usize = 64;
+        var prng = std.Random.DefaultPrng.init(0x9a11);
+        const rnd = prng.random();
+        const mk = struct {
+            fn call(scope: *Scope, a: std.mem.Allocator, r: std.Random, shape: []const c_int, scale: f32) !A {
+                var n: usize = 1;
+                for (shape) |d| n *= @intCast(d);
+                const buf = try a.alloc(f32, n);
+                defer a.free(buf);
+                for (buf) |*v| v.* = r.floatNorm(f32) * scale;
+                return scope.floats(buf, shape);
+            }
+        }.call;
+        var rows = Rows{ .width = 128, .dtype = .bfloat16, .pack = .{ .mode = .fp4_ue8m0, .group = 32 } };
+        defer rows.deinit();
+        try rows.append(&sc, try sc.astype(try mk(&sc, gpa, rnd, &.{ ci(nb), 128 }, 1.2), .bfloat16));
+        const q = try sc.astype(try sc.astype(try mk(&sc, gpa, rnd, &.{ ci(L), 32, 128 }, 1.0), .bfloat16), .float32);
+        const w = try sc.astype(try mk(&sc, gpa, rnd, &.{ ci(L), 32 }, 1.0), .bfloat16);
+        const p0: usize = nb - L;
+        var lens_h: [L]i32 = undefined;
+        for (&lens_h, 0..) |*v, i| v.* = @intCast(p0 + i + 1);
+        const lens = try sc.ints(&lens_h, &.{ ci(L), 1 });
+        const wscale: f32 = 1.0 / @sqrt(128.0) / @sqrt(32.0);
+
+        const src_bool = try indexStreamMode(&sc, &rows, nb, q, w, wscale, p0, 1, kk, tile, none, bs, kb, lens, false, false);
+        const src_ids = try indexStreamMode(&sc, &rows, nb, q, w, wscale, p0, 1, kk, tile, none, bs, kb, lens, true, false);
+        // Source top-k picks must be identical bit-for-bit.
+        try std.testing.expectEqualSlices(i32, try sc_mod.hostI32(src_bool.idx), try sc_mod.hostI32(src_ids.idx));
+        // Later masked layer: bool-masked stream vs int32 gather must agree closely (same candidate blocks; gather uses FP32 dot vs bf16 simdgroup_matrix).
+        const pk = rows.pack.?;
+        const codes = try sc.slice(rows.buf.array, 0, 0, nb);
+        const scales = try sc.slice(rows.sbuf.array, 0, 0, nb);
+        const g_scores = try kernels.indexScoresGather(&sc, q, codes, scales, w, wscale, p0, 1, pk.mode, pk.group, src_ids.cand, bs);
+        const g_idx = try kernels.candidateKeys(&sc, try kernels.topkIndices(&sc, g_scores, kk), src_ids.cand, bs);
+        const m_stream = try indexStreamMode(&sc, &rows, nb, q, w, wscale, p0, 1, kk, tile, src_bool.cand, bs, 0, lens, false, false);
+        const gi = try sc_mod.hostI32(g_idx);
+        const mi = try sc_mod.hostI32(m_stream.idx);
+        // Every row's gathered top-k indices must be strictly ascending, in-bounds, and match >= 98% of the bool-masked picks (any difference solely from bf16 vs f32 dot rounding at rank boundary).
+        var overlap: usize = 0;
+        for (0..L) |l| {
+            const gr = gi[l * kk ..][0..kk];
+            const mr = mi[l * kk ..][0..kk];
+            for (1..kk) |j| try std.testing.expect(gr[j] > gr[j - 1]);
+            for (gr) |id| {
+                try std.testing.expect(id >= 0 and id < lens_h[l]);
+                for (mr) |mid| if (id == mid) {
+                    overlap += 1;
+                    break;
+                };
+            }
+        }
+        try std.testing.expect(overlap * 100 >= L * kk * 98);
+    }
+}
+
+test "dsv41_mla: multi-Q sushi_index_tile matches FP64 truth and Cooler vs MLX JIT bit-for-bit across odd L, IH, IHD, causal edges, and key0" {
+    try mlx.requireGpu();
+    const gpa = std.testing.allocator;
+    const Cases = [_]struct { L: usize, IH: usize, IHD: usize, nb: usize, p0: usize, r: usize, dt: mlx.mlx_dtype, wdt: mlx.mlx_dtype }{
+        .{ .L = 1, .IH = 32, .IHD = 128, .nb = 130, .p0 = 64, .r = 1, .dt = .bfloat16, .wdt = .bfloat16 },
+        .{ .L = 7, .IH = 32, .IHD = 128, .nb = 200, .p0 = 150, .r = 1, .dt = .bfloat16, .wdt = .float32 },
+        .{ .L = 9, .IH = 32, .IHD = 128, .nb = 259, .p0 = 180, .r = 2, .dt = .bfloat16, .wdt = .bfloat16 },
+        .{ .L = 25, .IH = 64, .IHD = 128, .nb = 195, .p0 = 120, .r = 1, .dt = .bfloat16, .wdt = .bfloat16 },
+        .{ .L = 17, .IH = 8, .IHD = 64, .nb = 131, .p0 = 80, .r = 1, .dt = .float32, .wdt = .float32 },
+    };
+    var prng = std.Random.DefaultPrng.init(0x71e5);
+    const rnd = prng.random();
+    const mk = struct {
+        fn call(scope: *Scope, a: std.mem.Allocator, r: std.Random, shape: []const c_int, dt: mlx.mlx_dtype, scale: f32) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try a.alloc(f32, n);
+            defer a.free(buf);
+            for (buf) |*v| v.* = r.floatNorm(f32) * scale;
+            const f = try scope.floats(buf, shape);
+            return if (dt == .float32) f else scope.astype(f, dt);
+        }
+    }.call;
+
+    const was = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was);
+
+    for (Cases) |tc| {
+        // Generate inputs on MLX GPU first, then evaluate on BOTH MLX JIT and Cooler metallib.
+        const wscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(tc.IHD))) / @sqrt(@as(f32, @floatFromInt(tc.IH)));
+        mlx.engine.enabled = false;
+        var mlx_sc = Scope.plain(gpa, mlx.gpuStream());
+        defer mlx_sc.deinit();
+        const q_m = try mk(&mlx_sc, gpa, rnd, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }, tc.dt, 1.0);
+        const k_m = try mk(&mlx_sc, gpa, rnd, &.{ ci(tc.nb), ci(tc.IHD) }, tc.dt, 1.0);
+        const w_m = try mk(&mlx_sc, gpa, rnd, &.{ ci(tc.L), ci(tc.IH) }, tc.wdt, 1.0);
+        const jit_out = try gpa.dupe(f32, try sc_mod.hostF32(try kernels.indexScoresTile(&mlx_sc, q_m, k_m, w_m, wscale, tc.p0, tc.r, 0)));
+        defer gpa.free(jit_out);
+        const qh = try gpa.dupe(f32, try sc_mod.hostF32(try mlx_sc.astype(q_m, .float32)));
+        defer gpa.free(qh);
+        const kh = try gpa.dupe(f32, try sc_mod.hostF32(try mlx_sc.astype(k_m, .float32)));
+        defer gpa.free(kh);
+        const wh = try gpa.dupe(f32, try sc_mod.hostF32(try mlx_sc.astype(w_m, .float32)));
+        defer gpa.free(wh);
+
+        // Cooler metallib execution + key0 slice parity
+        mlx.engine.enabled = true;
+        const cs = mlx.engine.stream();
+        const host = mlx.engine.enter(cs);
+        defer host.end();
+        var c_sc = Scope.plain(gpa, cs);
+        defer c_sc.deinit();
+        const q_c = try c_sc.astype(try c_sc.floats(qh, &.{ ci(tc.L), ci(tc.IH), ci(tc.IHD) }), tc.dt);
+        const k_c = try c_sc.astype(try c_sc.floats(kh, &.{ ci(tc.nb), ci(tc.IHD) }), tc.dt);
+        const w_c = try c_sc.astype(try c_sc.floats(wh, &.{ ci(tc.L), ci(tc.IH) }), tc.wdt);
+        const cool_out = try gpa.dupe(f32, try sc_mod.hostF32(try kernels.indexScoresTile(&c_sc, q_c, k_c, w_c, wscale, tc.p0, tc.r, 0)));
+        defer gpa.free(cool_out);
+        // Cooler metallib and MLX JIT must agree bit-for-bit.
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(jit_out), std.mem.sliceAsBytes(cool_out));
+
+        // Sliced key0 call must match whole call bit-for-bit.
+        const kt = kernels.indexKeyTile(tc.dt);
+        if (tc.nb > kt) {
+            const part = try sc_mod.hostF32(try kernels.indexScoresTile(&c_sc, q_c, try c_sc.slice(k_c, 0, kt, tc.nb), w_c, wscale, tc.p0, tc.r, kt));
+            for (0..tc.L) |l| for (kt..tc.nb) |n| {
+                try std.testing.expectEqual(@as(u32, @bitCast(cool_out[l * tc.nb + n])), @as(u32, @bitCast(part[l * (tc.nb - kt) + (n - kt)])));
+            };
+        }
+
+        // Strict FP64 differential check & exact -inf causal mask.
+        var max_rel: f64 = 0.0;
+        var sum_sq_err: f64 = 0.0;
+        var sum_sq_ref: f64 = 0.0;
+        for (0..tc.L) |l| for (0..tc.nb) |n| {
+            const seen = (tc.p0 + l + 1) / tc.r;
+            const v = cool_out[l * tc.nb + n];
+            if (n >= seen) {
+                try std.testing.expect(std.math.isNegativeInf(v));
+                continue;
+            }
+            var ref: f64 = 0.0;
+            for (0..tc.IH) |h| {
+                var dot: f64 = 0.0;
+                for (0..tc.IHD) |j| dot += @as(f64, qh[(l * tc.IH + h) * tc.IHD + j]) * kh[n * tc.IHD + j];
+                ref += @as(f64, wh[l * tc.IH + h]) * wscale * @max(dot, 0.0);
+            }
+            const err = @abs(@as(f64, v) - ref);
+            sum_sq_err += err * err;
+            sum_sq_ref += ref * ref;
+            if (@abs(ref) > 1e-3) max_rel = @max(max_rel, err / @abs(ref));
+        };
+        const l2_rel = @sqrt(sum_sq_err / @max(sum_sq_ref, 1e-12));
+        try std.testing.expect(l2_rel < 1e-4);
+        try std.testing.expect(max_rel < 5e-3);
+    }
 }
