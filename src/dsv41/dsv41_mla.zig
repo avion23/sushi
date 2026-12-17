@@ -432,7 +432,7 @@ const Running = struct {
     /// The running ids all precede the tile's and both lists ascend, so a tie on the merged row goes to the lower id
     /// as on the whole row. When `keep_vals` is false, the final `vals` handle is omitted (last tile of `picks`).
     fn folded(self: *const Running, ts: *Scope, scores: A, base: usize, k: usize, keep_vals: bool) !Running {
-        if (!mlx.engine.isStream(ts.s) and mlx.streamIsGpu(ts.s)) {
+        if (mlx.streamIsGpu(ts.s)) {
             const prev_ids: ?A = if (self.ids.ctx != null) self.ids else null;
             const prev_vals: ?A = if (self.vals.ctx != null) self.vals else null;
             const f = try sparse.topkFold(ts.s, try ts.astype(scores, .float32), prev_ids, prev_vals, base, k);
