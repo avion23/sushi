@@ -225,6 +225,8 @@ pub const StqStream = struct {
     stage_on_engine: bool = false,
     /// Wide routes read in MLX's order, the whole fill behind one lazy chain: none on a load whose chain is the engine's.
     mlx_order_routes: u64 = 0,
+    /// Non-speculative decode/verify routes that overlapped HIT GPU compute with async miss `pread` and deferred cache copy-back.
+    decode_overlap_routes: u64 = 0,
     /// Dispatches a ranged route had encoded and not handed over when one of its reads began: GPU work that waited
     /// for the SSD.
     held_at_read: u64 = 0,
@@ -821,29 +823,40 @@ pub const StqStream = struct {
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
         }
         const on_engine = mlx.engine.isStream(sc.s);
-        const can_overlap = !wide and self.overlap and shared == .layer and shared.layer.expand == null and !w_mod.sharedLora(shared.layer.ly) and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer));
+        const topk: usize = @intCast(mlx.getShape(idx)[1]);
+        const limit: c_int = @intFromFloat(self.cfg.swiglu_limit);
+        const can_overlap = !wide and self.overlap and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer)) and blk: {
+            const gl = self.engine.layers[layer].grouped orelse break :blk false;
+            break :blk moe_mod.canStqRoutedOverlap(&gl.cache_ragged, x, topk, limit, shared);
+        };
         if (dry and can_overlap and plan_api.choose(@src(), bool, false)) {
             var hit_prep = try self.engine.prepareDry(@intCast(layer), host, false);
             defer hit_prep.deinit();
             var miss_prep = try self.engine.prepareDry(@intCast(layer), host, true);
             defer miss_prep.deinit();
-            const hit_slots = try self.fillSlots(gpa, hit_prep.remapped);
-            const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
-            var kept: exl3.rate_groups.Kept = .{};
-            defer kept.deinit();
-            _ = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), hit_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, hit_local, wts, shared, &kept);
+            const hit_rb = hit_prep.ragged orelse return error.Dsv41StqLayerNotGrouped;
+            const miss_rb = miss_prep.ragged orelse return error.Dsv41StqLayerNotGrouped;
             const miss_slots = try self.fillSlots(gpa, miss_prep.remapped);
             const miss_local = try sc.ints(miss_slots, mlx.getShape(idx));
             const bad = try scratch(u32, &self.bad, gpa, host.len);
             const n_bad = host.len - 1;
             for (bad[0..n_bad], 0..) |*b, bi| b.* = @intCast(bi);
             const bounded = plan_api.bound(n_bad, host.len - 1);
+            if (shared != .layer) {
+                const hit_down = try moe_mod.stqRoutedOverlapHits(sc, self.cfg.expert_dec.?, limit, hit_rb, x, hit_prep.remapped[0..bounded], bad[0..bounded], topk);
+                return try moe_mod.stqRoutedOverlapFinish(sc, self.cfg.expert_dec.?, limit, miss_rb, x, miss_local, miss_prep.remapped, wts, shared, hit_down, bad[0..bounded], bad[0..bounded]);
+            }
+            const hit_slots = try self.fillSlots(gpa, hit_prep.remapped);
+            const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
+            var kept: exl3.rate_groups.Kept = .{};
+            defer kept.deinit();
+            _ = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, limit, hit_rb, x, hit_local, wts, shared, &kept);
             if (kept.down.ctx != null) {
-                if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), miss_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, miss_local, miss_prep.remapped, wts, shared, kept, bad[0..bounded])) |out| {
+                if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, limit, miss_rb, x, miss_local, miss_prep.remapped, wts, shared, kept, bad[0..bounded])) |out| {
                     return out;
                 }
             }
-            return try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), hit_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, hit_local, wts, shared);
+            return try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, limit, hit_rb, x, hit_local, wts, shared);
         }
         if (!dry and can_overlap) {
             if (try self.engine.beginDecodeOverlap(@intCast(layer), host)) |ov_val| {
@@ -852,32 +865,51 @@ pub const StqStream = struct {
                 errdefer _ = mlx.mlx_synchronize(sc.s);
                 const wait_before = self.engine.layers[@intCast(layer)].stats.fill_wait_ns;
                 _ = clock.lap();
-                // Dispatch HITs + shared_expert on `gl.cache_ragged` (`layer.slabs` has zero `fill_marks`) while
-                // `FillPool` reads MISSes asynchronously into disjoint `grouped_union` slabs. Always submit the
-                // open pass before `finishDecodeOverlap` touches `layer.slabs` so no unsubmitted read can collide
-                // with `beginSlabs(layer.slabs, .all)`.
+                if (shared != .layer) {
+                    // Dispatch ONLY HIT picks on `gl.cache_ragged` (`layer.slabs` has zero `fill_marks`) while
+                    // `FillPool` reads MISSes asynchronously into disjoint `grouped_union` slabs.
+                    const hit_down = try moe_mod.stqRoutedOverlapHits(sc, self.cfg.expert_dec.?, limit, ov.cacheBank(), x, ov.hitSlotIds(), ov.hitPositions(), topk);
+                    if (on_engine) try mlx.engine.submit() else try w_mod.submit(hit_down);
+                    // Join async SSD `pread` and publish+lease `grouped_union`, deferring `layer.slabs` copy-back
+                    // until AFTER the GPU MISS+reduce pass has been submitted!
+                    const union_rb = try ov.joinUnion();
+                    const union_slots = try self.fillSlots(gpa, ov.unionSlots());
+                    const union_local = try sc.ints(union_slots, mlx.getShape(idx));
+                    const out = try moe_mod.stqRoutedOverlapFinish(sc, self.cfg.expert_dec.?, limit, union_rb, x, union_local, ov.unionSlots(), wts, shared, hit_down, ov.hitPositions(), ov.missPositions());
+                    if (on_engine) try mlx.engine.submit() else try w_mod.submit(out);
+                    // Overlap `grouped_union -> layer.slabs` cache promotion (disjoint victim slots) behind GPU MISS+reduce.
+                    try ov.promoteAndDefer();
+                    self.decode_overlap_routes += 1;
+                    const st_now = self.engine.layers[@intCast(layer)].stats;
+                    self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
+                    return out;
+                }
+                // Shared-fused (`.layer`) overlap: HITs + shared_expert on `gl.cache_ragged` while misses stream into
+                // `grouped_union`, then `stqRoutedRedo` submitted BEFORE deferred `layer.slabs` promotion.
                 const hit_slots = try self.fillSlots(gpa, ov.hitSlots());
                 const hit_local = try sc.ints(hit_slots, mlx.getShape(idx));
                 var kept: exl3.rate_groups.Kept = .{};
                 defer kept.deinit();
-                const hit_out = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, hit_local, wts, shared, &kept);
+                const hit_out = try moe_mod.stqRoutedKept(sc, self.cfg.expert_dec.?, limit, ov.cacheBank(), x, hit_local, wts, shared, &kept);
                 if (on_engine) try mlx.engine.submit() else try w_mod.submit(hit_out);
-                var prepared = try self.engine.finishDecodeOverlap(&ov);
-                defer prepared.deinit();
-                const rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped;
+                const union_rb = try ov.joinUnion();
                 if (kept.down.ctx != null) {
-                    const union_slots = try self.fillSlots(gpa, prepared.remapped);
+                    const union_slots = try self.fillSlots(gpa, ov.unionSlots());
                     const union_local = try sc.ints(union_slots, mlx.getShape(idx));
-                    if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, union_local, prepared.remapped, wts, shared, kept, ov.missPositions())) |out| {
+                    if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, limit, union_rb, x, union_local, ov.unionSlots(), wts, shared, kept, ov.missPositions())) |out| {
+                        if (on_engine) try mlx.engine.submit() else try w_mod.submit(out);
+                        try ov.promoteAndDefer();
+                        self.decode_overlap_routes += 1;
                         const st_now = self.engine.layers[@intCast(layer)].stats;
                         self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
                         return out;
                     }
                 }
-                // Fallback if `stqRoutedRedo` declined: all hits and newly admitted misses are ready in `cache_ragged`.
+                // Defensive fallback if `stqRoutedRedo` declined: promote misses into `cache_ragged` first.
+                try ov.promoteAndDefer();
                 const cache_slots = try self.fillSlots(gpa, ov.cacheSlots());
                 const cache_local = try sc.ints(cache_slots, mlx.getShape(idx));
-                const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, cache_local, wts, shared);
+                const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, limit, ov.cacheBank(), x, cache_local, wts, shared);
                 const st_now = self.engine.layers[@intCast(layer)].stats;
                 self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
                 return out;
@@ -4322,4 +4354,399 @@ test "S9/S9b StqStream.fillPicks and fillSlots: SIMD @Vector(8) matches scalar r
             }
         }
     }
+}
+
+fn writeSyntheticStqPack(dir: std.Io.Dir, experts_per_group: usize, hidden: usize, inter: usize) !void {
+    const a = testing.allocator;
+    const quant = @import("../expert_quant.zig");
+    var header: std.ArrayList(u8) = .empty;
+    defer header.deinit(a);
+    var index: std.ArrayList(u8) = .empty;
+    defer index.deinit(a);
+    try header.append(a, '{');
+    try index.appendSlice(a, "{\"weight_map\":{");
+    var offset: usize = 0;
+    const group_n = [_]usize{ 24, 32 };
+    const ht = hidden / 16;
+    const it = inter / 16;
+    const Meta = struct { offset: usize, bytes: usize, weight: bool };
+    var metas: std.ArrayList(Meta) = .empty;
+    defer metas.deinit(a);
+
+    for (1..3) |layer| {
+        for (0..2) |g| {
+            for (0..9) |ci| {
+                const c: quant.Component = @fromBackingInt(@intCast(ci));
+                const proj = quant.projectionOf(c);
+                const is_down = proj == .down;
+                const weight = ci % 3 == 0;
+                const is_suh = ci % 3 == 1;
+                const n = group_n[g];
+                const in_t = if (is_down) it else ht;
+                const out_t = if (is_down) ht else it;
+                const scale_dim = if (is_suh) (if (is_down) inter else hidden) else (if (is_down) hidden else inter);
+                const bytes: usize = experts_per_group * (if (weight) in_t * out_t * n * 2 else scale_dim * 2);
+                const key = try std.fmt.allocPrint(a, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{
+                    layer,
+                    @tagName(proj),
+                    g,
+                    if (weight) "trellis" else if (is_suh) "suh" else "svh",
+                });
+                defer a.free(key);
+                const shape = if (weight)
+                    try std.fmt.allocPrint(a, "{d},{d},{d},{d}", .{ experts_per_group, in_t, out_t, n })
+                else
+                    try std.fmt.allocPrint(a, "{d},{d}", .{ experts_per_group, scale_dim });
+                defer a.free(shape);
+                const sep = if (offset == 0) "" else ",";
+                const item = try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{
+                    sep,
+                    key,
+                    if (weight) "U16" else "F16",
+                    shape,
+                    offset,
+                    offset + bytes,
+                });
+                defer a.free(item);
+                try header.appendSlice(a, item);
+                const entry = try std.fmt.allocPrint(a, "{s}\"{s}\":\"grouped.safetensors\"", .{ sep, key });
+                defer a.free(entry);
+                try index.appendSlice(a, entry);
+                try metas.append(a, .{ .offset = offset, .bytes = bytes, .weight = weight });
+                offset += bytes;
+            }
+        }
+    }
+    try header.append(a, '}');
+    try index.appendSlice(a, "}}");
+    const file = try a.alloc(u8, 8 + header.items.len + offset);
+    defer a.free(file);
+    std.mem.writeInt(u64, file[0..8], header.items.len, .little);
+    @memcpy(file[8..][0..header.items.len], header.items);
+    const data_base = file[8 + header.items.len ..];
+    // Fill finite f16 scales (±0.25) and deterministic u16 trellis words so GPU EXL3 kernels produce finite non-zero values.
+    const pos_qtr = @as(u16, @bitCast(@as(f16, 0.25)));
+    const neg_qtr = @as(u16, @bitCast(@as(f16, -0.25)));
+    for (metas.items, 0..) |m, mi| {
+        const dst = data_base[m.offset..][0..m.bytes];
+        const n_words = m.bytes / 2;
+        if (m.weight) {
+            for (0..n_words) |wi| {
+                const w: u16 = @truncate((wi *% 2654435761) ^ (mi *% 977 + 13));
+                std.mem.writeInt(u16, dst[wi * 2 ..][0..2], w, .little);
+            }
+        } else {
+            for (0..n_words) |wi| {
+                const w: u16 = if (((wi + mi) & 1) == 0) pos_qtr else neg_qtr;
+                std.mem.writeInt(u16, dst[wi * 2 ..][0..2], w, .little);
+            }
+        }
+    }
+    try dir.writeFile(testing.io, .{ .sub_path = "grouped.safetensors", .data = file });
+    try dir.writeFile(testing.io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+}
+
+test "dsv41 stream: DecodeOverlap fires on .array and .array_expand decode/verify (rows=1 and rows=8), matches non-overlapped bit-exact, defers copy-back, and leaks 0 slabs" {
+    try mlx.requireGpu();
+    const fill_marks = @import("../fill_marks.zig");
+    const slabs_mod = @import("../expert_stream/slabs.zig");
+    const quant = @import("../expert_quant.zig");
+    const base_marks = fill_marks.live.load(.acquire);
+    const base_timeouts = slabs_mod.slab_release_timeouts.load(.monotonic);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hidden: usize = 256;
+    const inter: usize = 128;
+    const experts_per_group: usize = 4;
+    const total_experts: usize = 2 * experts_per_group;
+    try writeSyntheticStqPack(tmp.dir, experts_per_group, hidden, inter);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const geom: stream.Geometry = .{
+        .layers = 3,
+        .experts = @intCast(total_experts),
+        .hidden = @intCast(hidden),
+        .intermediate = @intCast(inter),
+        .first_moe_layer = 1,
+        .exl3_n = 32,
+    };
+    const cfg: Config = .{
+        .layers = 3,
+        .experts = @intCast(total_experts),
+        .dim = @intCast(hidden),
+        .moe_inter = @intCast(inter),
+        .swiglu_limit = 7.0,
+        .expert_dec = .{ .codebook = .pair1, .window = .w16 },
+    };
+
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    defer exl3.rate_groups.prepared_force = null;
+
+    for ([_]bool{ true, false }) |use_engine| {
+        mlx.engine.enabled = use_engine;
+        const s = if (use_engine) mlx.engine.stream() else mlx.gpuStream();
+        const eng_scope = if (use_engine) mlx.engine.enter(s) else null;
+        defer if (eng_scope) |es| es.end();
+
+        const whole = blk: {
+            var res = try stream.Engine.initWithOptions(testing.allocator, dir_path, geom, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+            defer res.deinit();
+            break :blk res.plan.cache_bytes;
+        };
+        // Budget holds 2 slots/group (out of 4 experts/group), guaranteeing non-resident partial hits+misses without group overflow.
+        const budget = whole / 2;
+
+        for ([_]?bool{ true, null }) |prep| {
+            exl3.rate_groups.prepared_force = prep;
+            var eng_ref = try stream.Engine.initWithOptions(testing.allocator, dir_path, geom, budget, s, .{ .layout = .exl3_k4, .io_workers = 2, .bounce_size = 1 << 20 });
+            defer eng_ref.deinit();
+            var eng_ov = try stream.Engine.initWithOptions(testing.allocator, dir_path, geom, budget, s, .{ .layout = .exl3_k4, .io_workers = 2, .bounce_size = 1 << 20 });
+            defer eng_ov.deinit();
+            var stq_ref: StqStream = .{ .engine = &eng_ref, .cfg = &cfg, .overlap = false };
+            defer stq_ref.deinit();
+            var stq_ov: StqStream = .{ .engine = &eng_ov, .cfg = &cfg, .overlap = true };
+            defer stq_ov.deinit();
+
+            const layer: usize = 1;
+            const k: usize = 4;
+            var prng = std.Random.DefaultPrng.init(0xd00b1e + @as(u64, @intFromBool(use_engine)) * 17);
+            const rnd = prng.random();
+
+            for ([_]usize{ 1, 8 }) |rows| {
+                // Evict any prior {1, 5} and warm exact same subset {0 (g0), 4 (g1)} in both engines.
+                for ([_]*stream.Engine{ &eng_ref, &eng_ov }) |e| {
+                    var evict = try e.prepareHost(@intCast(layer), &.{ 2, 3, 6, 7 });
+                    evict.deinit();
+                    e.drainPendingReaders();
+                    var warm = try e.prepareHost(@intCast(layer), &.{ 0, 4 });
+                    warm.deinit();
+                    e.drainPendingReaders();
+                }
+
+                var sc = Scope.plain(testing.allocator, s);
+                defer sc.deinit();
+                const x_f32 = try testing.allocator.alloc(f32, rows * hidden);
+                defer testing.allocator.free(x_f32);
+                for (x_f32) |*v| v.* = (rnd.float(f32) - 0.5) * 0.5;
+                const x = try sc.astype(try sc.floats(x_f32, &.{ @intCast(rows), @intCast(hidden) }), .bfloat16);
+
+                const sh_f32 = try testing.allocator.alloc(f32, rows * hidden);
+                defer testing.allocator.free(sh_f32);
+                for (sh_f32) |*v| v.* = (rnd.float(f32) - 0.5) * 0.25;
+                const sh_arr = try sc.floats(sh_f32, &.{ @intCast(rows), @intCast(hidden) });
+
+                const x1_f32 = try testing.allocator.alloc(f32, rows * 4 * hidden);
+                defer testing.allocator.free(x1_f32);
+                for (x1_f32) |*v| v.* = (rnd.float(f32) - 0.5) * 0.25;
+                const x1_bf16 = try sc.astype(try sc.floats(x1_f32, &.{ @intCast(rows), 4, @intCast(hidden) }), .bfloat16);
+
+                const post_f32 = try testing.allocator.alloc(f32, rows * 4);
+                defer testing.allocator.free(post_f32);
+                for (post_f32) |*v| v.* = 0.25 + rnd.float(f32) * 0.5;
+                const post = try sc.floats(post_f32, &.{ @intCast(rows), 4 });
+
+                const comb_f32 = try testing.allocator.alloc(f32, rows * 4 * 4);
+                defer testing.allocator.free(comb_f32);
+                for (comb_f32) |*v| v.* = (rnd.float(f32) - 0.5) * 0.25;
+                const comb = try sc.floats(comb_f32, &.{ @intCast(rows), 4, 4 });
+
+                // Picks: mix of cached hits {0, 4} and uncached misses {1, 5} (at most 2 distinct per group = fits in 2-slot pools!).
+                const picks_i32 = try testing.allocator.alloc(i32, rows * k);
+                defer testing.allocator.free(picks_i32);
+                const wts_f32 = try testing.allocator.alloc(f32, rows * k);
+                defer testing.allocator.free(wts_f32);
+                const pattern = [_]i32{ 0, 1, 4, 5 };
+                for (0..rows) |r| {
+                    for (0..k) |j| {
+                        picks_i32[r * k + j] = pattern[(r + j) % k];
+                        wts_f32[r * k + j] = 0.15 + 0.1 * @as(f32, @floatFromInt(j + 1));
+                    }
+                }
+                const idx = try sc.ints(picks_i32, &.{ @intCast(rows), @intCast(k) });
+                const wts = try sc.floats(wts_f32, &.{ @intCast(rows), @intCast(k) });
+
+                const shared_ops = [_]w_mod.SharedOp{
+                    .{ .array = sh_arr },
+                    .{ .array_expand = .{ .y = sh_arr, .expand = .{ .x = x1_bf16, .post = post, .comb = comb } } },
+                };
+                for (shared_ops, 0..) |op, oi| {
+                    // Evict {1, 5} and re-warm {0, 4} so every SharedOp variant sees partial hit+miss ({0, 4} hit, {1, 5} miss).
+                    if (oi > 0) {
+                        for ([_]*stream.Engine{ &eng_ref, &eng_ov }) |e| {
+                            var evict1 = try e.prepareHost(@intCast(layer), &.{ 2, 3, 6, 7 });
+                            evict1.deinit();
+                            e.drainPendingReaders();
+                            var warm2 = try e.prepareHost(@intCast(layer), &.{ 0, 4 });
+                            warm2.deinit();
+                            e.drainPendingReaders();
+                        }
+                    }
+                    const ov_before = stq_ov.decode_overlap_routes;
+                    const want = try stq_ref.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, op);
+                    const got = try stq_ov.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, op);
+                    // Prove DecodeOverlap ACTUALLY FIRED on `.array` and `.array_expand`!
+                    try testing.expectEqual(ov_before + 1, stq_ov.decode_overlap_routes);
+                    // Both `grouped_union` and `layer.slabs` leases stay deferred until next router sync.
+                    try testing.expectEqual(@as(usize, 2 * quant.component_count), eng_ov.pendingReaders());
+                    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+                    try expectSameBits(&sc, want, got);
+                    eng_ref.drainPendingReaders();
+                    eng_ov.drainPendingReaders();
+                    try testing.expectEqual(@as(usize, 0), eng_ov.pendingReaders());
+                }
+            }
+        }
+    }
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try testing.expectEqual(base_timeouts, slabs_mod.slab_release_timeouts.load(.monotonic));
+}
+
+test "dsv41 stream: DecodeOverlap harvests parked prefetches via prefetchClaimRoute with 0 drops and rolls back cleanly after joinUnion with 0 slab_leaks" {
+    const fill_marks = @import("../fill_marks.zig");
+    const slabs_mod = @import("../expert_stream/slabs.zig");
+    const quant = @import("../expert_quant.zig");
+    const base_marks = fill_marks.live.load(.acquire);
+    const base_timeouts = slabs_mod.slab_release_timeouts.load(.monotonic);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeSyntheticStqPack(tmp.dir, 4, 256, 128);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const geom: stream.Geometry = .{
+        .layers = 3,
+        .experts = 8,
+        .hidden = 256,
+        .intermediate = 128,
+        .first_moe_layer = 1,
+        .exl3_n = 32,
+    };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const whole = blk: {
+        var res = try stream.Engine.initWithOptions(testing.allocator, dir_path, geom, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        defer res.deinit();
+        break :blk res.plan.cache_bytes;
+    };
+    var eng = try stream.Engine.initWithOptions(testing.allocator, dir_path, geom, (whole * 3) / 4, s, .{ .layout = .exl3_k4, .io_workers = 2, .bounce_size = 1 << 20 });
+    defer eng.deinit();
+    const layer: u16 = 1;
+    const gl = eng.layers[layer].grouped.?;
+
+    // Warm experts {0 (g0), 4 (g1)} and leave deferred leases pending to prove `drainPendingReaders()` runs BEFORE `prefetchClaimRoute`.
+    {
+        var warm = try eng.prepareHost(layer, &.{ 0, 4 });
+        warm.deinit();
+    }
+    try testing.expect(eng.pendingReaders() > 0);
+
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const pf = eng.prefetcher.?;
+
+    const Gate = struct {
+        var entered: std.atomic.Value(bool) = .init(false);
+        var release: std.atomic.Value(bool) = .init(false);
+        fn hook(_: *io_mod.FillPool, _: usize) void {
+            entered.store(true, .release);
+            while (!release.load(.acquire)) {
+                const ts: std.c.timespec = .{ .sec = 0, .nsec = 500_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+        fn waitEntered() !void {
+            var n: usize = 0;
+            while (!entered.load(.acquire)) : (n += 1) {
+                if (n > 2000) return error.TestTimedOut;
+                const ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+        fn waitParked(p: *stream.Prefetcher) !void {
+            var n: usize = 0;
+            while (true) : (n += 1) {
+                if (n > 2000) return error.TestTimedOut;
+                const io = std.Io.Threaded.global_single_threaded.io();
+                p.mu.lockUncancelable(io);
+                const idle = p.len == 0 and p.reading_layer < 0 and p.committing_layer < 0;
+                p.mu.unlock(io);
+                if (idle) return;
+                const ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    };
+    Gate.entered.store(false, .release);
+    Gate.release.store(false, .release);
+    pf.pool.job_hook = Gate.hook;
+    defer {
+        Gate.release.store(true, .release);
+        pf.pool.job_hook = null;
+        eng.prefetchQuiesce();
+    }
+
+    // Enqueue prefetch for expert 5 (miss in g1), detach encode so Phase 1 parks into `pf.parked` instead of committing.
+    eng.prefetch(layer, &.{5}, &.{1.0}, 1, 1, 1);
+    try Gate.waitEntered();
+    eng.prefetchDetachForEncode(layer);
+    Gate.release.store(true, .release);
+    try Gate.waitParked(pf);
+    try testing.expectEqual(@as(i32, -1), gl.caches[1].expert_to_slot[1]); // expert 5 is parked, not yet committed
+
+    const drops_before = pf.jobs_stale_dropped.load(.acquire);
+    const harvest_before = pf.claims_parked_harvest.load(.acquire);
+
+    // 1. beginDecodeOverlap harvests parked expert 5 via prefetchClaimRoute (0 drops!), making {0, 5} HITs and only {1} a MISS!
+    {
+        var ov = (try eng.beginDecodeOverlap(layer, &.{ 0, 5, 1 })).?;
+        defer ov.deinit();
+
+        try testing.expectEqual(harvest_before + 1, pf.claims_parked_harvest.load(.acquire));
+        try testing.expectEqual(drops_before, pf.jobs_stale_dropped.load(.acquire));
+        try testing.expectEqualSlices(u32, &.{ 0, 1 }, ov.hitPositions());
+        try testing.expectEqualSlices(u32, &.{2}, ov.missPositions());
+
+        // Deferred copy-back invariant: after `joinUnion()`, `grouped_union` is `.leased` and unmarked while
+        // `layer.slabs` is NOT yet copied or marked ready (still unmutated until `promoteAndDefer()`).
+        const union_rb = try ov.joinUnion();
+        try testing.expectEqual(&gl.union_ragged, union_rb);
+        try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+        for (eng.grouped_union) |op| try testing.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        for (eng.layers[layer].slabs) |op| try testing.expect(op.slab.?.stateOf() != .leased and op.slab.?.stateOf() != .filling);
+        const slot1 = gl.caches[0].expert_to_slot[1];
+        try testing.expect(slot1 >= 0 and !gl.caches[0].ready[@intCast(slot1)]);
+
+        // Promote behind GPU execution: copies expert 1 into `layer.slabs`, marks ready, and defers all 18 leases.
+        try ov.promoteAndDefer();
+        try testing.expect(gl.caches[0].ready[@intCast(slot1)]);
+        try testing.expectEqual(@as(usize, 2 * quant.component_count), eng.pendingReaders());
+        for (eng.grouped_union) |op| try testing.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        for (eng.layers[layer].slabs) |op| try testing.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+    }
+    eng.drainPendingReaders();
+    try testing.expectEqual(@as(usize, 0), eng.pendingReaders());
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 2. Error/rollback AFTER `joinUnion()` (before `promoteAndDefer()`): restores GroupCache, releases `grouped_union` leases, 0 slab_leaks.
+    var snap0 = try expert_cache.CacheSnapshot.take(testing.allocator, &gl.caches[0]);
+    defer snap0.deinit(testing.allocator);
+    var snap1 = try expert_cache.CacheSnapshot.take(testing.allocator, &gl.caches[1]);
+    defer snap1.deinit(testing.allocator);
+    {
+        var ov = (try eng.beginDecodeOverlap(layer, &.{ 0, 6 })).?;
+        defer ov.deinit();
+        _ = try ov.joinUnion();
+        // Simulate GPU MISS error before `promoteAndDefer()` by letting `ov.deinit()` roll back.
+    }
+    try testing.expectEqualSlices(i32, snap0.expert_to_slot, gl.caches[0].expert_to_slot);
+    try testing.expectEqualSlices(bool, snap0.ready, gl.caches[0].ready);
+    try testing.expectEqualSlices(i32, snap1.expert_to_slot, gl.caches[1].expert_to_slot);
+    try testing.expectEqualSlices(bool, snap1.ready, gl.caches[1].ready);
+    for (eng.grouped_union) |op| try testing.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    for (eng.layers[layer].slabs) |op| try testing.expect(op.slab.?.stateOf() != .leased and op.slab.?.stateOf() != .filling);
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try testing.expectEqual(base_timeouts, slabs_mod.slab_release_timeouts.load(.monotonic));
 }

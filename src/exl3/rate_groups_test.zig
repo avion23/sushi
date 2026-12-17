@@ -5982,3 +5982,272 @@ test "exl3 verify-moe: 4-SG striped REDUCE_EXPAND (TF32 & FP32) and REDUCE_STORE
         }
     }
 }
+
+test "exl3 rate groups: moeDecodeDownSubset + moeDecodeClampedOverlapFinish matches moeDecodeClampedWith bit-for-bit on .array and .array_expand (rows=1 and rows=8)" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    defer rg.prepared_force = null;
+    defer kernels.setDecodeParams(.mul1);
+
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const limit: c_int = 7;
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 } };
+    const experts = [_]u32{ 5, 4, 3 };
+
+    for ([_]bool{ true, false }) |use_engine| {
+        mlx.engine.enabled = use_engine;
+        const s = if (use_engine) mlx.engine.stream() else mlx.gpuStream();
+        const scope = if (use_engine) mlx.engine.enter(s) else null;
+        defer if (scope) |sc| sc.end();
+        defer if (use_engine) side_cache.dropAll(1);
+
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        var f = try sharedLayer(alloc, s, 512, 256, &rates, &experts, 6, if (use_engine) 0x71 else 0x79);
+        defer f.deinit();
+        const hidden: usize = @intCast(f.rb.hidden);
+
+        for ([_]bool{ true, false }) |prep| {
+            rg.prepared_force = prep;
+            for ([_]usize{ 1, 8 }) |rows| {
+                try f.redraw(alloc, rows, 400, null, 0x80 + rows + @as(usize, @intFromBool(prep)) * 31);
+                const xb = try rg.cast(s, f.x, .bfloat16);
+                defer _ = mlx.mlx_array_free(xb);
+                const n = f.slot_ids.len;
+                const r: c_int = @intCast(rows);
+                const topk = f.topk();
+                try t.expect(rg.canDecodeSubset(&f.rb, r, topk, limit));
+
+                // Deterministic non-zero precomputed shared output + HC expand tensors.
+                var prng = std.Random.DefaultPrng.init(0x5a17 + rows);
+                const rnd = prng.random();
+                const sh_vals = try alloc.alloc(f32, rows * hidden);
+                for (sh_vals) |*v| v.* = (rnd.float(f32) - 0.5) * 0.25;
+                const sh_a = try host_side.made(mlx.mlx_array_new_data(sh_vals.ptr, &[_]c_int{ r, @intCast(hidden) }, 2, .float32));
+                defer _ = mlx.mlx_array_free(sh_a);
+
+                const x1_vals = try alloc.alloc(f32, rows * 4 * hidden);
+                for (x1_vals) |*v| v.* = (rnd.float(f32) - 0.5) * 0.25;
+                const x1_f32 = try host_side.made(mlx.mlx_array_new_data(x1_vals.ptr, &[_]c_int{ r, 4, @intCast(hidden) }, 3, .float32));
+                defer _ = mlx.mlx_array_free(x1_f32);
+                const x1_bf16 = try rg.cast(s, x1_f32, .bfloat16);
+                defer _ = mlx.mlx_array_free(x1_bf16);
+
+                const post_vals = try alloc.alloc(f32, rows * 4);
+                for (post_vals) |*v| v.* = 0.25 + rnd.float(f32) * 0.5;
+                const post_a = try host_side.made(mlx.mlx_array_new_data(post_vals.ptr, &[_]c_int{ r, 4 }, 2, .float32));
+                defer _ = mlx.mlx_array_free(post_a);
+
+                const comb_vals = try alloc.alloc(f32, rows * 4 * 4);
+                for (comb_vals) |*v| v.* = (rnd.float(f32) - 0.5) * 0.25;
+                const comb_a = try host_side.made(mlx.mlx_array_new_data(comb_vals.ptr, &[_]c_int{ r, 4, 4 }, 3, .float32));
+                defer _ = mlx.mlx_array_free(comb_a);
+
+                var host16: [128]u16 = undefined;
+                for (host16[0..n], f.slot_ids) |*h, v| h.* = @intCast(v);
+
+                // Partition picks into HITs and MISSes (alternating + clustered splits).
+                var hit_pos: [128]u32 = undefined;
+                var hit_slots: [128]u16 = undefined;
+                var miss_pos: [128]u32 = undefined;
+                var n_hit: usize = 0;
+                var n_miss: usize = 0;
+                for (0..n) |p| {
+                    if ((p % 3) != 1) {
+                        hit_pos[n_hit] = @intCast(p);
+                        hit_slots[n_hit] = host16[p];
+                        n_hit += 1;
+                    } else {
+                        miss_pos[n_miss] = @intCast(p);
+                        n_miss += 1;
+                    }
+                }
+                try t.expect(n_hit > 0 and n_miss > 0);
+
+                // Verify both `.array` (expand == null) and `.array_expand` (expand != null).
+                for ([_]?rg.StreamExpand{
+                    null,
+                    .{ .x = x1_bf16, .post = post_a, .comb = comb_a, .fp32 = false },
+                }) |epi| {
+                    kernels.setDecodeParams(dec);
+                    const want = try rg.moeDecodeClampedWith(s, xb, &f.rb, f.slots, f.scores, topk, .float32, sh_a, null, limit, .{ .expand = epi });
+                    defer _ = mlx.mlx_array_free(want);
+
+                    kernels.setDecodeParams(dec);
+                    const hit_down = try rg.moeDecodeDownSubset(s, xb, &f.rb, hit_slots[0..n_hit], hit_pos[0..n_hit], r, topk, limit);
+                    defer _ = mlx.mlx_array_free(hit_down);
+                    const got = try rg.moeDecodeClampedOverlapFinish(s, xb, &f.rb, f.slots, host16[0..n], f.scores, topk, .float32, sh_a, limit, epi, hit_down, hit_pos[0..n_hit], miss_pos[0..n_miss]);
+                    defer _ = mlx.mlx_array_free(got);
+
+                    var cw = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(cw);
+                    var cg = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(cg);
+                    const pair = try bytesPair(s, want, got, &cw, &cg);
+                    try t.expectEqualSlices(u8, pair[0], pair[1]);
+                }
+            }
+        }
+    }
+}
+
+test "exl3 rate groups: canSharedRedo and canDecodeSubset accurately gate overlap pre-checks" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    defer rg.prepared_force = null;
+
+    const s = mlx.gpuStream();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 } };
+    const experts = [_]u32{ 4, 4 };
+    var f = try sharedLayer(arena.allocator(), s, 512, 256, &rates, &experts, 6, 0x91);
+    defer f.deinit();
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    try f.redraw(arena.allocator(), 1, 400, null, 0x92);
+    const xb = try rg.cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb);
+
+    // canDecodeSubset accepts valid 1..16 rows and rejects out-of-range / prefill_only / n<2.
+    try t.expect(rg.canDecodeSubset(&f.rb, 1, 6, 7));
+    try t.expect(rg.canDecodeSubset(&f.rb, 8, 6, 7));
+    try t.expect(!rg.canDecodeSubset(&f.rb, 0, 6, 7));
+    try t.expect(!rg.canDecodeSubset(&f.rb, kernels.DECODE_ROWS_MAX + 1, 6, 7));
+    try t.expect(!rg.canDecodeSubset(&f.rb, 1, 1, 7));
+    try t.expect(!rg.canDecodeSubset(&f.rb, 1, 6, 200));
+    var split_rb = f.rb;
+    split_rb.prefill_only = true;
+    try t.expect(!rg.canDecodeSubset(&split_rb, 1, 6, 7));
+
+    // canSharedRedo rejects non-admitted small geometry unless prepared_force = true, and rejects f32 x.
+    rg.prepared_force = false;
+    try t.expect(!rg.canSharedRedo(xb, &f.rb, 1, 6, se, 7));
+    rg.prepared_force = true;
+    try t.expect(rg.canSharedRedo(xb, &f.rb, 1, 6, se, 7));
+    try t.expect(rg.canSharedRedo(xb, &f.rb, 8, 6, se, 7));
+    try t.expect(!rg.canSharedRedo(f.x, &f.rb, 1, 6, se, 7)); // f32 x declined
+    try t.expect(!rg.canSharedRedo(xb, &f.rb, kernels.DECODE_ROWS_MAX + 1, 6, se, 7));
+}
+
+test "exl3 rate groups: staged prefill (moePrefillStaged and moePrefillSharedFusedStagedTo) engages unified GEMM_SIMDMAT_RG after draining FillStages and matches per-group reference bit-for-bit" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    if (kernels.gemmNaxOn()) return error.SkipZigTest;
+
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+
+    const prev_force = rg.unified_simdmat_rg_force;
+    const prev_smat = kernels.gemm_simdmat_force;
+    defer {
+        rg.unified_simdmat_rg_force = prev_force;
+        kernels.gemm_simdmat_force = prev_smat;
+        kernels.setDecodeParams(.mul1);
+    }
+    kernels.gemm_simdmat_force = true;
+
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 40, 40, 40 } };
+    const experts = [_]u32{ 5, 4, 3 };
+    var f = try sharedLayer(alloc, s, 512, 256, &rates, &experts, 6, 0xa5);
+    defer f.deinit();
+    try f.redraw(alloc, 32, 400, null, 0xa6);
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    const xb = try rg.cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb);
+
+    const Recorder = struct {
+        rb: *const rg.Ragged,
+        scales_called: usize = 0,
+        groups_seen: [rg.max_groups]bool = @splat(false),
+        group_calls: usize = 0,
+        fn scales(ctx: *anyopaque) anyerror!*const rg.Ragged {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.scales_called += 1;
+            return self.rb;
+        }
+        fn group(ctx: *anyopaque, g: usize) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.groups_seen[g] = true;
+            self.group_calls += 1;
+        }
+        fn reset(self: *@This()) void {
+            self.scales_called = 0;
+            self.groups_seen = @splat(false);
+            self.group_calls = 0;
+        }
+    };
+
+    var rec: Recorder = .{ .rb = &f.rb };
+    const stages: rg.FillStages = .{ .ctx = &rec, .scales = Recorder.scales, .group = Recorder.group };
+
+    // 1. moePrefillStaged: unified vs legacy per-group staged.
+    rg.unified_simdmat_rg_force = false;
+    rec.reset();
+    const ref_plain = try rg.moePrefillStaged(s, xb, f.slots, f.scores, f.topk(), 7, stages);
+    defer _ = mlx.mlx_array_free(ref_plain);
+    try t.expectEqual(@as(usize, 1), rec.scales_called);
+    try t.expectEqual(@as(usize, rates.len), rec.group_calls);
+
+    rg.unified_simdmat_rg_force = null;
+    try t.expect(rg.canUseUnifiedSimdmatRg(&f.rb, dec));
+    rec.reset();
+    const calls0 = rg.unified_simdmat_rg_calls;
+    const comb0 = rg.combineCount();
+    const got_plain = try rg.moePrefillStaged(s, xb, f.slots, f.scores, f.topk(), 7, stages);
+    defer _ = mlx.mlx_array_free(got_plain);
+    try t.expectEqual(@as(usize, 1), rec.scales_called);
+    try t.expectEqual(@as(usize, rates.len), rec.group_calls);
+    for (0..rates.len) |g| try t.expect(rec.groups_seen[g]);
+    try t.expectEqual(calls0 + 3, rg.unified_simdmat_rg_calls);
+    try t.expectEqual(comb0, rg.combineCount());
+    {
+        var c0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c0);
+        var c1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c1);
+        const pair = try bytesPair(s, ref_plain, got_plain, &c0, &c1);
+        try t.expectEqualSlices(u8, pair[0], pair[1]);
+    }
+
+    // 2. moePrefillSharedFusedStagedTo: unified vs legacy per-group staged.
+    rg.unified_simdmat_rg_force = false;
+    rec.reset();
+    const ref_sh = (try rg.moePrefillSharedFusedStagedTo(s, xb, f.slots, f.scores, f.topk(), 7, se, stages, .bfloat16)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(ref_sh);
+
+    rg.unified_simdmat_rg_force = null;
+    rec.reset();
+    const calls1 = rg.unified_simdmat_rg_calls;
+    const comb1 = rg.combineCount();
+    const got_sh = (try rg.moePrefillSharedFusedStagedTo(s, xb, f.slots, f.scores, f.topk(), 7, se, stages, .bfloat16)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(got_sh);
+    try t.expectEqual(@as(usize, 1), rec.scales_called);
+    try t.expectEqual(@as(usize, rates.len), rec.group_calls);
+    for (0..rates.len) |g| try t.expect(rec.groups_seen[g]);
+    try t.expectEqual(calls1 + 3, rg.unified_simdmat_rg_calls);
+    try t.expectEqual(comb1, rg.combineCount());
+    {
+        var c0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c0);
+        var c1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c1);
+        const pair = try bytesPair(s, ref_sh, got_sh, &c0, &c1);
+        try t.expectEqualSlices(u8, pair[0], pair[1]);
+    }
+}

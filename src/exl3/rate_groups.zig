@@ -1741,6 +1741,36 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     return try reduceFused(s, down, rb, slots, scores, sdown, se, rows, topk, out_dtype, opts.expand, null, shared_down_nsplit);
 }
 
+/// Read-only pre-check for `moeDecodeClampedSharedFusedKeep` + `moeDecodeClampedSharedRedo`
+/// eligibility so callers never launch overlapped HIT GEMMs or copy `down.svh` when `redo` would decline.
+pub fn canSharedRedo(x: mlx.mlx_array, rb: *const Ragged, rows: c_int, topk: c_int, se: SharedExpert, limit: c_int) bool {
+    if (rows < 1 or rows > kernels.DECODE_ROWS_MAX or topk < 1 or limit < -128 or limit > 128) return false;
+    if (mlx.mlx_array_dtype(x) != .bfloat16) return false;
+    const n: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(topk));
+    const max_slots = kernels.DECODE_ROWS_MAX * @as(usize, @intCast(kernels.REDUCE_MAX_TOPK));
+    if (n > max_slots) return false;
+    const geo = raggedGeometry(rb, topk);
+    const ov = raggedOverrides();
+    if (!policy.modeAdmitsBank(.ungated_fused, geo, ov)) return false;
+    if (sharedRate(se, rb, @intCast(rows)) == null) return false;
+    const dp = policy.decodePolicy(.ungated_fused, geo, rows, @intCast(n), device.current(), sharedHasScales(se), ov);
+    return dp.eligible;
+}
+
+/// Read-only pre-check for `moeDecodeDownSubset` + `moeDecodeClampedOverlapFinish` eligibility
+/// on precomputed-shared (`.array` / `.array_expand`) decode/verify routes (`rows <= DECODE_ROWS_MAX`).
+pub fn canDecodeSubset(rb: *const Ragged, rows: c_int, topk: c_int, limit: c_int) bool {
+    if (rb.prefill_only or rows < 1 or rows > kernels.DECODE_ROWS_MAX) return false;
+    if (topk < 1 or topk > kernels.REDUCE_MAX_TOPK) return false;
+    if (limit < -128 or limit > 128) return false;
+    const n: usize = @as(usize, @intCast(rows)) * @as(usize, @intCast(topk));
+    const max_slots = kernels.DECODE_ROWS_MAX * @as(usize, @intCast(kernels.REDUCE_MAX_TOPK));
+    if (n < 2 or n > max_slots) return false;
+    const geo = raggedGeometry(rb, topk);
+    const ov = raggedOverrides();
+    return policy.tileMajorAdmitted(geo, ov.funnel_off);
+}
+
 /// The chain `kept` came from, over resolved `slots` (`host_slots`, flat `[rows * topk]`) that differ from its own at the
 /// flat positions `bad` only. Those picks run alone, one row each, and the reduce sums their planes with the kept ones:
 /// the bytes of the whole chain over `slots`, as a pick's plane depends on its expert and its row's input only.
@@ -2255,6 +2285,140 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
     return kernels.downFinishReduceWithShared(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared, gate, false);
 }
 
+/// Computes the routed down-inner planes `[sub_slots.len, rb.hidden]` (f16) for a non-empty subset of picks
+/// `sub_pos[0..m]` (each a flat pick index `0..rows*topk-1`, mapped to input row `sub_pos[j] / topk` and expert
+/// slot `sub_slots[j]`). Bit-identical to the corresponding rows of `moeDecodeClampedWith`'s internal `down`
+/// tensor on the SIMD decode arm (both prepared and unfused).
+pub fn moeDecodeDownSubset(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    rb: *const Ragged,
+    sub_slots: []const u16,
+    sub_pos: []const u32,
+    rows: c_int,
+    topk: c_int,
+    limit: c_int,
+) !mlx.mlx_array {
+    if (limit < -128 or limit > 128) return error.InvalidExl3Clamp;
+    if (rb.prefill_only) return error.Exl3SplitBankIsPrefillOnly;
+    const max_slots = kernels.DECODE_ROWS_MAX * @as(usize, @intCast(kernels.REDUCE_MAX_TOPK));
+    if (sub_slots.len == 0 or sub_slots.len != sub_pos.len or sub_slots.len > max_slots or rows < 1 or rows > kernels.DECODE_ROWS_MAX or topk < 1 or topk > kernels.REDUCE_MAX_TOPK) {
+        return error.BadExl3Shape;
+    }
+    const geo = raggedGeometry(rb, topk);
+    const ov = raggedOverrides();
+    if (!policy.tileMajorAdmitted(geo, ov.funnel_off)) return error.Exl3TileMajorNeedsFunnel;
+    const nslots_full: c_int = rows * topk;
+    const dp = policy.decodePolicy(.none, geo, rows, nslots_full, device.current(), false, ov);
+
+    var s_buf: [max_slots]u32 = undefined;
+    var r_buf: [max_slots]i32 = undefined;
+    const topk_u: u32 = @intCast(topk);
+    for (sub_slots, sub_pos, 0..) |sl, p, j| {
+        s_buf[j] = sl;
+        r_buf[j] = @intCast(p / topk_u);
+    }
+    const nb: c_int = @intCast(sub_slots.len);
+    const side_scope = host_side.enter(s);
+    defer side_scope.end();
+    const slots_a = try host_side.made(mlx.mlx_array_new_data(&s_buf, &[_]c_int{nb}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(slots_a);
+    const rows_a = try host_side.made(mlx.mlx_array_new_data(&r_buf, &[_]c_int{nb}, 1, .int32));
+    defer _ = mlx.mlx_array_free(rows_a);
+    var xr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xr);
+    try mlx.check(mlx.mlx_take_axis(&xr, x, rows_a, 0, s));
+
+    var pc: [max_groups]rg_kernels.RateClass = undefined;
+    var dc: [max_groups]rg_kernels.RateClass = undefined;
+    const pair = classesOf(rb, false, &pc);
+    const downs = classesOf(rb, true, &dc);
+    logEngaged(.decode, rb, pair.len, downs.len);
+    const prepared = dp.prepared;
+    const group: c_int = if (prepared and nb > 1 and nb <= policy.DECODE_GROUP_MAX_SLOTS) dp.group else 0;
+    if (group > 0) kernels.logGroupedEngaged(group);
+    const pair_nsplit: c_int = @intCast(dp.pair_nsplit);
+    const inner = if (prepared) blk: {
+        const prep = try kernels.pairPrepare(s, xr, rb.suh[0], rb.suh[1], slots_a, rb.hidden, nb, 1);
+        defer _ = mlx.mlx_array_free(prep);
+        break :blk try pairPreparedMixed(s, prep, rb, slots_a, if (group > 0) topk else 1, pair, group, pair_nsplit);
+    } else try pairMixed(s, xr, rb, slots_a, 1, pair, pair_nsplit);
+    defer for (inner) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    if (prepared) {
+        const middle = try midMixedSlots(s, inner, rb, slots_a, nb, limit, pair_nsplit);
+        defer _ = mlx.mlx_array_free(middle);
+        prepared_engaged = true;
+        return downPreparedMixed(s, middle, rb, slots_a, downs, group);
+    }
+    return downMixed(s, inner, rb, slots_a, downs, limit, pair_nsplit);
+}
+
+/// Finishes a precomputed-shared (`.array` / `.array_expand`) overlapped decode route whose HIT down-inner
+/// planes are already in `hit_down` (`[hit_pos.len, rb.hidden]` f16 from `cache_ragged`): computes ONLY the
+/// MISS picks (`miss_pos`) from `rb` (`union_ragged`), reassembles `[rows * topk, rb.hidden]` in original
+/// pick order, and runs `downFinishReduceWithShared` / `downFinishReduceSharedExpandWith` bit-identically
+/// to `moeDecodeClampedWith`.
+pub fn moeDecodeClampedOverlapFinish(
+    s: mlx.mlx_stream,
+    x: mlx.mlx_array,
+    rb: *const Ragged,
+    slots: mlx.mlx_array,
+    host_slots: []const u16,
+    scores: mlx.mlx_array,
+    topk: c_int,
+    out_dtype: mlx.mlx_dtype,
+    shared: mlx.mlx_array,
+    limit: c_int,
+    expand: ?StreamExpand,
+    hit_down: mlx.mlx_array,
+    hit_pos: []const u32,
+    miss_pos: []const u32,
+) !mlx.mlx_array {
+    const rows = mlx.getShape(x)[0];
+    const n = host_slots.len;
+    const max_slots = kernels.DECODE_ROWS_MAX * @as(usize, @intCast(kernels.REDUCE_MAX_TOPK));
+    if (!canDecodeSubset(rb, rows, topk, limit) or n != @as(usize, @intCast(rows * topk)) or hit_pos.len == 0 or miss_pos.len == 0 or hit_pos.len > max_slots or miss_pos.len > max_slots) {
+        return error.BadExl3Shape;
+    }
+    var miss_slots: [max_slots]u16 = undefined;
+    for (miss_pos, 0..) |p, j| {
+        if (p >= n) return error.BadExl3Shape;
+        miss_slots[j] = host_slots[p];
+    }
+    const miss_down = try moeDecodeDownSubset(s, x, rb, miss_slots[0..miss_pos.len], miss_pos, rows, topk, limit);
+    defer _ = mlx.mlx_array_free(miss_down);
+
+    const both = try concat(s, &.{ hit_down, miss_down });
+    defer _ = mlx.mlx_array_free(both);
+
+    const live_partition = hit_pos.len + miss_pos.len == n;
+    var gather: [max_slots]i32 = @splat(if (live_partition) -1 else 0);
+    for (hit_pos, 0..) |p, j| {
+        if (p >= n) return error.BadExl3Shape;
+        gather[p] = @intCast(j);
+    }
+    for (miss_pos, 0..) |p, j| {
+        gather[p] = @intCast(hit_pos.len + j);
+    }
+    if (live_partition) {
+        for (gather[0..n]) |g| std.debug.assert(g >= 0);
+    }
+    const side_scope = host_side.enter(s);
+    defer side_scope.end();
+    const gather_a = try host_side.made(mlx.mlx_array_new_data(&gather, &[_]c_int{@intCast(n)}, 1, .int32));
+    defer _ = mlx.mlx_array_free(gather_a);
+    var down = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(down);
+    try mlx.check(mlx.mlx_take_axis(&down, both, gather_a, 0, s));
+
+    if (expand) |e| {
+        return kernels.downFinishReduceSharedExpandWith(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared, e.x, e.post, e.comb, e.fp32);
+    }
+    return kernels.downFinishReduceWithShared(s, down, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype, shared, null, false);
+}
+
 /// `moeDecode` with post-SiLU clamped SwiGLU (`min(silu(g), limit) * clamp(u, -limit, limit)`) for positive `limit` (`1..128`).
 pub fn moeDecodePostSiluClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, scores: mlx.mlx_array, topk: c_int, out_dtype: mlx.mlx_dtype, shared: ?mlx.mlx_array, gate: ?mlx.mlx_array, limit: c_int) !mlx.mlx_array {
     return moeDecodeClampedWith(s, x, rb, slots, scores, topk, out_dtype, shared, gate, try root.signedClampLimit(.post_silu, limit), .{ .routed_nax_off = true });
@@ -2740,7 +2904,7 @@ const GemmSimdmatRgKey = struct {
 };
 
 var gemm_simdmat_rg_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var gemm_simdmat_rg_cfgs: kernel_src.CfgCache(GemmSimdmatRgKey, 16) = .{};
+var gemm_simdmat_rg_cfgs: kernel_src.CfgCache(GemmSimdmatRgKey, 64) = .{};
 
 fn buildGemmSimdmatRgJitHeader(a: std.mem.Allocator) ![:0]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -3048,6 +3212,12 @@ fn combinedPlane(s: mlx.mlx_stream, planes: *GroupPlanes, sorted: mlx.mlx_array,
     return combine(s, planes.arr[0..planes.made], sorted, rb.meta);
 }
 
+fn drainStages(rb: *const Ragged, stages: FillStages) !void {
+    var groups: usize = 0;
+    for (rb.origin[0..rb.count]) |o| groups = @max(groups, @as(usize, o) + 1);
+    for (0..groups) |group| try stages.group(stages.ctx, group);
+}
+
 /// Where a prefill chain gets its bank and its gate and up planes: from a bank already filled, or read stage by stage
 /// as the chain asks (`FillStages`), each group's GEMMs handed to the GPU as its experts land.
 const PlaneSource = union(enum) {
@@ -3075,6 +3245,17 @@ const PlaneSource = union(enum) {
                 return .{ .gate = gate, .up = up };
             },
             .staged => |st| {
+                if (w.compact) {
+                    try drainStages(rb, st);
+                    var gate = try gemmPlanes(s, xg.*.?, rb, 0, sorted, w, win, null);
+                    errdefer gate.deinit();
+                    xg.*.?.deinit();
+                    xg.* = null;
+                    const up = try gemmPlanes(s, xu.*.?, rb, 1, sorted, w, win, null);
+                    xu.*.?.deinit();
+                    xu.* = null;
+                    return .{ .gate = gate, .up = up };
+                }
                 const res = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
                 xg.*.?.deinit();
                 xg.* = null;
@@ -3099,6 +3280,17 @@ const PlaneSource = union(enum) {
                 return .{ .gate = g, .up = u };
             },
             .staged => |st| {
+                if (w.compact) {
+                    try drainStages(rb, st);
+                    const g = try groupedGemm(s, xg.*.?, rb, 0, sorted, w, win, null);
+                    errdefer _ = mlx.mlx_array_free(g);
+                    xg.*.?.deinit();
+                    xg.* = null;
+                    const u = try groupedGemm(s, xu.*.?, rb, 1, sorted, w, win, null);
+                    xu.*.?.deinit();
+                    xu.* = null;
+                    return .{ .gate = g, .up = u };
+                }
                 var planes = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
                 xg.*.?.deinit();
                 xg.* = null;
@@ -3162,7 +3354,7 @@ fn moePrefillFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slo
     logEngaged(.prefill, rb, 0, 0);
     const use_i8 = !force_bf16 and rateGroupsInt8Serves(rb, kernels.activeDecode());
     const win = if (use_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
-    const unified_rg = (src == .filled and src.filled.early == null) and !use_i8 and canUseUnifiedSimdmatRg(rb, kernels.activeDecode());
+    const unified_rg = (src == .staged or src.filled.early == null) and !use_i8 and canUseUnifiedSimdmatRg(rb, kernels.activeDecode());
     var sw = try sortAndWindowsCompact(s, rb, slots, n, win, unified_rg);
     sw.w.sparse_verify = use_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (use_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
@@ -3491,7 +3683,7 @@ fn moePrefillSharedFusedFromWith(s: mlx.mlx_stream, x: mlx.mlx_array, src: Plane
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
     const win = if (routed_i8) kernels.GEMM_I8_WINDOW_MAX_ROWS else kernels.gemmWindowRows();
-    const unified_rg = (src == .filled and src.filled.early == null) and !routed_i8 and canUseUnifiedSimdmatRg(rb, routed_dec);
+    const unified_rg = (src == .staged or src.filled.early == null) and !routed_i8 and canUseUnifiedSimdmatRg(rb, routed_dec);
     var sw = try sortAndWindowsCompact(s, rb, slots, n, win, unified_rg);
     sw.w.sparse_verify = routed_i8 and bn128.preferFor(rows, rb.experts, topk, if (rb.tile_major) .tile_major else .pack);
     sw.w.moe_i8_schedule = if (routed_i8) (if (sw.w.sparse_verify) .bm16_bn128 else policy.moeI8ScheduleFor(rows, rb.experts, topk, rb.tile_major, device.current().class)) else null;
