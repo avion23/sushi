@@ -5729,3 +5729,143 @@ pub fn checkWideVerify(comptime ragged: bool) !void {
         }
     }
 }
+
+test "exl3 rate groups: unified single-launch GEMM_SIMDMAT_RG matches per-group reference bit-for-bit across PAIR1 K=3.5, SPEC1, pack/tile_major, WIN=16/32, grid_yx, engine & MLX" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ms = mlx.gpuStream();
+
+    var env: kernels.SimdOnly = .{};
+    env.force();
+    defer env.restore();
+    const prev_smat = kernels.gemm_simdmat_force;
+    const prev_fast = kernels.prefill_fast_override;
+    const prev_rg = rg.unified_simdmat_rg_force;
+    const prev_win = kernels.gemm_win_cached;
+    const prev_eng = mlx.engine.enabled;
+    defer {
+        kernels.gemm_simdmat_force = prev_smat;
+        kernels.prefill_fast_override = prev_fast;
+        rg.unified_simdmat_rg_force = prev_rg;
+        kernels.gemm_win_cached = prev_win;
+        mlx.engine.enabled = prev_eng;
+        kernels.setDecodeParams(.mul1);
+    }
+    kernels.gemm_simdmat_force = true;
+
+    const Case = struct {
+        dec: exl3.Decode,
+        rates: []const [3]u32,
+        experts: []const u32,
+        tile_major: bool,
+        win: c_int,
+        grid_yx: bool,
+        use_engine: bool,
+        seed: u64,
+    };
+    const r_p1 = [_][3]u32{ .{ 48, 56, 48 }, .{ 56, 56, 64 }, .{ 64, 48, 56 } };
+    const e_p1 = [_]u32{ 6, 8, 6 };
+    const r_s1 = [_][3]u32{ .{ 32, 64, 80 }, .{ 64, 96, 32 }, .{ 96, 32, 128 }, .{ 80, 128, 64 } };
+    const e_s1 = [_]u32{ 5, 4, 5, 4 };
+
+    const cases = [_]Case{
+        // Cooler engine (sushi.metallib) — PAIR1 K=3.5 pack & tile_major, w16 & w16_18, WIN=32 & WIN=16, grid_yx on & off
+        .{ .dec = .{ .codebook = .pair1, .window = .w16 }, .rates = &r_p1, .experts = &e_p1, .tile_major = false, .win = 32, .grid_yx = true, .use_engine = true, .seed = 0xD410 },
+        .{ .dec = .{ .codebook = .pair1, .window = .w16_18 }, .rates = &r_p1, .experts = &e_p1, .tile_major = true, .win = 16, .grid_yx = true, .use_engine = true, .seed = 0xD411 },
+        .{ .dec = .{ .codebook = .pair1, .window = .w16 }, .rates = &r_p1, .experts = &e_p1, .tile_major = true, .win = 32, .grid_yx = false, .use_engine = true, .seed = 0xD412 },
+        // Cooler engine — 4-group SPEC1-w15 across vectorized N=32/64/80/96/128
+        .{ .dec = exl3.Decode.tabled(.spec1, .w15), .rates = &r_s1, .experts = &e_s1, .tile_major = false, .win = 32, .grid_yx = true, .use_engine = true, .seed = 0xD413 },
+        .{ .dec = exl3.Decode.tabled(.spec1, .w15), .rates = &r_s1, .experts = &e_s1, .tile_major = true, .win = 16, .grid_yx = true, .use_engine = true, .seed = 0xD414 },
+        // Plain MLX JIT — verifies unified header + zero combine even off-engine!
+        .{ .dec = .{ .codebook = .pair1, .window = .w16 }, .rates = &r_p1, .experts = &e_p1, .tile_major = true, .win = 32, .grid_yx = true, .use_engine = false, .seed = 0xD415 },
+        .{ .dec = exl3.Decode.tabled(.spec1, .w15), .rates = &r_s1, .experts = &e_s1, .tile_major = false, .win = 32, .grid_yx = true, .use_engine = false, .seed = 0xD416 },
+    };
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    for (cases) |c| {
+        kernels.setDecodeParams(c.dec);
+        kernels.gemm_win_cached = c.win;
+        kernels.prefill_fast_override = c.grid_yx;
+        mlx.engine.enabled = c.use_engine;
+        const s = if (c.use_engine) mlx.engine.stream() else ms;
+        const scope = if (c.use_engine) mlx.engine.enter(s) else null;
+        defer if (scope) |sc| sc.end();
+        defer if (c.use_engine) side_cache.dropAll(1);
+
+        var f = try Fixture.init(alloc, s, .{
+            .hidden = 256,
+            .inter = 256,
+            .rates = c.rates,
+            .experts = c.experts,
+            .rows = 37,
+            .topk = 6,
+            .seed = c.seed,
+            .banks = .{ 0.0126, 1.03, 0.0083, 1.009 },
+            .x_scale = 200,
+        });
+        defer f.deinit();
+
+        var rb_tm: ?rg.Ragged = null;
+        var tm_banks: [rg.max_groups]root.Bank = undefined;
+        var tm_made: usize = 0;
+        defer {
+            if (rb_tm) |*r| r.deinit();
+            for (0..tm_made) |g| {
+                inline for (.{ tm_banks[g].gate, tm_banks[g].up, tm_banks[g].down }) |p| {
+                    _ = mlx.mlx_array_free(p.trellis);
+                }
+            }
+        }
+        const rb_ptr: *const rg.Ragged = if (c.tile_major) blk: {
+            const layout = @import("layout.zig");
+            for (0..f.rb.count) |g| {
+                tm_banks[g] = f.banks[g];
+                for (0..3) |pi| {
+                    const p = rg.projPtr(&f.banks[g], pi).*;
+                    const sh = mlx.getShape(p.trellis);
+                    const e_cnt: usize = @intCast(sh[0]);
+                    const it: usize = @intCast(sh[1]);
+                    const ot: usize = @intCast(sh[2]);
+                    const n_hw: usize = @intCast(sh[3]);
+                    const per = it * ot * n_hw;
+                    const dst = try alloc.alloc(u16, e_cnt * per);
+                    for (0..e_cnt) |ei| layout.tileMajor(u16, dst[ei * per ..][0..per], f.words[g][pi][ei * per ..][0..per], it, ot, n_hw);
+                    rg.projPtr(&tm_banks[g], pi).trellis = try host_side.made(mlx.mlx_array_new_data(dst.ptr, sh.ptr, 4, .uint16));
+                }
+                tm_made += 1;
+            }
+            var r = try rg.Ragged.init(s, tm_banks[0..f.rb.count]);
+            r.tile_major = true;
+            rb_tm = r;
+            break :blk &rb_tm.?;
+        } else &f.rb;
+
+        // Reference: legacy per-group GEMM_SIMDMAT path.
+        rg.unified_simdmat_rg_force = false;
+        const calls_before_ref = rg.unified_simdmat_rg_calls;
+        const ref = try rg.moePrefillClamped(s, f.x, rb_ptr, f.slots, f.scores, f.topk(), 10);
+        defer _ = mlx.mlx_array_free(ref);
+        try t.expectEqual(calls_before_ref, rg.unified_simdmat_rg_calls);
+
+        // Unified single-launch mixed-rate GEMM_SIMDMAT_RG: MUST engage (3 launches: gate/up/down),
+        // MUST emit zero combines (even on MLX!), and MUST match per-group reference bit-for-bit.
+        rg.unified_simdmat_rg_force = null;
+        try t.expect(rg.canUseUnifiedSimdmatRg(rb_ptr, c.dec));
+        const calls_before = rg.unified_simdmat_rg_calls;
+        const combines_before = rg.combineCount();
+        const got = try rg.moePrefillClamped(s, f.x, rb_ptr, f.slots, f.scores, f.topk(), 10);
+        defer _ = mlx.mlx_array_free(got);
+        try t.expectEqual(calls_before + 3, rg.unified_simdmat_rg_calls);
+        try t.expectEqual(combines_before, rg.combineCount());
+
+        var c_ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_ref);
+        var c_got = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(c_got);
+        const pair = try bytesPair(s, ref, got, &c_ref, &c_got);
+        try t.expectEqualSlices(u8, pair[0], pair[1]);
+    }
+}

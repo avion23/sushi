@@ -1066,8 +1066,9 @@ pub fn rowsGeometry(
     const nax = nax_want and naxAvailable(profile, overrides);
     // Off-NAX: keep scalar `ROWS_SOURCE` at `1..8` rows on trunk/head (1.2-1.7x faster than `simdgroup_matrix`
     // at `rows=1..4` and bit-identical across `1..8`), switching to `ROWS_SMAT` at `9..16` (1.8-9.2x faster than
-    // `gemm_simdmat`) and on Qwen4 shared-expert banks (`1..16`, matching `shared_trellis` Part-B bit-for-bit).
-    const smat_auto = !isVocabHeadGeometry(in_dim, out_dim, groups) and
+    // `gemm_simdmat`, including DSv4.1/Hy4 vocab heads when `lm_head_nax` / `lm_head_nax_all` opts them in) and
+    // on Qwen4 shared-expert banks (`1..16`, matching `shared_trellis` Part-B bit-for-bit).
+    const smat_auto = (!isVocabHeadGeometry(in_dim, out_dim, groups) or mode.lm_head_nax or mode.lm_head_nax_all) and
         (rows > PROJECT_ROWS_MAX or isSharedExpertTrellisGeometry(in_dim, out_dim, groups)) and
         (nax_force orelse true);
     const smat = if (nax) false else (overrides.smat_force orelse smat_auto);
@@ -1572,9 +1573,20 @@ test "exl3 policy: NAX_TUNED and NAX_ULTRA_K6 dense-rows geometry across GPU cla
             const g_sh = rowsGeometry(sh[0], sh[1], 1, 1, 80, exact_wide, p, null, null, .{});
             try t.expect(!g_sh.nax and g_sh.smat and g_sh.tgrp == 4 and g_sh.kph == 1 and g_sh.nsplit >= 2 and !rowsFolds(g_sh));
         }
-        // DSv41 vocab head stays scalar SIMD (!smat) across all widths, folded at nsplit=1.
+        // DSv41 vocab head stays scalar SIMD (!smat) under exact mode, and engages ROWS_SMAT at 9..16 rows
+        // (folded at nsplit=1) when `lm_head_nax` or `lm_head_nax_all` opts in while keeping 1..8 scalar.
         const g_vh = rowsGeometry(5120, 129280, 9, 1, 96, exact_wide, p, null, null, .{});
         try t.expect(!g_vh.nax and !g_vh.smat and g_vh.tgrp == 4 and g_vh.kph == 2 and g_vh.nsplit == 1 and rowsFolds(g_vh));
+        const lm_smat_mode: RowsMode = .{ .exact = true, .wide = true, .lm_head_nax = true };
+        const lm_smat_all: RowsMode = .{ .exact = true, .wide = true, .lm_head_nax_all = true };
+        for ([_]RowsMode{ lm_smat_mode, lm_smat_all }) |lm_m| {
+            const g_vh8 = rowsGeometry(5120, 129280, 8, 1, 96, lm_m, p, null, null, .{});
+            try t.expect(!g_vh8.nax and !g_vh8.smat and g_vh8.tgrp == 4 and g_vh8.kph == 2 and g_vh8.nsplit == 1 and rowsFolds(g_vh8));
+            for ([_]c_int{ 9, 12, 16 }) |r| {
+                const g_vh_sm = rowsGeometry(5120, 129280, r, 1, 96, lm_m, p, null, null, .{});
+                try t.expect(!g_vh_sm.nax and g_vh_sm.smat and g_vh_sm.tgrp == 4 and g_vh_sm.kph == 1 and g_vh_sm.nsplit == 1 and rowsFolds(g_vh_sm));
+            }
+        }
         // Explicit smat_force overrides default routing.
         const g_sc = rowsGeometry(2560, 16384, 16, 1, 80, exact_wide, p, null, null, .{ .smat_force = false });
         try t.expect(!g_sc.nax and !g_sc.smat and g_sc.tgrp == 4 and g_sc.kph == 2 and g_sc.nsplit == 5);

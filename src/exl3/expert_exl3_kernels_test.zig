@@ -8295,3 +8295,120 @@ test "splithunt2: GEMM_NAX_I8_SOURCE must write ODIM%4!=0 remainder columns inst
         try t.expectEqual(@as(f32, 0.0), data[c]);
     }
 }
+
+test "exl3 GEMM_SIMDMAT v2: K=64 staging, tail K, WIN=16/32, grid_yx bit-identity, PAIR1 K=3.5, and scalar N=32/64/96/128" {
+    const t = std.testing;
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    const prev_prefill_fast = kernels.prefill_fast_override;
+    defer kernels.prefill_fast_override = prev_prefill_fast;
+    defer kernels.gemm_simdmat_force = null;
+    defer kernels.setDecodeParams(.mul1);
+
+    const w15_spec1 = exl3.Decode.tabled(.spec1, .w15);
+    const pair1_w16: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    const smat_only = [_]GemmArmSpec{.{ .simd_only = true, .simdmat = true }};
+
+    // 1. Parity across non-64-aligned K (tail-only K=16, K=48; main+tail K=80), K=128/256,
+    //    WIN=16 and WIN=32, scalar N=32/64/96/128 and PAIR1 K=3.5 (N=56) + N=64, with grid_yx ON.
+    kernels.prefill_fast_override = true;
+    try sortedGemmParityArms(.{ .n = 32 }, w15_spec1, 16, 0xA001, .{ .in_dim = 16, .out_dim = 128 }, &smat_only);
+    try sortedGemmParityArms(.{ .n = 64 }, w15_spec1, 32, 0xA002, .{ .in_dim = 48, .out_dim = 256, .aligned = false }, &smat_only);
+    try sortedGemmParityArms(.{ .n = 96 }, w15_spec1, 32, 0xA003, .{ .in_dim = 80, .out_dim = 256 }, &smat_only);
+    try sortedGemmParityArms(.{ .n = 128 }, w15_spec1, 16, 0xA004, .{ .in_dim = 128, .out_dim = 256, .aligned = false }, &smat_only);
+    try sortedGemmParityArms(.{ .n = 56 }, pair1_w16, 32, 0xA005, .{ .in_dim = 256, .out_dim = 256 }, &smat_only);
+    try sortedGemmParityArms(.{ .n = 56 }, pair1_w16, 16, 0xA006, .{ .in_dim = 80, .out_dim = 128, .aligned = false }, &smat_only);
+    try sortedGemmParityArms(.{ .n = 64 }, pair1_w16, 32, 0xA007, .{ .in_dim = 256, .out_dim = 128 }, &smat_only);
+
+    // 2. Bit-for-bit identity between grid_yx=false and grid_yx=true across both WIN=16 and WIN=32,
+    //    both .pack and .tile_major, on PAIR1 K=3.5 (N=56) and scalar N=96 with odd run lengths.
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+
+    var env: kernels.SimdOnly = .{};
+    env.force();
+    defer env.restore();
+    kernels.gemm_simdmat_force = true;
+
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var prng = std.Random.DefaultPrng.init(0x5A17_0002);
+    const rnd = prng.random();
+
+    const cases = [_]struct { dec: exl3.Decode, n: u32, in_dim: usize, out_dim: usize, win: c_int }{
+        .{ .dec = pair1_w16, .n = 56, .in_dim = 256, .out_dim = 256, .win = 32 },
+        .{ .dec = pair1_w16, .n = 56, .in_dim = 80, .out_dim = 256, .win = 16 },
+        .{ .dec = w15_spec1, .n = 96, .in_dim = 144, .out_dim = 256, .win = 32 },
+    };
+    const runs = [_]u32{ 1, 7, 8, 9, 15, 16, 17, 25, 31, 33 };
+    var total_rows: usize = 0;
+    for (runs) |r| total_rows += r;
+    const experts: usize = 4;
+    const ids = try alloc.alloc(u32, total_rows);
+    {
+        var off: usize = 0;
+        for (runs, 0..) |r, idx| {
+            const e: u32 = @intCast(idx % experts);
+            for (0..r) |j| ids[off + j] = e;
+            off += r;
+        }
+    }
+    const eids = try host_side.made(mlx.mlx_array_new_data(ids.ptr, &.{@intCast(total_rows)}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(eids);
+
+    for (cases) |c| {
+        kernels.setDecodeParams(c.dec);
+        const it = c.in_dim / 16;
+        const ot = c.out_dim / 16;
+        const per = it * ot * c.n;
+        const pack = try alloc.alloc(u16, experts * per);
+        for (pack) |*v| v.* = @truncate(rnd.int(u32));
+        const major = try alloc.alloc(u16, pack.len);
+        for (0..experts) |e| @import("layout.zig").tileMajor(u16, major[e * per ..][0..per], pack[e * per ..][0..per], it, ot, c.n);
+        const dims = [_]c_int{ @intCast(experts), @intCast(it), @intCast(ot), @intCast(c.n) };
+        const tr_pack = try host_side.made(mlx.mlx_array_new_data(pack.ptr, &dims, 4, .uint16));
+        defer _ = mlx.mlx_array_free(tr_pack);
+        const tr_tm = try host_side.made(mlx.mlx_array_new_data(major.ptr, &dims, 4, .uint16));
+        defer _ = mlx.mlx_array_free(tr_tm);
+        const xh = try alloc.alloc(u16, total_rows * c.in_dim);
+        for (xh) |*v| v.* = exl3.f32ToF16Bits(rnd.float(f32) * 2 - 1);
+        const x = try host_side.made(mlx.mlx_array_new_data(xh.ptr, &.{ @intCast(total_rows), @intCast(c.in_dim) }, 2, .float16));
+        defer _ = mlx.mlx_array_free(x);
+        const tab = try kernels.gemmWindowTable(s, eids, @intCast(total_rows), c.win, true);
+        defer _ = mlx.mlx_array_free(tab.starts);
+        defer _ = mlx.mlx_array_free(tab.nlives);
+        try t.expect(kernels.gemmGridYx(@intCast(c.in_dim), @intCast(c.out_dim), tab.nwin, c.win));
+
+        for ([_]struct { order: kernels.TileOrder, tr: mlx.mlx_array }{
+            .{ .order = .pack, .tr = tr_pack },
+            .{ .order = .tile_major, .tr = tr_tm },
+        }) |ord| {
+            kernels.prefill_fast_override = false;
+            const y_xy = try kernels.innerGemmSortedTableOrdered(s, x, ord.tr, eids, c.win, true, tab, ord.order);
+            defer _ = mlx.mlx_array_free(y_xy);
+            kernels.prefill_fast_override = true;
+            const y_yx = try kernels.innerGemmSortedTableOrdered(s, x, ord.tr, eids, c.win, true, tab, ord.order);
+            defer _ = mlx.mlx_array_free(y_yx);
+
+            var c_xy = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_xy);
+            var c_yx = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_yx);
+            try mlx.check(mlx.mlx_contiguous(&c_xy, y_xy, false, s));
+            try mlx.check(mlx.mlx_contiguous(&c_yx, y_yx, false, s));
+            const eval_v = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{ c_xy, c_yx }, 2);
+            defer _ = mlx.mlx_vector_array_free(eval_v);
+            try mlx.check(mlx.mlx_eval(eval_v));
+
+            const len = total_rows * c.out_dim * 2;
+            const b_xy: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c_xy) orelse return error.Unreadable);
+            const b_yx: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(c_yx) orelse return error.Unreadable);
+            try t.expectEqualSlices(u8, b_xy[0..len], b_yx[0..len]);
+        }
+    }
+}
