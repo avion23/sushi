@@ -3668,7 +3668,7 @@ pub fn attnFusedPacked(sc: *Scope, sink: A, q: A, keys_w: A, wp: usize, window: 
     const L = dim(q, 0);
     const H = dim(q, 1);
     const d = dim(q, 2);
-    if (group < 8 or group % 8 != 0 or dim(codes, 1) * 2 != d or d % group != 0) return error.TensorShape;
+    if (group < 8 or group % 8 != 0 or dim(codes, 1) * 2 != d or d % group != 0 or dim(scales, 1) * group != d or dim(codes, 0) != dim(scales, 0)) return error.TensorShape;
     const dt = mlx.mlx_array_dtype(q);
     const keys = try sc.astype(keys_w, dt);
     const K = dim(topk, 1);

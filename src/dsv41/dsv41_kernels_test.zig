@@ -5507,3 +5507,76 @@ test "dsv41 attnDecodeSplit NAX: non-finite score does not poison tile or split"
         for (0..H) |h| try testing.expectApproxEqAbs(@as(f32, 1.0), got_ds[h * D + 1], 1e-2);
     }
 }
+
+test "dsv41 attnFusedPacked: fusedHeads slices packed store to live comp_n < cap and rejects mismatched codes/scales" {
+    try mlx.requireGpu();
+    const store_mod = @import("dsv41_store.zig");
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const D: usize = 256;
+    const H: usize = 16;
+    const L: usize = 20;
+    const wp: usize = 8;
+    const window: usize = 16;
+    const cap: usize = 256;
+    const used: usize = 24;
+    const comp_n: usize = 16;
+    const K: usize = 32;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+
+    const q = try trialValues(&sc, &.{ ci(L), ci(H), ci(D) }, .bfloat16, 0xb101, 0.8);
+    const keys = try trialValues(&sc, &.{ ci(wp + L), ci(D) }, .bfloat16, 0xb102, 0.8);
+    const sink = try trialValues(&sc, &.{ 1, ci(H), 1 }, .bfloat16, 0xb103, 0.5);
+
+    var store = store_mod.Rows{
+        .width = D,
+        .dtype = .bfloat16,
+        .pack = .{ .mode = .fp4_e4m3, .group = 16 },
+    };
+    defer store.deinit();
+    try store.growTo(cap, s, true);
+    const live_rows = try trialValues(&sc, &.{ ci(comp_n), ci(D) }, .bfloat16, 0xb104, 0.8);
+    try store.append(&sc, live_rows);
+    // Append distinct high-magnitude rows in [comp_n, used) and leave [used, cap) allocated:
+    // none of [comp_n, cap) may be read when `picks.comp_n == comp_n`.
+    const tail_rows = try trialValues(&sc, &.{ ci(used - comp_n), ci(D) }, .bfloat16, 0xb105, 50.0);
+    try store.append(&sc, tail_rows);
+    try testing.expectEqual(used, store.used);
+    try testing.expect(store.cap >= cap);
+
+    var tk_h: [L * K]i32 = undefined;
+    for (&tk_h, 0..) |*v, i| {
+        v.* = switch (i % 6) {
+            0 => -1,
+            1 => @intCast(comp_n), // OOB relative to comp_n, in-bounds relative to used/cap
+            2 => @intCast(used + 7), // OOB relative to used, in-bounds relative to cap
+            else => @intCast((i * 5) % comp_n),
+        };
+    }
+    const topk = try sc.ints(&tk_h, &.{ ci(L), ci(K) });
+
+    // Reference: explicit slice to [0, comp_n) passed directly to attnFusedPacked.
+    const live_codes = try sc.slice(store.buf.array, 0, 0, comp_n);
+    const live_scales = try sc.slice(store.sbuf.array, 0, 0, comp_n);
+    const want = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, live_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+    const got = try sc_mod.hostF32(try mla_mod.fusedHeads(&sc, sink, q, keys, wp, window, .{ .topk = topk, .store = &store, .comp_n = comp_n }, scale, .float32, null, false));
+    try testing.expectEqualSlices(f32, want, got);
+
+    // Without comp_n override, fusedHeads falls back to store.used (still < cap) and ignores [used, cap).
+    const used_codes = try sc.slice(store.buf.array, 0, 0, used);
+    const used_scales = try sc.slice(store.sbuf.array, 0, 0, used);
+    const want_used = try sc_mod.hostF32(try kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, used_codes, used_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+    const got_used = try sc_mod.hostF32(try mla_mod.fusedHeads(&sc, sink, q, keys, wp, window, .{ .topk = topk, .store = &store }, scale, .float32, null, false));
+    try testing.expectEqualSlices(f32, want_used, got_used);
+
+    // Mismatched codes/scales row count is rejected loudly.
+    try testing.expectError(error.TensorShape, kernels.attnFusedPacked(&sc, sink, q, keys, wp, window, live_codes, used_scales, .fp4_e4m3, 16, topk, scale, .float32, null, false));
+}
