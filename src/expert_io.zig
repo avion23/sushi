@@ -307,19 +307,31 @@ pub const CancelWatch = struct {
 
 pub const FillOptions = struct {
     workers: usize = 8,
-    queue_capacity: usize = 1,
+    queue_capacity: usize = 64,
     bounce_cap: usize = 16 * 1024 * 1024,
     coalesce_max: u64 = 16 * 1024 * 1024,
     force_bounce: bool = false,
     priority: FillPriority = .serving,
 };
 
+const WorkerStats = struct {
+    bytes_read: u64 = 0,
+    bytes_issued: u64 = 0,
+    bytes_bounced: u64 = 0,
+    bytes_reshuffled: u64 = 0,
+    reads_direct: u64 = 0,
+    reads_issued: u64 = 0,
+    pread_ns: u64 = 0,
+};
+
 const Worker = struct {
+    pushed: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
+    taken: std.atomic.Value(usize) = .init(0),
+    completed: std.atomic.Value(usize) = .init(0),
+    start: usize = 0,
     end: usize = 0,
-    pushed: usize = 0,
-    taken: usize = 0,
-    completed: usize = 0,
     bytes: u64 = 0,
+    local_stats: WorkerStats = .{},
     bounce: []align(align_bytes) u8 = &.{},
     /// Page-aligned window for `uncached_read` when a job's payload does not fit
     /// the bounce capacity with its alignment padding (see `runJob`).
@@ -335,14 +347,19 @@ pub const FillPool = struct {
     cv: std.Io.Condition = .init,
     quit: bool = false,
     cancel: bool = false,
-    cancel_flag: std.atomic.Value(bool) = .init(false),
+    cancel_flag: std.atomic.Value(bool) align(std.atomic.cache_line) = .init(false),
+    skipped_cancelled_flag: std.atomic.Value(bool) = .init(false),
+    submitter_waiting: std.atomic.Value(bool) = .init(false),
+    accepted_atomic: std.atomic.Value(u64) = .init(0),
+    max_depth_atomic: std.atomic.Value(usize) = .init(0),
+    completed_jobs: std.atomic.Value(usize) = .init(0),
     cancel_watch: ?CancelWatch = null,
     skipped_cancelled: bool = false,
+    total_jobs: usize = 0,
+    workers_in_batch: usize = 0,
     files: []const std.c.fd_t = &.{},
     plan: ?*const FillPlan = null,
     failure: ?FillFailure = null,
-    accepted: u64 = 0,
-    max_depth: usize = 0,
     stats_acc: FillStats = .{},
     batch_id: u64 = 0,
     dev_cache_fds: [32]std.c.fd_t = @splat(-1),
@@ -424,17 +441,11 @@ pub const FillPool = struct {
     }
 
     pub fn maxQueueDepth(self: *FillPool) usize {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        return self.max_depth;
+        return self.max_depth_atomic.load(.acquire);
     }
 
     pub fn acceptedCount(self: *FillPool) u64 {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        defer self.mu.unlock(io);
-        return self.accepted;
+        return self.accepted_atomic.load(.acquire);
     }
 
     pub fn firstFailure(self: *FillPool) ?FillFailure {
@@ -473,6 +484,52 @@ pub const FillPool = struct {
         self.mu.unlock(io);
     }
 
+    fn updateMaxDepth(self: *FillPool, depth: usize) void {
+        var cur = self.max_depth_atomic.load(.acquire);
+        while (depth > cur) {
+            cur = self.max_depth_atomic.cmpxchgWeak(cur, depth, .acq_rel, .acquire) orelse break;
+        }
+    }
+
+    fn tryClaimFrom(w: *Worker) ?usize {
+        while (true) {
+            const pushed = w.pushed.load(.acquire);
+            const cur = w.taken.load(.acquire);
+            if (cur >= pushed) return null;
+            if (w.taken.cmpxchgWeak(cur, cur + 1, .acq_rel, .acquire) == null) {
+                return cur;
+            }
+        }
+    }
+
+    /// Lock-free job claim with work stealing: first claims from the worker's own partition;
+    /// once the worker's partition is exhausted (`taken >= end`), steals published jobs from
+    /// sibling workers in round-robin order to eliminate straggler tails.
+    fn tryClaimJob(self: *FillPool, worker: usize) ?struct { index: usize, owner: usize } {
+        if (tryClaimFrom(&self.workers[worker])) |idx| {
+            return .{ .index = idx, .owner = worker };
+        }
+        if (self.workers[worker].taken.load(.acquire) >= self.workers[worker].end) {
+            const nw = self.workers.len;
+            var off: usize = 1;
+            while (off < nw) : (off += 1) {
+                const victim = (worker + off) % nw;
+                if (tryClaimFrom(&self.workers[victim])) |idx| {
+                    return .{ .index = idx, .owner = victim };
+                }
+            }
+        }
+        return null;
+    }
+
+    fn hasClaimableWorkLocked(self: *const FillPool) bool {
+        if (self.plan == null or self.total_jobs == 0) return false;
+        for (self.workers) |*w| {
+            if (w.taken.load(.acquire) < w.pushed.load(.acquire)) return true;
+        }
+        return false;
+    }
+
     pub fn submit(self: *FillPool, files: []const std.c.fd_t, plan: *const FillPlan) !void {
         return self.submitWithWatch(files, plan, null);
     }
@@ -486,9 +543,13 @@ pub const FillPool = struct {
         self.cancel_flag.store(false, .release);
         self.cancel_watch = watch;
         self.skipped_cancelled = false;
+        self.skipped_cancelled_flag.store(false, .release);
         self.failure = null;
-        self.accepted = 0;
-        self.max_depth = 0;
+        self.accepted_atomic.store(0, .release);
+        self.max_depth_atomic.store(0, .release);
+        self.total_jobs = plan.jobs.len;
+        self.completed_jobs.store(0, .release);
+        self.submitter_waiting.store(false, .release);
         if (timeline.enabled()) {
             self.batch_id = timeline.nextBatchId();
             const n_cache = @min(files.len, self.dev_cache_fds.len);
@@ -502,38 +563,58 @@ pub const FillPool = struct {
         } else {
             self.batch_id = 0;
         }
+        var remaining = false;
+        var init_max_depth: usize = 0;
         for (self.workers, 0..) |*w, i| {
-            w.end = plan.bounds[i + 1];
-            w.pushed = plan.bounds[i];
-            w.taken = plan.bounds[i];
-            w.completed = plan.bounds[i];
+            const start = plan.bounds[i];
+            const end = plan.bounds[i + 1];
+            const first_push = @min(end, start + self.opts.queue_capacity);
+            w.start = start;
+            w.end = end;
+            w.taken.store(start, .monotonic);
+            w.completed.store(start, .monotonic);
+            w.pushed.store(first_push, .release);
+            const depth = first_push - start;
+            if (depth > init_max_depth) init_max_depth = depth;
+            if (first_push < end) remaining = true;
         }
-        self.cv.broadcast(io);
-        while (!self.cancel) {
+        self.max_depth_atomic.store(init_max_depth, .release);
+        if (plan.jobs.len > 0) {
+            if (remaining) self.submitter_waiting.store(true, .release);
+            self.cv.broadcast(io);
+        }
+        // Backpressure loop: runs ONLY when a worker partition exceeds `opts.queue_capacity`
+        // (skipped completely on steady-state serving fills with default `queue_capacity = 64`).
+        while (remaining and !self.cancel) {
             if (self.isCancelled()) {
                 self.cancel = true;
+                self.cancel_flag.store(true, .release);
                 self.cv.broadcast(io);
                 break;
             }
-            var remaining = false;
+            remaining = false;
             var pushed_any = false;
             for (self.workers) |*w| {
-                if (w.pushed >= w.end) continue;
-                remaining = true;
-                if (w.pushed - w.taken < self.opts.queue_capacity) {
-                    w.pushed += 1;
+                const cur_pushed = w.pushed.load(.acquire);
+                if (cur_pushed >= w.end) continue;
+                const cur_taken = w.taken.load(.acquire);
+                const avail = self.opts.queue_capacity -| (cur_pushed - cur_taken);
+                if (avail > 0) {
+                    const next_pushed = @min(w.end, cur_pushed + avail);
+                    w.pushed.store(next_pushed, .release);
                     pushed_any = true;
-                    const depth = w.pushed - w.completed;
-                    if (depth > self.max_depth) self.max_depth = depth;
+                    const cur_completed = w.completed.load(.acquire);
+                    self.updateMaxDepth(next_pushed - cur_completed);
+                    if (next_pushed < w.end) remaining = true;
+                } else {
+                    remaining = true;
                 }
             }
+            if (pushed_any) self.cv.broadcast(io);
             if (!remaining) break;
-            if (pushed_any) {
-                self.cv.broadcast(io);
-            } else {
-                self.cv.wait(io, &self.mu) catch {};
-            }
+            if (!pushed_any) self.cv.wait(io, &self.mu) catch {};
         }
+        self.submitter_waiting.store(false, .release);
         self.mu.unlock(io);
     }
 
@@ -544,23 +625,17 @@ pub const FillPool = struct {
             const cancelled_now = self.cancel or self.isCancelled();
             if (cancelled_now and !self.cancel) {
                 self.cancel = true;
+                self.cancel_flag.store(true, .release);
                 self.cv.broadcast(io);
             }
-            var done = true;
-            for (self.workers) |w| {
-                const wanted = if (cancelled_now) w.taken else w.pushed;
-                if (w.completed < wanted) done = false;
-            }
-            if (done) break;
+            const all_done = self.completed_jobs.load(.acquire) >= self.total_jobs;
+            if (self.workers_in_batch == 0 and (all_done or cancelled_now)) break;
             self.cv.wait(io, &self.mu) catch {};
         }
         const failure = self.failure;
-        var incomplete = false;
-        for (self.workers) |w| {
-            if (w.completed < w.end) incomplete = true;
-        }
+        const incomplete = self.completed_jobs.load(.acquire) < self.total_jobs;
         const cancelled = self.cancel or self.isCancelled();
-        const skipped = self.skipped_cancelled;
+        const skipped = self.skipped_cancelled or self.skipped_cancelled_flag.load(.acquire);
         self.cancel_watch = null;
         self.plan = null;
         self.mu.unlock(io);
@@ -595,6 +670,9 @@ pub const FillPool = struct {
     fn scratchFor(self: *FillPool, worker: usize) ?[]align(align_bytes) u8 {
         const w = &self.workers[worker];
         if (w.scratch.len != 0) return w.scratch;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
         const fresh = self.allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), uncached_read.scratch_bytes) catch return null;
         w.scratch = fresh;
         return w.scratch;
@@ -606,6 +684,9 @@ pub const FillPool = struct {
         if (len > self.opts.bounce_cap) return null;
         const want_u64 = checkedPageRoundUp(len) catch return null;
         const want = std.math.cast(usize, want_u64) orelse return null;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
         const fresh = self.allocator.alignedAlloc(u8, .fromByteUnits(align_bytes), want) catch return null;
         if (w.bounce.len != 0) self.allocator.free(w.bounce);
         w.bounce = fresh;
@@ -659,12 +740,12 @@ pub const FillPool = struct {
         return .{ .done = done, .reason = if (done < required) .past_eof else null };
     }
 
-    fn runJob(self: *FillPool, worker: usize, files: []const std.c.fd_t, plan: *const FillPlan, index: usize, watch: ?CancelWatch) void {
+    fn runJob(self: *FillPool, worker: usize, files: []const std.c.fd_t, plan: *const FillPlan, index: usize, watch: ?CancelWatch) u64 {
         const io = std.Io.Threaded.global_single_threaded.io();
         const is_prefetch = self.opts.priority == .prefetch;
         if (is_prefetch and self.isCancelledWith(watch)) {
-            self.finishCancelled(worker);
-            return;
+            self.markCancelled();
+            return 0;
         }
         const job = plan.jobs[index];
         const len: usize = @intCast(job.len);
@@ -676,15 +757,14 @@ pub const FillPool = struct {
             target = plan.spans[job.first].dst[0..len];
         } else {
             if (job.len > self.opts.bounce_cap) {
-                self.finishFailed(worker, plan, job, .bounce_unavailable);
-                return;
+                self.recordJobFailure(plan, job, .bounce_unavailable);
+                return 0;
             }
             read_offset = pageRoundDown(job.offset);
             head = @intCast(job.offset - read_offset);
             const padded = std.math.add(u64, @as(u64, head), job.len) catch null;
             const want_u64 = if (padded) |p| checkedPageRoundUp(p) catch null else null;
             var want: usize = if (want_u64) |w| std.math.cast(usize, w) orelse std.math.maxInt(usize) else std.math.maxInt(usize);
-            self.mu.lockUncancelable(io);
             var buf = self.bounceFor(worker, want);
             if (buf == null and want > self.opts.bounce_cap) {
                 // Alignment padding pushed the window past the bounce cap: read
@@ -695,10 +775,9 @@ pub const FillPool = struct {
                 want = len;
                 buf = self.bounceFor(worker, want);
             }
-            self.mu.unlock(io);
             if (buf == null) {
-                self.finishFailed(worker, plan, job, .bounce_unavailable);
-                return;
+                self.recordJobFailure(plan, job, .bounce_unavailable);
+                return 0;
             }
             target = buf.?[0..want];
         }
@@ -708,21 +787,21 @@ pub const FillPool = struct {
         const governor = ssd_io_governor.global();
         if (is_prefetch) {
             if (self.isCancelledWith(watch)) {
-                self.finishCancelled(worker);
-                return;
+                self.markCancelled();
+                return 0;
             }
             var waited_us: usize = 0;
             while (governor.inflight_p0.load(.acquire) > 0 and waited_us < 8000) : (waited_us += 100) {
                 if (self.isCancelledWith(watch)) {
-                    self.finishCancelled(worker);
-                    return;
+                    self.markCancelled();
+                    return 0;
                 }
                 const req: std.c.timespec = .{ .sec = 0, .nsec = 100_000 };
                 _ = std.c.nanosleep(&req, null);
             }
             if (self.isCancelledWith(watch)) {
-                self.finishCancelled(worker);
-                return;
+                self.markCancelled();
+                return 0;
             }
         }
         const tl_on = timeline.enabled();
@@ -733,9 +812,7 @@ pub const FillPool = struct {
         const page = pageSize();
         const aligned_window = read_offset % @as(u64, @intCast(page)) == 0 and @intFromPtr(target.ptr) % page == 0;
         const result = if (aligned_window) preadInto(files[job.file], target, read_offset, required) else blk: {
-            self.mu.lockUncancelable(io);
             const scr = self.scratchFor(worker);
-            self.mu.unlock(io);
             const sc: []u8 = if (scr) |b| b else &.{};
             break :blk preadIntoScratch(files[job.file], target, read_offset, required, sc);
         };
@@ -807,15 +884,16 @@ pub const FillPool = struct {
                 if (copy_end > tl_copy_t0) timeline.recordBounceCopyEx(worker, tl_copy_t0, copy_end - tl_copy_t0, plan.layer, delivered, reshuffle_ns);
             }
         }
-        self.mu.lockUncancelable(io);
-        self.stats_acc.bytes_read += delivered;
-        self.stats_acc.bytes_issued += result.done;
-        self.stats_acc.bytes_bounced += if (job.direct) 0 else delivered;
-        self.stats_acc.bytes_reshuffled += reshuffled;
-        self.stats_acc.reads_direct += @intFromBool(job.direct);
-        self.stats_acc.reads_issued += 1;
-        self.stats_acc.pread_ns += elapsed;
-        self.workers[worker].bytes += delivered;
+        // Accumulate into worker-private stats with zero mutex traffic on the happy path;
+        // merged into `stats_acc` once at batch exit.
+        const ls = &self.workers[worker].local_stats;
+        ls.bytes_read += delivered;
+        ls.bytes_issued += result.done;
+        ls.bytes_bounced += if (job.direct) 0 else delivered;
+        ls.bytes_reshuffled += reshuffled;
+        ls.reads_direct += @intFromBool(job.direct);
+        ls.reads_issued += 1;
+        ls.pread_ns += elapsed;
         if (result.reason) |reason| {
             var acc: u64 = 0;
             var span_index = job.first;
@@ -828,6 +906,7 @@ pub const FillPool = struct {
                 }
                 acc += s1.len;
             }
+            self.mu.lockUncancelable(io);
             self.recordFailure(.{
                 .span = span_index,
                 .file = job.file,
@@ -836,24 +915,17 @@ pub const FillPool = struct {
                 .dst = plan.spans[span_index].dst,
                 .reason = reason,
             });
+            self.mu.unlock(io);
         }
-        self.workers[worker].completed += 1;
-        self.cv.broadcast(io);
-        self.mu.unlock(io);
+        return delivered;
     }
 
-    fn finishCancelled(self: *FillPool, worker: usize) void {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        self.mu.lockUncancelable(io);
-        self.cancel = true;
+    fn markCancelled(self: *FillPool) void {
         self.cancel_flag.store(true, .release);
-        self.skipped_cancelled = true;
-        self.workers[worker].completed += 1;
-        self.cv.broadcast(io);
-        self.mu.unlock(io);
+        self.skipped_cancelled_flag.store(true, .release);
     }
 
-    fn finishFailed(self: *FillPool, worker: usize, plan: *const FillPlan, job: ReadJob, reason: FailureReason) void {
+    fn recordJobFailure(self: *FillPool, plan: *const FillPlan, job: ReadJob, reason: FailureReason) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         self.recordFailure(.{
@@ -864,8 +936,6 @@ pub const FillPool = struct {
             .dst = plan.spans[job.first].dst,
             .reason = reason,
         });
-        self.workers[worker].completed += 1;
-        self.cv.broadcast(io);
         self.mu.unlock(io);
     }
 
@@ -873,37 +943,134 @@ pub const FillPool = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         while (true) {
             self.mu.lockUncancelable(io);
-            var index: usize = 0;
             while (true) {
                 if (self.quit) {
                     self.mu.unlock(io);
                     return;
                 }
-                const w = &self.workers[worker];
-                if (!self.cancel and w.taken < w.pushed) {
+                if (self.plan != null and !self.cancel and self.hasClaimableWorkLocked()) {
                     if (self.isCancelled()) {
                         self.cancel = true;
+                        self.cancel_flag.store(true, .release);
                         self.skipped_cancelled = true;
+                        self.skipped_cancelled_flag.store(true, .release);
                         self.cv.broadcast(io);
                         continue;
                     }
-                    index = w.taken;
-                    w.taken += 1;
-                    self.accepted += 1;
-                    self.cv.broadcast(io);
                     break;
                 }
-                // Park under the lock; `submit` broadcasts after every push, so a
-                // broadcast here only wakes idle siblings into broadcasting again.
                 self.cv.wait(io, &self.mu) catch {};
             }
             const files = self.files;
             const plan = self.plan.?;
             const watch = self.cancel_watch;
+            self.workers_in_batch += 1;
             self.mu.unlock(io);
-            if (self.job_hook) |hook| hook(self, index);
-            self.runJob(worker, files, plan, index, watch);
+
+            // Lock-free work + work-stealing loop: zero mutex locks per job on the happy path.
+            const w = &self.workers[worker];
+            w.local_stats = .{};
+            var local_bytes: u64 = 0;
+            while (true) {
+                if (self.isCancelledWith(watch)) {
+                    self.markCancelled();
+                    break;
+                }
+                const claimed = self.tryClaimJob(worker) orelse break;
+                _ = self.accepted_atomic.fetchAdd(1, .acq_rel);
+                if (self.submitter_waiting.load(.acquire)) {
+                    self.mu.lockUncancelable(io);
+                    self.cv.broadcast(io);
+                    self.mu.unlock(io);
+                }
+                if (self.job_hook) |hook| hook(self, claimed.index);
+                const delivered = self.runJob(worker, files, plan, claimed.index, watch);
+                local_bytes += delivered;
+                _ = self.workers[claimed.owner].completed.fetchAdd(1, .release);
+                _ = self.completed_jobs.fetchAdd(1, .acq_rel);
+            }
+
+            // Merge worker-local stats into pool accumulators once at batch exit and wake `join`/`submit`.
+            self.mu.lockUncancelable(io);
+            self.stats_acc.bytes_read += w.local_stats.bytes_read;
+            self.stats_acc.bytes_issued += w.local_stats.bytes_issued;
+            self.stats_acc.bytes_bounced += w.local_stats.bytes_bounced;
+            self.stats_acc.bytes_reshuffled += w.local_stats.bytes_reshuffled;
+            self.stats_acc.reads_direct += w.local_stats.reads_direct;
+            self.stats_acc.reads_issued += w.local_stats.reads_issued;
+            self.stats_acc.pread_ns += w.local_stats.pread_ns;
+            w.bytes += local_bytes;
+            w.local_stats = .{};
+            if (self.cancel_flag.load(.acquire)) self.cancel = true;
+            if (self.skipped_cancelled_flag.load(.acquire)) self.skipped_cancelled = true;
+            self.workers_in_batch -= 1;
+            if (self.workers_in_batch == 0 or self.submitter_waiting.load(.acquire)) {
+                self.cv.broadcast(io);
+            }
+            self.mu.unlock(io);
         }
+    }
+};
+
+/// Single contiguous page-aligned anonymous `mmap` slab pinned via `wired_pin.pin` for host-resident
+/// `KeptScales`, replacing thousands of fragmented heap allocations that cause macOS VM page-fault
+/// spikes during scale copies. Unpins cleanly via `wired_pin.unpin` and `munmap`s on `deinit`.
+pub const PinnedScaleSlab = struct {
+    bytes: []align(align_bytes) u8 = &.{},
+    used: usize = 0,
+    pin_state: wired_pin.PinState = .none,
+
+    pub fn init(total_bytes: usize) !PinnedScaleSlab {
+        if (total_bytes == 0) return .{};
+        const mapped_u64 = try checkedPageRoundUp(total_bytes);
+        const mapped_len = std.math.cast(usize, mapped_u64) orelse return error.Overflow;
+        const mapped = try std.posix.mmap(
+            null,
+            mapped_len,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        const pin_state = wired_pin.pin(mapped.ptr, mapped.len);
+        return .{
+            .bytes = @alignCast(mapped),
+            .used = 0,
+            .pin_state = pin_state,
+        };
+    }
+
+    /// Carves a contiguous `len`-byte slice from the slab.
+    pub fn allocSlice(self: *PinnedScaleSlab, len: usize) error{OutOfSpace}![]u8 {
+        const end = std.math.add(usize, self.used, len) catch return error.OutOfSpace;
+        if (end > self.bytes.len) return error.OutOfSpace;
+        const slice = self.bytes[self.used..end];
+        self.used = end;
+        return slice;
+    }
+
+    /// True iff `slice` lies within this slab's mapping.
+    pub fn contains(self: *const PinnedScaleSlab, slice: []const u8) bool {
+        if (self.bytes.len == 0 or slice.len == 0) return false;
+        const base = @intFromPtr(self.bytes.ptr);
+        const limit = base + self.bytes.len;
+        const ptr = @intFromPtr(slice.ptr);
+        return ptr >= base and ptr < limit and slice.len <= limit - ptr;
+    }
+
+    /// Retries `wired_pin.retryPin` after transient load-time wire-limit pressure clears.
+    pub fn retryPin(self: *PinnedScaleSlab) bool {
+        if (self.bytes.len == 0) return true;
+        return wired_pin.retryPin(self.bytes.ptr, self.bytes.len, &self.pin_state);
+    }
+
+    /// Unpins via `wired_pin.unpin` and `munmap`s the mapping. Idempotent.
+    pub fn deinit(self: *PinnedScaleSlab) void {
+        if (self.bytes.len != 0) {
+            wired_pin.unpin(self.bytes.ptr, self.bytes.len, &self.pin_state);
+            std.posix.munmap(self.bytes);
+        }
+        self.* = .{};
     }
 };
 
@@ -3351,4 +3518,180 @@ test "expert io: checkedRoundUp avoids u64 intermediate overflow and effectiveCo
     try t.expectEqual(@as(u64, 16 * 1024 * 1024), effectiveCoalesceBound(&huge, 16 * 1024 * 1024));
     // Early return when requested <= window (256 KiB <= 512 KiB).
     try t.expectEqual(@as(u64, 256 * 1024), effectiveCoalesceBound(&huge, 256 * 1024));
+}
+
+test "expert io PinnedScaleSlab: contiguous mmap layout, wired_pin accounting, retryPin, contains, and zero-leak idempotent deinit" {
+    const t = std.testing;
+    const saved = wired_pin.getMode();
+    defer wired_pin.setMode(saved);
+
+    const Hook = struct {
+        var fail_next: bool = false;
+        var locks: usize = 0;
+        var unlocks: usize = 0;
+        fn lock(_: [*]const u8, _: usize) i32 {
+            locks += 1;
+            if (fail_next) {
+                fail_next = false;
+                return @intCast(@intFromEnum(std.c.E.AGAIN));
+            }
+            return 0;
+        }
+        fn unlock(_: [*]const u8, _: usize) void {
+            unlocks += 1;
+        }
+    };
+    Hook.fail_next = false;
+    Hook.locks = 0;
+    Hook.unlocks = 0;
+    wired_pin.setHooksForTest(Hook.lock, Hook.unlock);
+    defer wired_pin.setHooksForTest(null, null);
+    wired_pin.setMode(.auto);
+
+    const pin0 = wired_pin.pinnedBytes();
+    const unp0 = wired_pin.unpinnedBytes();
+    const page = pageSize();
+
+    // 1. Zero-size slab is a clean no-op; overflow rejects without mapping.
+    var empty = try PinnedScaleSlab.init(0);
+    try t.expectEqual(@as(usize, 0), empty.bytes.len);
+    try t.expect(!empty.contains("x"));
+    empty.deinit();
+    try t.expectError(error.Overflow, PinnedScaleSlab.init(std.math.maxInt(usize)));
+
+    // 2. Contiguous slab carving, exact byte contents/offsets, contains checks, and wired_pin accounting.
+    const expert_count: usize = 64;
+    const scale_len: usize = 768;
+    const total = expert_count * scale_len;
+    var slab = try PinnedScaleSlab.init(total);
+    defer slab.deinit();
+    try t.expect(slab.bytes.len >= total);
+    try t.expectEqual(@as(usize, 0), slab.bytes.len % page);
+    try t.expectEqual(@as(usize, 0), @intFromPtr(slab.bytes.ptr) % page);
+    try t.expectEqual(wired_pin.PinState.pinned, slab.pin_state);
+    try t.expectEqual(pin0 + slab.bytes.len, wired_pin.pinnedBytes());
+
+    var slices: [expert_count][]u8 = undefined;
+    for (0..expert_count) |i| {
+        const s = try slab.allocSlice(scale_len);
+        try t.expectEqual(@intFromPtr(slab.bytes.ptr) + i * scale_len, @intFromPtr(s.ptr));
+        try t.expect(slab.contains(s));
+        for (s, 0..) |*b, j| b.* = @intCast((i * 31 + j) & 0xff);
+        slices[i] = s;
+    }
+    try t.expectError(error.OutOfSpace, slab.allocSlice(slab.bytes.len - slab.used + 1));
+    for (slices, 0..) |s, i| {
+        for (s, 0..) |b, j| try t.expectEqual(@as(u8, @intCast((i * 31 + j) & 0xff)), b);
+    }
+    const heap_buf = try t.allocator.alloc(u8, 64);
+    defer t.allocator.free(heap_buf);
+    try t.expect(!slab.contains(heap_buf));
+
+    const mapped_len = slab.bytes.len;
+    slab.deinit();
+    slab.deinit(); // idempotent
+    try t.expectEqual(pin0, wired_pin.pinnedBytes());
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+    try t.expectEqual(@as(usize, 1), Hook.unlocks);
+
+    // 3. Transient EAGAIN pin failure -> retryPin -> clean unpin.
+    Hook.fail_next = true;
+    var retry_slab = try PinnedScaleSlab.init(page);
+    try t.expectEqual(wired_pin.PinState.failed, retry_slab.pin_state);
+    try t.expectEqual(unp0 + page, wired_pin.unpinnedBytes());
+    try t.expect(retry_slab.retryPin());
+    try t.expectEqual(wired_pin.PinState.pinned, retry_slab.pin_state);
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+    try t.expectEqual(pin0 + page, wired_pin.pinnedBytes());
+    retry_slab.deinit();
+    try t.expectEqual(pin0, wired_pin.pinnedBytes());
+    try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+    try t.expectEqual(@as(usize, 2), Hook.unlocks);
+
+    // 4. Real macOS mlock/munlock round-trip when supported.
+    wired_pin.setHooksForTest(null, null);
+    if (wired_pin.supported()) {
+        var real_slab = try PinnedScaleSlab.init(mapped_len);
+        const s = try real_slab.allocSlice(128);
+        @memset(s, 0xAB);
+        try t.expectEqual(wired_pin.PinState.pinned, real_slab.pin_state);
+        try t.expectEqual(pin0 + real_slab.bytes.len, wired_pin.pinnedBytes());
+        real_slab.deinit();
+        try t.expectEqual(pin0, wired_pin.pinnedBytes());
+        try t.expectEqual(unp0, wired_pin.unpinnedBytes());
+    }
+}
+
+test "expert io FillPool: lock-free work-stealing rescues stalled worker and multi-round concurrency stress passes with zero leaks" {
+    const t = std.testing;
+    const chunk: usize = pageSize();
+    const n_jobs: usize = 32;
+    var file = try TestFile.make(t.allocator, "steal_stress.bin", chunk * n_jobs, 0x57EA1);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+    const fds = [_]std.c.fd_t{fd};
+
+    const dst = try alignedDest(t.allocator, chunk * n_jobs);
+    defer t.allocator.free(dst);
+    var spans: [n_jobs]FillSpan = undefined;
+    for (&spans, 0..) |*s, i| {
+        s.* = .{ .file = 0, .offset = @intCast(i * chunk), .len = @intCast(chunk), .dst = dst.ptr + i * chunk };
+    }
+
+    // 1. Deterministic work-stealing proof: hold job 0 open until another worker steals and completes job 1
+    //    (which belongs to worker 0's partition [bounds[0]..bounds[1])).
+    const StealHook = struct {
+        var job1_started: std.atomic.Value(bool) = .init(false);
+        fn onJob(_: *FillPool, idx: usize) void {
+            if (idx == 1) {
+                job1_started.store(true, .release);
+                return;
+            }
+            if (idx == 0) {
+                for (0..2000) |_| {
+                    if (job1_started.load(.acquire)) return;
+                    std.Io.sleep(std.testing.io, .fromMilliseconds(1), .real) catch {};
+                }
+            }
+        }
+    };
+    StealHook.job1_started.store(false, .release);
+
+    var plan = try FillPlan.init(t.allocator, &spans, @intCast(chunk), 4, false);
+    defer plan.deinit();
+    try t.expect(plan.bounds[1] >= 2); // worker 0 owns jobs 0 and 1
+    const pool = try FillPool.create(t.allocator, .{ .workers = 4, .bounce_cap = 256 * 1024, .coalesce_max = @intCast(chunk) });
+    defer pool.destroy();
+    pool.job_hook = StealHook.onJob;
+    try pool.run(&fds, &plan);
+    pool.job_hook = null;
+    try t.expect(StealHook.job1_started.load(.acquire));
+    try t.expectEqualSlices(u8, file.bytes, dst[0 .. chunk * n_jobs]);
+    try t.expectEqual(@as(u64, chunk * n_jobs), pool.stats().bytes_read);
+    try t.expectEqual(@as(u64, n_jobs), pool.stats().reads_issued);
+
+    // 2. Concurrent multi-round stress (8 workers, direct + bounced + small/empty plans + clean shutdown).
+    const stress_pool = try FillPool.create(t.allocator, .{ .workers = 8, .bounce_cap = 256 * 1024, .coalesce_max = @intCast(chunk) });
+    defer stress_pool.destroy();
+    var p_direct = try FillPlan.init(t.allocator, &spans, @intCast(chunk), 8, false);
+    defer p_direct.deinit();
+    var p_bounce = try FillPlan.init(t.allocator, &spans, @intCast(chunk), 8, true);
+    defer p_bounce.deinit();
+    var p_empty = try FillPlan.init(t.allocator, &.{}, @intCast(chunk), 8, false);
+    defer p_empty.deinit();
+
+    for (0..24) |round| {
+        @memset(dst[0 .. chunk * n_jobs], 0);
+        if (round % 5 == 0) {
+            try stress_pool.run(&fds, &p_empty);
+            continue;
+        }
+        const cur_plan = if ((round & 1) == 0) &p_direct else &p_bounce;
+        try stress_pool.run(&fds, cur_plan);
+        try t.expectEqualSlices(u8, file.bytes, dst[0 .. chunk * n_jobs]);
+    }
+    const st = stress_pool.stats();
+    try t.expectEqual(@as(u64, 19 * chunk * n_jobs), st.bytes_read);
+    try t.expectEqual(@as(u64, 19 * n_jobs), st.reads_issued);
 }

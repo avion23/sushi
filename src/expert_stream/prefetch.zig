@@ -325,6 +325,7 @@ pub const Prefetcher = struct {
         want: [prefetch_plan.candidates_max]u16 = undefined,
         offsets: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined,
         lens: [prefetch_plan.candidates_max][quant.component_count]u32 = undefined,
+        priority_score: f32 = 0,
         seq: u64 = 0,
         buf: []align(io_mod.align_bytes) u8 = &.{},
     };
@@ -338,6 +339,8 @@ pub const Prefetcher = struct {
         want_len: u8 = 0,
         gen: u32 = 0,
         reserved: u64 = 0,
+        priority_score: f32 = 0,
+        enq_seq: u64 = 0,
         /// Pre-ranked uncached experts captured on the host at enqueue time so Phase 1 never reads `gl.caches`.
         want: [prefetch_plan.candidates_max]u16 = undefined,
         /// `rows` rows of `n` ranked candidates, and the router pick score predicted for each.
@@ -450,6 +453,11 @@ pub const Prefetcher = struct {
     jobs: [jobs_max]Job = undefined,
     head: usize = 0,
     len: usize = 0,
+    enq_seq: u64 = 0,
+    /// Worker-private reusable scratch for Phase-2 `commitStaged` (freed in `stop`).
+    worker_scratch: cache_mod.RouteScratch = .{},
+    /// Host-private reusable scratch for `claimForRoute` parked harvests (freed in `stop`).
+    host_scratch: cache_mod.RouteScratch = .{},
     /// Layer currently in Phase 1 (lock-free SSD read into worker-private `staging`; touches zero cache/slab state).
     reading_layer: i32 = -1,
     reading_gen: u32 = 0,
@@ -548,6 +556,8 @@ pub const Prefetcher = struct {
         }
         if (self.layer_gen.len != 0) self.host.allocator.free(self.layer_gen);
         if (self.layer_held.len != 0) self.host.allocator.free(self.layer_held);
+        self.worker_scratch.deinit(self.host.allocator);
+        self.host_scratch.deinit(self.host.allocator);
         self.pool.destroy();
         self.host.allocator.destroy(self);
     }
@@ -599,6 +609,7 @@ pub const Prefetcher = struct {
     }
 
     fn trimIdleBuf(self: *Prefetcher, buf: *[]align(io_mod.align_bytes) u8) void {
+        if (buf.*.len == 0) return;
         const cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
         if (buf.*.len > cap) {
             self.host.allocator.free(buf.*);
@@ -839,7 +850,7 @@ pub const Prefetcher = struct {
                 self.mu.unlock(io);
 
                 if (want_len > 0) {
-                    self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
+                    self.commitStaged(&self.host_scratch, layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
                 }
 
                 self.mu.lockUncancelable(io);
@@ -884,7 +895,7 @@ pub const Prefetcher = struct {
                 self.mu.unlock(io);
 
                 if (want_len > 0) {
-                    self.commitStaged(layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
+                    self.commitStaged(&self.host_scratch, layer, want_buf[0..want_len], &offsets_buf, &lens_buf, taken_buf, occurrences) catch {};
                 }
 
                 self.mu.lockUncancelable(io);
@@ -939,6 +950,65 @@ pub const Prefetcher = struct {
         self.mu.unlock(io);
     }
 
+    /// Priority score for a prefetch job: maximum finite predicted pick score among `want` experts
+    /// (scale-invariant across batch widths; NaN-safe, returns `-inf` if no wanted expert has a finite score).
+    pub fn jobPriorityScore(want: []const u16, cand: []const u16, score: []const f32) f32 {
+        var best: f32 = -std.math.inf(f32);
+        const n = @min(cand.len, score.len);
+        for (cand[0..n], score[0..n]) |c, s| {
+            if (std.math.isNan(s)) continue;
+            if (std.mem.indexOfScalar(u16, want, c) != null and s > best) {
+                best = s;
+            }
+        }
+        return best;
+    }
+
+    fn isQueuedStale(self: *const Prefetcher, j: *const Job) bool {
+        return j.layer >= self.layer_gen.len or j.gen != self.layer_gen[j.layer].load(.acquire);
+    }
+
+    fn removeQueuedAt(self: *Prefetcher, rel_idx: usize) Job {
+        std.debug.assert(rel_idx < self.len);
+        const removed = self.jobs[(self.head + rel_idx) % jobs_max];
+        var i = rel_idx;
+        while (i + 1 < self.len) : (i += 1) {
+            self.jobs[(self.head + i) % jobs_max] = self.jobs[(self.head + i + 1) % jobs_max];
+        }
+        self.len -= 1;
+        return removed;
+    }
+
+    fn evictQueuedAt(self: *Prefetcher, rel_idx: usize) void {
+        const removed = self.removeQueuedAt(rel_idx);
+        if (removed.reserved != 0) self.credit.unreserve(removed.reserved);
+        _ = self.live.fetchSub(1, .release);
+        _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
+    }
+
+    /// Selects a victim slot in the full job queue: stale jobs first, then the lowest `priority_score`
+    /// job (breaking ties by oldest `enq_seq`) strictly below `incoming_score`. Returns `null` when
+    /// every queued job is live and at least as high priority as the incoming job.
+    fn selectQueuedVictim(self: *const Prefetcher, incoming_score: f32) ?usize {
+        var worst_rel: ?usize = null;
+        var worst_score: f32 = std.math.inf(f32);
+        var worst_seq: u64 = std.math.maxInt(u64);
+        for (0..self.len) |rel| {
+            const j = &self.jobs[(self.head + rel) % jobs_max];
+            if (self.isQueuedStale(j)) return rel;
+            const s = if (std.math.isNan(j.priority_score)) -std.math.inf(f32) else j.priority_score;
+            if (worst_rel == null or s < worst_score or (s == worst_score and j.enq_seq < worst_seq)) {
+                worst_rel = rel;
+                worst_score = s;
+                worst_seq = j.enq_seq;
+            }
+        }
+        if (worst_rel) |rel| {
+            if (!std.math.isNan(incoming_score) and incoming_score > worst_score) return rel;
+        }
+        return null;
+    }
+
     pub fn tryEnqueue(self: *Prefetcher, layer: u16, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void {
         self.tryEnqueueForVisit(layer, layer, cand, score, rows, n, m);
     }
@@ -947,19 +1017,47 @@ pub const Prefetcher = struct {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
         defer self.mu.unlock(io);
-        if (layer >= self.layer_gen.len or !self.credit.affords(self.min_bytes) or self.len == jobs_max) return;
+        if (layer >= self.layer_gen.len) return;
         // Skip duplicate prefetch on a layer that already has live work in flight or queued.
         if (self.touches(layer)) return;
+        // When the queue is full, purge any stale job first so its reservation is reclaimed before checking credit.
+        if (self.len == jobs_max) {
+            for (0..self.len) |rel| {
+                if (self.isQueuedStale(&self.jobs[(self.head + rel) % jobs_max])) {
+                    self.evictQueuedAt(rel);
+                    break;
+                }
+            }
+        }
         // The host is the sole owner of `layer`'s cache map right now: rank uncached experts upfront so Phase 1
         // never touches `gl.caches` while executing SSD I/O.
         var want: [prefetch_plan.candidates_max]u16 = undefined;
-        const ranked = self.host.rankedWanted(layer, cand, score, rows, n, m, &want);
-        if (ranked == 0) {
-            self.credit.beginJob();
-            return;
+        var ranked: usize = 0;
+        var incoming_score: f32 = -std.math.inf(f32);
+        var evict_rel: ?usize = null;
+        if (self.len == jobs_max) {
+            ranked = self.host.rankedWanted(layer, cand, score, rows, n, m, &want);
+            if (ranked == 0) return;
+            incoming_score = jobPriorityScore(want[0..ranked], cand, score);
+            const victim_rel = self.selectQueuedVictim(incoming_score) orelse return;
+            const victim_reserved = self.jobs[(self.head + victim_rel) % jobs_max].reserved;
+            var probe_credit = self.credit;
+            if (victim_reserved != 0) probe_credit.unreserve(victim_reserved);
+            if (!probe_credit.affords(self.min_bytes)) return;
+            evict_rel = victim_rel;
+        } else {
+            if (!self.credit.affords(self.min_bytes)) return;
+            ranked = self.host.rankedWanted(layer, cand, score, rows, n, m, &want);
+            if (ranked == 0) {
+                self.credit.beginJob();
+                return;
+            }
+            incoming_score = jobPriorityScore(want[0..ranked], cand, score);
         }
+        if (evict_rel) |rel| self.evictQueuedAt(rel);
         self.credit.beginJob();
         self.credit.reserve(self.min_bytes);
+        self.enq_seq +%= 1;
         const job = &self.jobs[(self.head + self.len) % jobs_max];
         job.layer = layer;
         job.visit = visit;
@@ -969,6 +1067,8 @@ pub const Prefetcher = struct {
         job.want_len = @intCast(ranked);
         job.gen = self.genOf(layer);
         job.reserved = self.min_bytes;
+        job.priority_score = incoming_score;
+        job.enq_seq = self.enq_seq;
         @memcpy(job.want[0..ranked], want[0..ranked]);
         @memcpy(job.cand[0..cand.len], cand);
         @memcpy(job.score[0..score.len], score);
@@ -1237,7 +1337,7 @@ pub const Prefetcher = struct {
 
         // Phase 2: microsecond RAM->slab commit of staged experts.
         defer self.trimIdleBuf(&self.staging);
-        try self.commitStaged(job.layer, active_want, offsets, lens, stage, &.{});
+        try self.commitStaged(&self.worker_scratch, job.layer, active_want, offsets, lens, stage, &.{});
     }
 
     fn parkJob(
@@ -1270,16 +1370,36 @@ pub const Prefetcher = struct {
                 }
             }
         }
+        // Evict stale parked entries before live ones.
         if (chosen == null) {
-            var oldest_idx: usize = 0;
-            var oldest_seq: u64 = self.parked[0].seq;
-            for (self.parked[1..], 1..) |*slot, i| {
-                if (slot.seq < oldest_seq) {
-                    oldest_seq = slot.seq;
-                    oldest_idx = i;
+            for (&self.parked, 0..) |*slot, i| {
+                if (slot.layer >= self.layer_gen.len or slot.gen != self.genOf(slot.layer)) {
+                    chosen = i;
+                    break;
                 }
             }
-            chosen = oldest_idx;
+        }
+        // All parked entries are live: evict the lowest `priority_score` (tie-breaking oldest `seq`)
+        // only if the incoming job is at least as high priority; otherwise drop the incoming job.
+        if (chosen == null) {
+            var worst_idx: usize = 0;
+            var worst_score: f32 = if (std.math.isNan(self.parked[0].priority_score)) -std.math.inf(f32) else self.parked[0].priority_score;
+            var worst_seq: u64 = self.parked[0].seq;
+            for (self.parked[1..], 1..) |*slot, i| {
+                const s = if (std.math.isNan(slot.priority_score)) -std.math.inf(f32) else slot.priority_score;
+                if (s < worst_score or (s == worst_score and slot.seq < worst_seq)) {
+                    worst_score = s;
+                    worst_seq = slot.seq;
+                    worst_idx = i;
+                }
+            }
+            const in_score = if (std.math.isNan(job.priority_score)) -std.math.inf(f32) else job.priority_score;
+            if (in_score < worst_score) {
+                _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
+                self.trimIdleBuf(&self.staging);
+                return;
+            }
+            chosen = worst_idx;
         }
         const idx = chosen.?;
         const slot = &self.parked[idx];
@@ -1292,6 +1412,7 @@ pub const Prefetcher = struct {
         slot.layer = job.layer;
         slot.gen = job.gen;
         slot.want_len = @intCast(want.len);
+        slot.priority_score = job.priority_score;
         @memcpy(slot.want[0..want.len], want);
         for (0..want.len) |wi| {
             slot.offsets[wi] = offsets[wi];
@@ -1304,6 +1425,7 @@ pub const Prefetcher = struct {
 
     fn commitStaged(
         self: *Prefetcher,
+        scratch: *cache_mod.RouteScratch,
         layer_idx: u16,
         want: []const u16,
         offsets: *const [prefetch_plan.candidates_max][quant.component_count]u32,
@@ -1322,25 +1444,24 @@ pub const Prefetcher = struct {
         defer txn.deinit();
         for (0..count) |g| try txn.captureSnapshot(&gl.caches[g], self.host.cache_snapshots);
 
+        try scratch.begin(allocator, want.len, gl.expertCount());
+        defer scratch.end();
+        try scratch.pin_local.ensureTotalCapacity(allocator, pinned.len);
+
         var resolutions: [quant.rate_group_limit]GroupResolution = undefined;
         var resolved: usize = 0;
-        defer for (resolutions[0..resolved]) |*resolution| resolution.deinit(allocator);
-        var local: std.ArrayList(u16) = .empty;
-        defer local.deinit(allocator);
-        var pin_local: std.ArrayList(u16) = .empty;
-        defer pin_local.deinit(allocator);
         while (resolved < count) {
-            local.clearRetainingCapacity();
-            pin_local.clearRetainingCapacity();
+            scratch.local.clearRetainingCapacity();
+            scratch.pin_local.clearRetainingCapacity();
             for (want) |expert| {
-                if (gl.groups.groupOf(expert) == resolved) try local.append(allocator, expert - gl.groups.base[resolved]);
+                if (gl.groups.groupOf(expert) == resolved) scratch.local.appendAssumeCapacity(expert - gl.groups.base[resolved]);
             }
             for (pinned) |expert| {
                 if (expert < gl.expertCount() and gl.groups.groupOf(expert) == resolved) {
-                    try pin_local.append(allocator, expert - gl.groups.base[resolved]);
+                    scratch.pin_local.appendAssumeCapacity(expert - gl.groups.base[resolved]);
                 }
             }
-            resolutions[resolved] = try gl.caches[resolved].resolvePrefetchPinned(allocator, local.items, pin_local.items);
+            resolutions[resolved] = try gl.caches[resolved].resolvePrefetchPinnedInto(scratch, scratch.local.items, scratch.pin_local.items);
             resolved += 1;
             if (resolutions[resolved - 1].workspace) return error.PrefetchTooWide;
         }
@@ -1626,4 +1747,111 @@ test "prefetcher: staging cutoff precedes credit debit and stageSpanChecked guar
     const ok_place = try Prefetcher.stageSpanChecked(1, 128);
     try t.expectEqual(@as(u32, @intCast(io_mod.pageSize())), ok_place.off);
     try t.expectEqual(io_mod.pageSize() + 128, ok_place.end);
+}
+
+test "prefetcher: score-ordered queue and parked eviction drops stale first, then lowest priority, preserving high-confidence entries" {
+    const t = std.testing;
+
+    // 1. jobPriorityScore selects max finite score among wanted experts and ignores NaN / unwanted scores.
+    try t.expectApproxEqAbs(
+        @as(f32, 0.85),
+        Prefetcher.jobPriorityScore(&.{ 2, 5 }, &.{ 1, 2, 3, 5 }, &.{ 9.9, 0.4, std.math.nan(f32), 0.85 }),
+        1e-6,
+    );
+    try t.expectEqual(-std.math.inf(f32), Prefetcher.jobPriorityScore(&.{7}, &.{ 1, 2 }, &.{ 0.9, 0.8 }));
+
+    // 2. Full job queue eviction order: stale first, then lowest score (tie-break oldest enq_seq);
+    //    never evicts higher-or-equal priority live entries, and preserves credit reservation & live conservation.
+    var gens: [64]std.atomic.Value(u32) = @splat(.init(0));
+    var held: [64]bool = @splat(false);
+    var pf: Prefetcher = .{
+        .host = undefined,
+        .pool = undefined,
+        .thread = undefined,
+        .credit = PrefetchCredit.unmetered,
+        .min_bytes = 1000,
+        .head = 5, // non-zero ring head to exercise wraparound compaction
+        .len = Prefetcher.jobs_max,
+        .layer_gen = &gens,
+        .layer_held = &held,
+    };
+    pf.credit.reserved = @floatFromInt(Prefetcher.jobs_max * 1000);
+    pf.live.store(Prefetcher.jobs_max, .release);
+
+    for (0..Prefetcher.jobs_max) |rel| {
+        const idx = (pf.head + rel) % Prefetcher.jobs_max;
+        pf.jobs[idx] = .{
+            .layer = @intCast(rel),
+            .rows = 1,
+            .n = 1,
+            .m = 1,
+            .want_len = 1,
+            .gen = 0,
+            .reserved = 1000,
+            .priority_score = 0.5,
+            .enq_seq = rel + 1,
+            .cand = @splat(0),
+            .score = @splat(0),
+        };
+    }
+    // Give rel=10 and rel=20 the lowest score (0.2); rel=10 is older (enq_seq 11 < 21).
+    pf.jobs[(pf.head + 10) % Prefetcher.jobs_max].priority_score = 0.2;
+    pf.jobs[(pf.head + 20) % Prefetcher.jobs_max].priority_score = 0.2;
+    // Lower-or-equal incoming score (0.2) must NOT evict anything.
+    try t.expectEqual(@as(?usize, null), pf.selectQueuedVictim(0.2));
+    try t.expectEqual(@as(?usize, null), pf.selectQueuedVictim(0.1));
+    // Higher incoming score (0.9) evicts lowest score, tie-breaking oldest enq_seq -> rel=10.
+    try t.expectEqual(@as(?usize, 10), pf.selectQueuedVictim(0.9));
+
+    // Mark a high-score entry (rel=25, score=0.95) stale: stale MUST be chosen ahead of live low-score rel=10.
+    pf.jobs[(pf.head + 25) % Prefetcher.jobs_max].priority_score = 0.95;
+    pf.bumpGen(25);
+    try t.expectEqual(@as(?usize, 25), pf.selectQueuedVictim(0.01));
+
+    // Evicting rel=25 compacts the wrapped ring cleanly, unreserves 1000, decrements live, and preserves order.
+    pf.evictQueuedAt(25);
+    try t.expectEqual(@as(usize, Prefetcher.jobs_max - 1), pf.len);
+    try t.expectEqual(@as(u32, Prefetcher.jobs_max - 1), pf.live.load(.acquire));
+    try t.expectApproxEqAbs(@as(f64, @floatFromInt((Prefetcher.jobs_max - 1) * 1000)), pf.credit.reserved, 1e-6);
+    try t.expectEqual(@as(u64, 1), pf.jobs_stale_dropped.load(.monotonic));
+    try t.expect(!pf.touches(25));
+    // Verify remaining entries stay in original FIFO order around the wrap boundary.
+    var expected_layer: u16 = 0;
+    for (0..pf.len) |rel| {
+        if (expected_layer == 25) expected_layer += 1;
+        try t.expectEqual(expected_layer, pf.jobs[(pf.head + rel) % Prefetcher.jobs_max].layer);
+        expected_layer += 1;
+    }
+
+    // 3. Parked-slot eviction: drops stale first, then lowest priority_score, refusing to evict higher-confidence slots.
+    var offsets: [prefetch_plan.candidates_max][quant.component_count]u32 = @splat(@splat(0));
+    var lens: [prefetch_plan.candidates_max][quant.component_count]u32 = @splat(@splat(0));
+    for (&pf.parked, 0..) |*slot, i| {
+        slot.* = .{
+            .valid = true,
+            .layer = @intCast(40 + i),
+            .gen = 0,
+            .want_len = 1,
+            .priority_score = @as(f32, @floatFromInt(i + 1)) * 0.25, // 0.25, 0.50, 0.75, 1.00
+            .seq = i + 1,
+        };
+    }
+    const base_dropped = pf.jobs_stale_dropped.load(.monotonic);
+    // Incoming job with score 0.10 < min parked (0.25): declined without evicting any parked slot.
+    const low_job: Prefetcher.Job = .{ .layer = 50, .rows = 1, .n = 1, .m = 1, .gen = 0, .priority_score = 0.10 };
+    pf.parkJob(&low_job, &.{1}, &offsets, &lens);
+    try t.expectEqual(base_dropped + 1, pf.jobs_stale_dropped.load(.monotonic));
+    try t.expectEqual(@as(u16, 40), pf.parked[0].layer);
+
+    // Incoming job with score 0.80 evicts lowest-score slot 0 (0.25), preserving 0.50, 0.75, 1.00.
+    const hi_job: Prefetcher.Job = .{ .layer = 51, .rows = 1, .n = 1, .m = 1, .gen = 0, .priority_score = 0.80 };
+    pf.parkJob(&hi_job, &.{2}, &offsets, &lens);
+    try t.expectEqual(@as(u16, 51), pf.parked[0].layer);
+    try t.expectApproxEqAbs(@as(f32, 0.80), pf.parked[0].priority_score, 1e-6);
+
+    // Mark high-score slot 3 (layer 43, score 1.00) stale: incoming job with score 0.05 evicts stale slot 3 first.
+    pf.bumpGen(43);
+    const stale_repl: Prefetcher.Job = .{ .layer = 52, .rows = 1, .n = 1, .m = 1, .gen = 0, .priority_score = 0.05 };
+    pf.parkJob(&stale_repl, &.{3}, &offsets, &lens);
+    try t.expectEqual(@as(u16, 52), pf.parked[3].layer);
 }
