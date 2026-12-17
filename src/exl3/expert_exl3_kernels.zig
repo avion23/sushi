@@ -1885,8 +1885,15 @@ fn gemmSortedInto(
     }
     // x feeds `simdgroup_matrix<half>` as stored, so only f16 activations take the matrix body.
     if ((gemm_simdmat_force orelse true) and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
-        const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, key);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim, tab.nwin, 1));
+        const grid_yx = gemmGridYx(in_dim, out_dim, tab.nwin, win);
+        const smat_key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = if (grid_yx) win + 65536 else win, .n = rate.n };
+        const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, smat_key);
+        if (grid_yx) {
+            const gx = std.math.mul(c_int, 128, tab.nwin) catch return error.BadExl3Shape;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, @divExact(out_dim, 128), 1));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim, tab.nwin, 1));
+        }
         const out = try applySortedGemm(s, try getGemmSimdmatKernel(dec, order), cfg, x, trellis, eids, tab, into);
         if (!gemm_simdmat_engaged) {
             gemm_simdmat_engaged = true;
