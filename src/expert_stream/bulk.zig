@@ -242,8 +242,8 @@ pub fn BulkFor(comptime Engine: type) type {
             defer self.allocator.free(occurrences);
             var ranked: std.ArrayList(u16) = .empty;
             defer ranked.deinit(self.allocator);
-            var local: std.ArrayList(u16) = .empty;
-            defer local.deinit(self.allocator);
+            var scratch: cache_mod.RouteScratch = .{};
+            defer scratch.deinit(self.allocator);
 
             var routed: usize = 0;
             for (self.layers, 0..) |*layer, li| {
@@ -272,16 +272,29 @@ pub fn BulkFor(comptime Engine: type) type {
                 w.* = .{ .layer_index = layer_index, .gl = gl, .txn = FillTxn.init(self.allocator, &age_log) };
                 prepared_layers += 1;
 
+                try scratch.begin(self.allocator, picks.len, self.geometry.experts);
+                defer scratch.end();
+
                 const count: usize = gl.groups.count;
                 while (w.resolved < count) {
-                    local.clearRetainingCapacity();
+                    scratch.local.clearRetainingCapacity();
                     for (picks) |expert| {
                         if (gl.groups.groupOf(expert) == w.resolved) {
-                            try local.append(self.allocator, expert - gl.groups.base[w.resolved]);
+                            scratch.local.appendAssumeCapacity(expert - gl.groups.base[w.resolved]);
                         }
                     }
-                    try w.txn.captureUndo(&gl.caches[w.resolved], local.items, &self.cache_snapshots);
-                    w.resolutions[w.resolved] = try gl.caches[w.resolved].resolve(self.allocator, local.items);
+                    try w.txn.captureUndo(&gl.caches[w.resolved], scratch.local.items, &self.cache_snapshots);
+                    const borrowed = try gl.caches[w.resolved].resolveInto(&scratch, scratch.local.items, false);
+                    w.resolutions[w.resolved] = .{
+                        .union_ids = &.{},
+                        .remapped = &.{},
+                        .bindings = try self.allocator.dupe(cache_mod.Binding, borrowed.bindings),
+                        .hits = borrowed.hits,
+                        .misses = borrowed.misses,
+                        .declined = borrowed.declined,
+                        .evictions = borrowed.evictions,
+                        .workspace = borrowed.workspace,
+                    };
                     const res = &w.resolutions[w.resolved];
                     w.resolved += 1;
                     if (res.workspace) return false;
