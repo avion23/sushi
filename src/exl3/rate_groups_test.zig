@@ -5869,3 +5869,116 @@ test "exl3 rate groups: unified single-launch GEMM_SIMDMAT_RG matches per-group 
         try t.expectEqualSlices(u8, pair[0], pair[1]);
     }
 }
+
+test "exl3 verify-moe: 4-SG striped REDUCE_EXPAND (TF32 & FP32) and REDUCE_STORE_STRIPED match host oracle across TOPK 1..8" {
+    const t = std.testing;
+    try t.expect(std.mem.indexOf(u8, rg_kernels.REDUCE_FUSED_SOURCE, "if (uint(TOPK) >= 3u)") != null);
+    try t.expect(std.mem.indexOf(u8, rg_kernels.REDUCE_EXPAND_SOURCE, "if (uint(TOPK) >= 3u)") != null);
+    try t.expect(std.mem.indexOf(u8, rg_kernels.REDUCE_EXPAND_SOURCE, "if (sg < 4u)") != null);
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    const ms = mlx.gpuStream();
+    const es = mlx.engine.stream();
+
+    // Exercise TOPK < 3 (sg==0 vec4 fallback: TOPK=1,2) and TOPK >= 3 (4-SG striped fast path: TOPK=3,4,6,8)
+    // across both Cooler metallib and MLX JIT, both TF32 and exact FP32 expand modes, and non-5120 ODIM=256.
+    const hidden: usize = 256;
+    const rows: usize = 3;
+    const experts: usize = 12;
+    for ([_]bool{ true, false }) |use_eng| {
+        mlx.engine.enabled = use_eng;
+        const s = if (use_eng) es else ms;
+        const scope = if (use_eng) mlx.engine.enter(s) else host_side.enter(s);
+        defer scope.end();
+        defer if (use_eng) side_cache.dropAll(1);
+
+        for ([_]usize{ 1, 2, 3, 4, 6, 8 }) |topk| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var prng = std.Random.DefaultPrng.init(0x4E0C_0000 + topk * 17 + @intFromBool(use_eng));
+            const rnd = prng.random();
+
+            const nslots = rows * topk;
+            const down_h = try a.alloc(u16, nslots * hidden);
+            for (down_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 4.0);
+            const svh_h = try a.alloc(u16, experts * hidden);
+            for (svh_h) |*v| v.* = exl3.f32ToF16Bits(if (rnd.boolean()) 0.5 else -0.5);
+            const sdown_h = try a.alloc(u16, rows * hidden);
+            for (sdown_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 4.0);
+            const ssvh_h = try a.alloc(u16, hidden);
+            for (ssvh_h) |*v| v.* = exl3.f32ToF16Bits(if (rnd.boolean()) 0.5 else -0.5);
+            const slot_u = try a.alloc(u32, nslots);
+            for (slot_u, 0..) |*v, i| v.* = @intCast((i * 5 + 3) % experts);
+            const score_f = try a.alloc(f32, nslots);
+            for (score_f, 0..) |*v, i| v.* = if (i % 7 == 0) 0.0 else (rnd.float(f32) * 0.5 + 0.05);
+
+            const down_a = try host_side.made(mlx.mlx_array_new_data(down_h.ptr, &.{ @intCast(nslots), @intCast(hidden) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(down_a);
+            const svh_a = try host_side.made(mlx.mlx_array_new_data(svh_h.ptr, &.{ @intCast(experts), @intCast(hidden) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(svh_a);
+            const sdown_a = try host_side.made(mlx.mlx_array_new_data(sdown_h.ptr, &.{ @intCast(rows), @intCast(hidden) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(sdown_a);
+            const ssvh_a = try host_side.made(mlx.mlx_array_new_data(ssvh_h.ptr, &.{ 1, @intCast(hidden) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(ssvh_a);
+            const slots_a = try host_side.made(mlx.mlx_array_new_data(slot_u.ptr, &.{@intCast(nslots)}, 1, .uint32));
+            defer _ = mlx.mlx_array_free(slots_a);
+            const scores_a = try host_side.made(mlx.mlx_array_new_data(score_f.ptr, &.{@intCast(nslots)}, 1, .float32));
+            defer _ = mlx.mlx_array_free(scores_a);
+
+            var rb: rg.Ragged = std.mem.zeroes(rg.Ragged);
+            rb.hidden = @intCast(hidden);
+            rb.svh[2] = svh_a;
+            var se: rg.SharedExpert = .{ .bank = std.mem.zeroes(root.Bank), .dec = .mul1 };
+            se.bank.down.svh = ssvh_a;
+
+            // 1. Plain REDUCE_FUSED_SOURCE (4-SG REDUCE_STORE_STRIPED for TOPK >= 3, SG 0 for TOPK < 3).
+            const sum_f32 = try rg.reduceFused(s, down_a, &rb, slots_a, scores_a, sdown_a, se, @intCast(rows), @intCast(topk), .float32, null, null, 1);
+            defer _ = mlx.mlx_array_free(sum_f32);
+            var c_sum = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(c_sum);
+            const sum_bytes = try bytesOf(s, sum_f32, &c_sum);
+            const sums = std.mem.bytesAsSlice(f32, sum_bytes);
+
+            // 2. REDUCE_EXPAND_SOURCE (TF32) and REDUCE_EXPAND_FP32_SOURCE (exact FP32) must match host expand bit-for-bit.
+            const xs = try a.alloc(u16, rows * 4 * hidden);
+            for (xs) |*v| v.* = roundBf16((rnd.float(f32) * 2 - 1) * 16);
+            const post = try a.alloc(f32, rows * 4);
+            for (post) |*v| v.* = rnd.float(f32) * 1.5;
+            const comb = try a.alloc(f32, rows * 16);
+            for (comb) |*v| v.* = rnd.float(f32);
+
+            const xa = try host_side.made(mlx.mlx_array_new_data(xs.ptr, &.{ @intCast(rows), 4, @intCast(hidden) }, 3, .bfloat16));
+            defer _ = mlx.mlx_array_free(xa);
+            const pa = try host_side.made(mlx.mlx_array_new_data(post.ptr, &.{ @intCast(rows), 4 }, 2, .float32));
+            defer _ = mlx.mlx_array_free(pa);
+            const ca = try host_side.made(mlx.mlx_array_new_data(comb.ptr, &.{ @intCast(rows), 4, 4 }, 3, .float32));
+            defer _ = mlx.mlx_array_free(ca);
+
+            for ([_]bool{ false, true }) |fp32_mode| {
+                const got = try rg.reduceFused(s, down_a, &rb, slots_a, scores_a, sdown_a, se, @intCast(rows), @intCast(topk), .float32, .{ .x = xa, .post = pa, .comb = ca, .fp32 = fp32_mode }, null, 1);
+                defer _ = mlx.mlx_array_free(got);
+                var c_got = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(c_got);
+                const got_u16 = std.mem.bytesAsSlice(u16, try bytesOf(s, got, &c_got));
+                try t.expectEqual(rows * 4 * hidden, got_u16.len);
+                for (0..rows) |l| for (0..hidden) |d| {
+                    const yv: f32 = @bitCast(@as(u32, roundBf16(sums[l * hidden + d])) << 16);
+                    for (0..4) |k| {
+                        var p: [4]f32 = undefined;
+                        for (0..4) |j| {
+                            const cv = if (fp32_mode) comb[l * 16 + j * 4 + k] else truncMantissa(comb[l * 16 + j * 4 + k]);
+                            const xv_raw: f32 = @bitCast(@as(u32, xs[(l * 4 + j) * hidden + d]) << 16);
+                            const xv = if (fp32_mode) xv_raw else truncMantissa(xv_raw);
+                            p[j] = cv * xv;
+                        }
+                        const want = roundBf16(post[l * 4 + k] * yv + ((p[0] + p[1]) + (p[2] + p[3])));
+                        try t.expectEqual(want, got_u16[(l * 4 + k) * hidden + d]);
+                    }
+                };
+            }
+        }
+    }
+}
