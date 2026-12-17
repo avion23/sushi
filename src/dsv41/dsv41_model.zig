@@ -834,6 +834,7 @@ pub const Model = struct {
     pub fn freeLogitsBlocks(self: *Model) void {
         fixed_ring.freeSlice(&self.logits_fixed);
         fixed_ring.freeSlice(&self.pick_fixed);
+        for (self.bias_cache) |*bc| bc.freeEff();
     }
 
     pub fn makeRequestLogits(self: *Model, r: *Request) !void {

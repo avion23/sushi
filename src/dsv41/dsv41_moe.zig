@@ -197,6 +197,16 @@ pub const BiasHostCache = struct {
         self.eff_turn = 0;
     }
 
+    pub fn freeEff(self: *BiasHostCache) void {
+        for (&self.eff) |*slot| {
+            if (slot.*) |a| {
+                _ = mlx.mlx_array_free(a);
+                slot.* = null;
+            }
+        }
+        self.eff_turn = 0;
+    }
+
     pub fn ensureEff(self: *BiasHostCache, experts: usize, s: S) !void {
         if (self.eff[0] != null) return;
         const owned = mlx.engine.widePhase();
@@ -332,7 +342,7 @@ fn applyHostPenalty(
     if (!applied) return bias;
     if (!row_bias and mlx.engine.isStream(sc.s)) if (ctx.bias_cache) |cache| if (li < cache.len) {
         const bc = &cache[li];
-        if (!plan_api.planned() and bc.eff[0] == null) try bc.ensureEff(E, sc.s);
+        if (!plan_api.planned() and plan_api.session.mode != .dry and bc.eff[0] == null) try bc.ensureEff(E, sc.s);
         if (bc.eff[0] != null) {
             const turn = bc.eff_turn;
             // In dry recording (`plan_api.session.mode == .dry`), return the pre-allocated ping-pong
