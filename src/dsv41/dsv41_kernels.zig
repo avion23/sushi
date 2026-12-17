@@ -1611,7 +1611,16 @@ pub const ATTN_MERGE_SOURCE =
     \\    total += metal::simd_shuffle(ljwj, ushort(j));
     \\    if (w > 0.0f && ((D >= 64 && (D & 63) == 0) || c0 < D)) o2 += dsv41_ld2(pacc + (base + j) * D + c0) * w;
     \\  };
-    \\  if (S == 16) {
+    \\  if (S == 4) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < 4; ++j) add_split(j);
+    \\  } else if (S == 8) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < 8; ++j) add_split(j);
+    \\  } else if (S == 10) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < 10; ++j) add_split(j);
+    \\  } else if (S == 16) {
     \\    #pragma clang loop unroll(full)
     \\    for (int j = 0; j < 16; ++j) add_split(j);
     \\  } else {
@@ -1741,6 +1750,16 @@ pub fn attnNaxSplits(rows: usize) usize {
     return @max(1, @min(16, (rows + 159) / 160));
 }
 
+/// Threadgroups a (row, 16-head `simdgroup_matrix` block) splits its `rows` into on non-NAX Apple GPUs:
+/// 1 split on tiny contexts (`rows <= 64`), 4 splits on 128-row window-only layers (`16` TGs at `L=1`, `64` at `L=4`),
+/// 10 splits on 320..2560-row sparse layers (`4 * 10 = 40` TGs saturating 40-core M4 Max without over-writing `pacc`),
+/// and up to 16 splits for `> 2560` long-context decode. Independent of `L` for bit-exact width invariance.
+pub fn attnSimdSplits(rows: usize) usize {
+    if (rows <= 64) return 1;
+    if (rows <= 2560) return @max(2, @min(10, (rows + 31) / 32));
+    return @min(16, (rows + 159) / 160);
+}
+
 pub const DecodeArgs = struct {
     /// `[L, H, D]` roped queries.
     q: A,
@@ -1800,6 +1819,20 @@ pub fn attnDecodeNaxFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.m
     return true;
 }
 
+/// Test seam for the 16-head `simdgroup_matrix` non-NAX decode attention path (`null` = ON; `false` forces legacy scalar).
+pub var attn_decode_simd_override: ?bool = null;
+
+/// Whether `attnDecode` can serve Q·K and P·V over 16-head MQA tiles via `simdgroup_matrix` (`HB = 16`, `NSG = 8`,
+/// `KT = 16`) on non-NAX Apple GPUs (direct-reg `<16 KB` TG SRAM + single-pass FP32 PV, cutting shared KV DRAM reads
+/// 16x from 64x to 4x). Gated to `d == 512` (DSv4.1 head dim) so legacy `d == 256` joined-span scalar parity stays bit-exact.
+pub fn attnDecodeSimdFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.mlx_dtype, packed_comp: bool, pack_group: usize) bool {
+    if (attn_decode_simd_override == false) return false;
+    if (h == 0 or h % 16 != 0 or d != 512) return false;
+    if (q_dt != .bfloat16 or ring_dt != .bfloat16) return false;
+    if (packed_comp and (pack_group < 8 or pack_group % 8 != 0 or d % pack_group != 0)) return false;
+    return true;
+}
+
 /// Whether `attnDecode` can unpack FP4 compressed rows in registers for head dim `d` and scale group `group`.
 pub fn attnDecodePackedFits(d: usize, group: usize) bool {
     if (!attnDecodeFits(d) or group < 2 or group % 2 != 0) return false;
@@ -1808,9 +1841,11 @@ pub fn attnDecodePackedFits(d: usize, group: usize) bool {
 }
 
 /// The splits row `r` of the block takes: those of its one-row step.
-fn rowSplits(a: DecodeArgs, K: usize, r: usize, use_nax: bool) usize {
+fn rowSplits(a: DecodeArgs, K: usize, r: usize, use_nax: bool, use_simd: bool) usize {
     const rows = a.window + if (a.ratio > 0) @min(K, (a.p0 + r + 1) / a.ratio) else K;
-    return if (use_nax) attnNaxSplits(rows) else attnSplits(rows);
+    if (use_nax) return attnNaxSplits(rows);
+    if (use_simd) return attnSimdSplits(rows);
+    return attnSplits(rows);
 }
 
 /// The heads `[L, H, D]` of a decode block, softmax over window and selected rows with the sink, inverse-rotated.
@@ -1819,16 +1854,21 @@ fn rowSplits(a: DecodeArgs, K: usize, r: usize, use_nax: bool) usize {
 pub fn attnDecode(sc: *Scope, a: DecodeArgs) !A {
     const K = if (a.topk.ctx != null) dim(a.topk, 1) else 0;
     const L = dim(a.q, 0);
+    const H = dim(a.q, 1);
+    const D = dim(a.q, 2);
+    const q_dt = mlx.mlx_array_dtype(a.q);
+    const ring_dt = mlx.mlx_array_dtype(a.ring);
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
-    const use_nax = a.nax and mlx.engine.isStream(sc.s) and attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
+    const use_nax = a.nax and mlx.engine.isStream(sc.s) and attnDecodeNaxFits(H, D, q_dt, ring_dt, packed_comp, a.pack_group);
+    const use_simd = !use_nax and attnDecodeSimdFits(H, D, q_dt, ring_dt, packed_comp, a.pack_group);
     const parts = try sc.a.alloc(A, L);
     defer sc.a.free(parts);
     var np: usize = 0;
     var r0: usize = 0;
     while (r0 < L) {
-        const s0 = rowSplits(a, K, r0, use_nax);
+        const s0 = rowSplits(a, K, r0, use_nax, use_simd);
         var r1 = r0 + 1;
-        while (r1 < L and rowSplits(a, K, r1, use_nax) == s0 and !(a.apart and a.ratio > 0 and K > 0 and r1 == 1)) r1 += 1;
+        while (r1 < L and rowSplits(a, K, r1, use_nax, use_simd) == s0 and !(a.apart and a.ratio > 0 and K > 0 and r1 == 1)) r1 += 1;
         if (r0 == 0 and r1 == L) return attnDecodeSplit(sc, a, s0);
         var g = a;
         g.groups = 0;
@@ -1870,6 +1910,9 @@ pub fn attnDecodeSplit(sc: *Scope, a: DecodeArgs, splits: usize) !A {
     const ride = a.mixes;
     if (a.nax and mlx.engine.isStream(sc.s) and attnDecodeNaxFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
         return attnDecodeNaxSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, out_shape);
+    }
+    if (attnDecodeSimdFits(H, D, mlx.mlx_array_dtype(a.q), kt, packed_comp, a.pack_group)) {
+        return attnDecodeSimdSplit(sc, a, splits, L, H, D, kt, packed_comp, comp, ids, meta, scal, freqs, og, out_shape);
     }
     const grid: Grid = .{ (H + @intFromBool(ride != null)) * attn_dec_nsg * 32, L, splits };
     const tg: Grid = .{ attn_dec_nsg * 32, 1, 1 };
@@ -3505,6 +3548,77 @@ pub fn attnDsparkSimd(
     split_out: ?*?HcSplit,
 ) !A {
     return attnDsparkLaunch(sc, &attn_dspark_simd_def, &attn_dspark_simd_ride_def, q, win, blk, sink, p0, scale, freqs, rd, qat_fp8, og, mixes, split_out);
+}
+
+var attn_dec_simd_def = Def{ .name = "dsv41_attn_decode_simd", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = @embedFile("../kernels/dsv41/dsv41_attn_decode_simd.metal"), .header = ATTN_DSPARK_SIMD_EPI_HEADER };
+var attn_split_simd_def = Def{ .name = "dsv41_attn_split_simd", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_split_simd.metal") };
+var attn_dec_simd_ride_def = Def{ .name = "dsv41_attn_decode_simd_ride", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_decode_simd_ride.metal"), .header = ATTN_DSPARK_SIMD_EPI_HEADER };
+var attn_split_simd_ride_def = Def{ .name = "dsv41_attn_split_simd_ride", .ins = &.{ "q", "ring", "comp", "topk", "meta", "scal", "z", "eps" }, .outs = &.{ "pacc", "pm", "pl", "pre", "post", "comb" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_split_simd_ride.metal") };
+var attn_dec_simd_packed_def = Def{ .name = "dsv41_attn_decode_simd_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = @embedFile("../kernels/dsv41/dsv41_attn_decode_simd_packed.metal"), .header = ATTN_DSPARK_SIMD_EPI_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_split_simd_packed_def = Def{ .name = "dsv41_attn_split_simd_packed", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal" }, .outs = &.{ "pacc", "pm", "pl" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_split_simd_packed.metal"), .header = qat_mod.PACK_HEADER };
+var attn_dec_simd_packed_ride_def = Def{ .name = "dsv41_attn_decode_simd_packed_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "sink", "meta", "scal", "freqs", "z", "eps" }, .outs = &.{ "out", "pre", "post", "comb" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_decode_simd_packed_ride.metal"), .header = ATTN_DSPARK_SIMD_EPI_HEADER ++ "\n" ++ qat_mod.PACK_HEADER };
+var attn_split_simd_packed_ride_def = Def{ .name = "dsv41_attn_split_simd_packed_ride", .ins = &.{ "q", "ring", "ccodes", "cscales", "topk", "meta", "scal", "z", "eps" }, .outs = &.{ "pacc", "pm", "pl", "pre", "post", "comb" }, .source = @embedFile("../kernels/dsv41/dsv41_attn_split_simd_packed_ride.metal"), .header = qat_mod.PACK_HEADER };
+
+fn attnDecodeSimdSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usize, D: usize, kt: mlx.mlx_dtype, packed_comp: bool, comp: A, ids: A, meta: A, scal: A, freqs: A, og: usize, out_shape: []const c_int) !A {
+    const ride = a.mixes;
+    const hb: usize = 16;
+    const nsg: usize = 8;
+    const tile_k: usize = 16;
+    if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
+    if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
+    const head_blocks = H / hb;
+    const eff_splits: usize = if (splits > 1 and head_blocks < 4)
+        @max(splits, @min(@as(usize, 16), (@as(usize, 16) + head_blocks - 1) / head_blocks))
+    else
+        splits;
+    const grid: Grid = .{ (head_blocks + @intFromBool(ride != null)) * nsg * 32, L, eff_splits };
+    const tg: Grid = .{ nsg * 32, 1, 1 };
+    const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
+    const pack_tm = [_]Tmpl{ .{ .name = "G", .v = ci(a.pack_group) }, .{ .name = "MODE", .v = qat_mod.packMode(a.pack_mode) } };
+    const hc = if (ride) |r| r.hc else 0;
+    const rides = [_]Tmpl{ .{ .name = "HC", .v = ci(hc) }, .{ .name = "ITERS", .v = ci(if (ride) |r| r.iters else 0) } };
+    const split_outs = [_]OutSpec{
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(hc), ci(hc) }, .dt = .float32 },
+    };
+    if (eff_splits == 1) {
+        const tm = common ++ [_]Tmpl{ .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) } };
+        const dts: []const TDtype = &.{ .{ .name = "T", .dt = kt }, .{ .name = "OT", .dt = a.out_dt } };
+        const out = [_]OutSpec{.{ .shape = out_shape, .dt = a.out_dt }};
+        var o: [4]A = undefined;
+        if (packed_comp) {
+            if (ride) |r| {
+                try launch(sc, &attn_dec_simd_packed_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ pack_tm ++ rides), dts, &o);
+                if (a.split) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
+            } else try launch(sc, &attn_dec_simd_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, a.sink, meta, scal, freqs }, &out, grid, tg, &(tm ++ pack_tm), dts, o[0..1]);
+        } else if (ride) |r| {
+            try launch(sc, &attn_dec_simd_ride_def, &.{ a.q, a.ring, comp, ids, a.sink, meta, scal, freqs, r.z, r.eps }, &(out ++ split_outs), grid, tg, &(tm ++ rides), dts, &o);
+            if (a.split) |sp| sp.* = .{ .pre = o[1], .post = o[2], .comb = o[3] };
+        } else try launch(sc, &attn_dec_simd_def, &.{ a.q, a.ring, comp, ids, a.sink, meta, scal, freqs }, &out, grid, tg, &tm, dts, o[0..1]);
+        return o[0];
+    }
+    const part_outs = [_]OutSpec{
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits), ci(D) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+    };
+    var parts: [6]A = undefined;
+    if (packed_comp) {
+        if (ride) |r| {
+            try launch(sc, &attn_split_simd_packed_ride_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ pack_tm ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
+            if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
+        } else try launch(sc, &attn_split_simd_packed_def, &.{ a.q, a.ring, a.comp, a.comp_scales, ids, meta, scal }, &part_outs, grid, tg, &(common ++ pack_tm), &.{.{ .name = "T", .dt = kt }}, parts[0..3]);
+    } else if (ride) |r| {
+        try launch(sc, &attn_split_simd_ride_def, &.{ a.q, a.ring, comp, ids, meta, scal, r.z, r.eps }, &(part_outs ++ split_outs), grid, tg, &(common ++ rides), &.{.{ .name = "T", .dt = kt }}, &parts);
+        if (a.split) |sp| sp.* = .{ .pre = parts[3], .post = parts[4], .comb = parts[5] };
+    } else try launch(sc, &attn_split_simd_def, &.{ a.q, a.ring, comp, ids, meta, scal }, &part_outs, grid, tg, &common, &.{.{ .name = "T", .dt = kt }}, parts[0..3]);
+    var o: [1]A = undefined;
+    const merge_tg = (D / 2 + 31) / 32 * 32;
+    try launch(sc, &attn_merge_def, &.{ parts[0], parts[1], parts[2], a.sink, meta, freqs }, &.{.{ .shape = out_shape, .dt = a.out_dt }}, .{ merge_tg, H, L }, .{ merge_tg, 1, 1 }, &.{
+        .{ .name = "D", .v = ci(D) }, .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) },
+    }, &.{.{ .name = "OT", .dt = a.out_dt }}, &o);
+    return o[0];
 }
 
 var attn_dec_nax_def = Def{ .name = "dsv41_attn_dec_nax", .ins = &.{ "q", "ring", "comp", "topk", "sink", "meta", "scal", "freqs" }, .outs = &.{"out"}, .source = ATTN_DEC_NAX_SOURCE, .header = ATTN_DEC_NAX_EPI_HEADER };
@@ -5705,11 +5819,17 @@ pub fn hcStageFast(sc: *Scope, x: A, cpre: A, norm_w: A, hw: HcWeights, eps: A) 
 
 /// Fast decode-width expanded hyper-connection stage (`ex != null`): fuses `hcExpand(x, y, post, comb) -> x1` with
 /// `hcStageFast(x1, cpre, norm_w, hw, eps)`, returning `h` `[L, D]`, stream partials `z` `[L, 125]`, and `x1` `[L, 4, D]`.
+/// For `L >= 2`, materializing `x1` once into L2 via `hcExpandFusedDef` avoids 96x redundant expand reads/ALU in the
+/// mix threadgroups while staying bit-exact.
 pub fn hcStageFastEx(sc: *Scope, x: A, y_in: A, post: A, comb: A, cpre: A, norm_w: A, hw: HcWeights, eps: A) !HcStaged {
     const L = dim(x, 0);
     const D = dim(x, 2);
     const dt = mlx.mlx_array_dtype(x);
     const y = try sc.astype(y_in, dt);
+    if (L >= 2) {
+        const x1 = try hcExpandFusedDef(sc, x, y, post, comb, true);
+        return hcStageFast(sc, x1, cpre, norm_w, hw, eps);
+    }
     const rblk: usize = @min(L, 8);
     const l_tgs = (L + rblk - 1) / rblk;
     const tgs_x = rblk + 96;

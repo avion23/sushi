@@ -25,7 +25,16 @@ if (S <= 32) {
     total += metal::simd_shuffle(ljwj, ushort(j));
     if (w > 0.0f && ((D >= 64 && (D & 63) == 0) || c0 < D)) o2 += dsv41_ld2(pacc + (base + j) * D + c0) * w;
   };
-  if (S == 16) {
+  if (S == 4) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) add_split(j);
+  } else if (S == 8) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 8; ++j) add_split(j);
+  } else if (S == 10) {
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 10; ++j) add_split(j);
+  } else if (S == 16) {
     #pragma clang loop unroll(full)
     for (int j = 0; j < 16; ++j) add_split(j);
   } else {
