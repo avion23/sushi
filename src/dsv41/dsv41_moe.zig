@@ -22,6 +22,7 @@ const w_mod = @import("dsv41_weights.zig");
 const catalog = @import("../metallib_catalog.zig");
 const metal_def = @import("../metal_def.zig");
 const io_util = @import("../io_util.zig");
+const mlx_pages = @import("../mlx_pages.zig");
 
 fn catalogDtype(dt: mlx.mlx_dtype) ?catalog.Dtype {
     return switch (dt) {
@@ -171,6 +172,57 @@ pub const EngramShard = struct {
     rows_local: bool = false,
 };
 
+/// Per-layer host-cached router biases (`gate_bias` and `gate_bias_non_bos`, auto-invalidated by source
+/// `mlx_array.ctx`) plus a 4-slot Cooler ping-pong ring of pre-allocated `[1, E]` f32 `eff_bias` buffers
+/// (`base_bias + cache_penalty` written in-place via `hostWritable`, avoiding per-token heap alloc, GPU
+/// upload, and GPU `add` dispatches).
+pub const BiasHostCache = struct {
+    pub const eff_slots = 4;
+
+    src: [2]?*anyopaque = .{ null, null },
+    vals: [2][]f32 = .{ &.{}, &.{} },
+    eff: [eff_slots]?A = .{ null, null, null, null },
+    eff_turn: u2 = 0,
+
+    pub fn deinit(self: *BiasHostCache, gpa: std.mem.Allocator) void {
+        for (&self.vals) |*v| {
+            if (v.len != 0) gpa.free(v.*);
+            v.* = &.{};
+        }
+        self.src = .{ null, null };
+        for (&self.eff) |*slot| {
+            if (slot.*) |a| _ = mlx.mlx_array_free(a);
+            slot.* = null;
+        }
+        self.eff_turn = 0;
+    }
+
+    pub fn ensureEff(self: *BiasHostCache, experts: usize, s: S) !void {
+        if (self.eff[0] != null) return;
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
+        const shape = [_]c_int{ 1, ci(experts) };
+        for (&self.eff) |*slot| {
+            slot.* = (try mlx_pages.ringBuffer(&shape, .float32, s)).array;
+        }
+        self.eff_turn = 0;
+    }
+
+    pub fn cachedBias(self: *BiasHostCache, gpa: std.mem.Allocator, bias_arr: A, slot: u1) ![]const f32 {
+        if (self.src[slot] == bias_arr.ctx and self.vals[slot].len != 0) return self.vals[slot];
+        const raw = try sc_mod.hostResultF32Async(bias_arr);
+        if (self.vals[slot].len != raw.len) {
+            if (self.vals[slot].len != 0) gpa.free(self.vals[slot]);
+            self.vals[slot] = &.{};
+            self.src[slot] = null;
+            self.vals[slot] = try gpa.alloc(f32, raw.len);
+        }
+        @memcpy(self.vals[slot], raw);
+        self.src[slot] = bias_arr.ctx;
+        return self.vals[slot];
+    }
+};
+
 /// Read-only view of `Model` carried into router, MoE, Engram, and speculative settle operations so
 /// `dsv41_moe.zig` stays strictly below `dsv41_model.zig`.
 pub const MoeCtx = struct {
@@ -199,6 +251,7 @@ pub const MoeCtx = struct {
     profile: ?*Profile,
     loop_meta: ?loop_mod.Meta = null,
     loop_depth: usize = 1,
+    bias_cache: ?[]BiasHostCache = null,
 
     pub fn scope(self: MoeCtx) Scope {
         return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
@@ -248,6 +301,53 @@ fn pickBias(ly: *const Layer, kind: BosKind, vision: bool) A {
     return if (vision) ly.gate_bias_vl else ly.gate_bias;
 }
 
+fn cachedHostBias(ctx: MoeCtx, li: usize, bias_arr: A) ![]const f32 {
+    if (ctx.bias_cache) |cache| if (li < cache.len) {
+        const ly = &ctx.layers[li];
+        const slot: u1 = if (ly.gate_bias_non_bos.ctx != null and bias_arr.ctx == ly.gate_bias_non_bos.ctx) 1 else 0;
+        return cache[li].cachedBias(ctx.gpa, bias_arr, slot);
+    };
+    return sc_mod.hostResultF32Async(bias_arr);
+}
+
+fn applyHostPenalty(
+    sc: *Scope,
+    ctx: MoeCtx,
+    li: usize,
+    bias: A,
+    row_bias: bool,
+    hk: Experts.Hook,
+    pen_host: *const fn (*anyopaque, usize, []f32) anyerror!bool,
+) !A {
+    const E = ctx.cfg.experts;
+    const want = if (plan_api.session.mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
+    if (!want) return bias;
+    var pen_stack: [512]f32 = undefined;
+    const pen_buf = if (E <= pen_stack.len) pen_stack[0..E] else try sc.a.alloc(f32, E);
+    defer if (E > pen_stack.len) sc.a.free(pen_buf);
+    const applied = if (plan_api.session.mode == .dry) blk: {
+        @memset(pen_buf, 0);
+        break :blk true;
+    } else try pen_host(hk.ctx, li, pen_buf);
+    if (!applied) return bias;
+    if (!row_bias and mlx.engine.isStream(sc.s)) if (ctx.bias_cache) |cache| if (li < cache.len) {
+        const bc = &cache[li];
+        if (!plan_api.planned() and bc.eff[0] == null) try bc.ensureEff(E, sc.s);
+        if (bc.eff[0] != null) {
+            const base = try cachedHostBias(ctx, li, bias);
+            if (base.len == E) {
+                const turn = bc.eff_turn;
+                bc.eff_turn +%= 1;
+                const dst_arr = bc.eff[turn].?;
+                const dst = std.mem.bytesAsSlice(f32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(dst_arr))));
+                for (dst, base, pen_buf) |*d, b, p| d.* = b + p;
+                return dst_arr;
+            }
+        }
+    };
+    return sc.add(bias, try sc.floats(pen_buf, &.{ci(E)}));
+}
+
 /// The router's picks `idx` (`[L, k]` ids) and their weights `wts` (`[L, k]` f32): sqrt-softplus scores, the f32
 /// bias picks only, normalized, times the routed scale.
 /// `queued`: the layer's routed chain is queued from the cache map (`Hook.Spec.queue`), whose slots the router then gives.
@@ -266,21 +366,13 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
         const vl = pickBias(ly, bos.kind, true);
         if (vl.ctx != null) bias = try bsc.where(try bsc.expand(img, -1), vl, bias);
     }
-    if (needsRowBias(ly, bos.kind)) bias = try bsc.where(try bsc.expand(bos.mask, -1), ly.gate_bias, bias);
+    const row_bias = needsRowBias(ly, bos.kind);
+    if (row_bias) bias = try bsc.where(try bsc.expand(bos.mask, -1), ly.gate_bias, bias);
     // An expert the layer's cache lacks scores lower in a decode-width text pick; the weights stay unbiased.
     if (img.ctx == null and li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
         .hook => |hk| if (mlx.engine.isStream(sc.s)) {
             if (hk.penalty_host) |pen_host| {
-                const want = if (plan_api.session.mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
-                if (want) {
-                    const pen_buf = try sc.a.alloc(f32, c.experts);
-                    defer sc.a.free(pen_buf);
-                    const applied = if (plan_api.session.mode == .dry) blk: {
-                        @memset(pen_buf, 0);
-                        break :blk true;
-                    } else try pen_host(hk.ctx, li, pen_buf);
-                    if (applied) bias = try bsc.add(bias, try bsc.floats(pen_buf, &.{ci(c.experts)}));
-                }
+                bias = try applyHostPenalty(&bsc, ctx, li, bias, row_bias, hk, pen_host);
             } else if (hk.penalty) |pen_fn| {
                 if (plan_api.session.mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
                     bias = try bsc.add(bias, pen);
@@ -292,7 +384,7 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
         .resident => {},
     };
     if (ctx.fusedOn(sc) and c.experts <= 1024) {
-        const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else NARROW_ROWS;
+        const gate_rows = if (sc.rows.i8_row32) JOINED_NARROW_ROWS else @max(NARROW_ROWS, 32);
         const use_gate_nax = rows > gate_rows and kernels.gateNaxOn() and kernels.gateLogitsNaxFits(h, ly.gate_w) and (!mlx.engine.isStream(sc.s) or gateNaxMetallibReady());
         const logits = if (rows <= gate_rows and c.dim % 8 == 0)
             try kernels.gateLogits(sc, h, ly.gate_w)
@@ -339,28 +431,31 @@ pub fn router(sc: *Scope, ctx: MoeCtx, li: usize, h: A, img: A, bos: BosBias, mi
 pub fn gateLogitsWide(sc: *Scope, h: A, w: A) !A {
     const L = dim(h, 0);
     const T: usize = @intCast(cfg_mod.gate_tile_rows);
-    const hf = try sc.astype(h, .float32);
-    const wt = try sc.t2(try sc.astype(w, .float32));
+    var gsc = sc.child();
+    defer gsc.deinit();
+    const wt = try gsc.t2(try gsc.astype(w, .float32));
     const n_tiles = (L + T - 1) / T;
     const tiles = try sc.a.alloc(A, n_tiles);
     defer sc.a.free(tiles);
     for (tiles, 0..) |*tile, i| {
         const lo = i * T;
         const hi = @min(L, lo + T);
-        const rows = if (lo == 0 and hi == L) hf else try sc.slice(hf, 0, lo, hi);
-        if (hi - lo == T) {
-            tile.* = try sc.matmul(rows, wt);
-            continue;
-        }
-        if (mlx.engine.isStream(sc.s)) {
+        var tsc = gsc.child();
+        defer tsc.deinit();
+        const h_tile = if (lo == 0 and hi == L) h else try tsc.slice(h, 0, lo, hi);
+        const rows = try tsc.astype(h_tile, .float32);
+        const out = if (hi - lo == T)
+            try tsc.matmul(rows, wt)
+        else if (mlx.engine.isStream(sc.s)) blk: {
             var o = mlx.mlx_array_new();
-            tile.* = try sc.res(mlx.engine.matmulRowsAs(&o, rows, wt, T), &o);
-            continue;
-        }
-        const padded = try sc.concat(&.{ rows, try sc.zeros(&.{ ci(T - (hi - lo)), ci(dim(h, 1)) }, .float32) }, 0);
-        tile.* = try sc.slice(try sc.matmul(padded, wt), 0, 0, hi - lo);
+            break :blk try tsc.res(mlx.engine.matmulRowsAs(&o, rows, wt, T), &o);
+        } else blk: {
+            const padded = try tsc.concat(&.{ rows, try tsc.zeros(&.{ ci(T - (hi - lo)), ci(dim(h, 1)) }, .float32) }, 0);
+            break :blk try tsc.slice(try tsc.matmul(padded, wt), 0, 0, hi - lo);
+        };
+        tile.* = try gsc.keep(tsc.out(out));
     }
-    return if (n_tiles == 1) tiles[0] else sc.concat(tiles, 0);
+    return sc.keep(gsc.out(if (n_tiles == 1) tiles[0] else try gsc.concat(tiles, 0)));
 }
 
 /// The router's logits and picks, for tests that compare two forwards: a pick may differ only where scores tie.
@@ -414,16 +509,7 @@ pub fn segFfnIn(sc: *Scope, ctx: MoeCtx, li: usize, x_attn: A, a: A, expanded: b
     var bias = pickBias(ly, bos.kind, false);
     if (li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (ctx.experts.*) {
         .hook => |hk| if (hk.penalty_host) |pen_host| {
-            const want = if (plan_api.session.mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
-            if (want) {
-                const pen_buf = try sc.a.alloc(f32, c.experts);
-                defer sc.a.free(pen_buf);
-                const applied = if (plan_api.session.mode == .dry) pen: {
-                    @memset(pen_buf, 0);
-                    break :pen true;
-                } else try pen_host(hk.ctx, li, pen_buf);
-                if (applied) bias = try sc.add(bias, try sc.floats(pen_buf, &.{ci(c.experts)}));
-            }
+            bias = try applyHostPenalty(sc, ctx, li, bias, false, hk, pen_host);
         } else if (hk.penalty) |pen_fn| {
             if (plan_api.session.mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
                 bias = try sc.add(bias, pen);
@@ -1379,7 +1465,7 @@ fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
     const hk = ctx.experts.hook;
     const prefetch = hk.prefetch orelse return;
     const logits = try sc_mod.hostResultF32Async(u.pred);
-    const bias = try sc_mod.hostResultF32Async(pickBias(&ctx.layers[u.pred_layer], u.pred_bos, false));
+    const bias = try cachedHostBias(ctx, u.pred_layer, pickBias(&ctx.layers[u.pred_layer], u.pred_bos, false));
     const rows = dim(u.pred, 0);
     const E = bias.len;
     var pen_stack: [512]f32 = undefined;
@@ -2638,4 +2724,119 @@ test "dsv41 non-BOS mask precedence, deduplication and bounds" {
         defer testing.allocator.free(json);
         try testing.expectError(error.UnsupportedDsv41Config, cfg_mod.parseText(json));
     }
+}
+
+test "dsv41 BiasHostCache: ping-pong eff_bias runs zero-alloc under closed Cooler pool and honors non-BOS bias switching" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+    const E: usize = 8;
+
+    const bos_vals = [_]f32{ 0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8 };
+    const non_bos_vals = [_]f32{ 0.1, -10000.0, 0.3, -0.4, 0.5, -0.6, -10000.0, -0.8 };
+    const bos_alt_vals = [_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };
+
+    const owned = mlx.engine.widePhase();
+    const b_bos = try mlx.newData(&bos_vals, &.{ 1, ci(E) }, .float32);
+    defer _ = mlx.mlx_array_free(b_bos);
+    const b_non_bos = try mlx.newData(&non_bos_vals, &.{ 1, ci(E) }, .float32);
+    defer _ = mlx.mlx_array_free(b_non_bos);
+    const b_alt = try mlx.newData(&bos_alt_vals, &.{ 1, ci(E) }, .float32);
+    defer _ = mlx.mlx_array_free(b_alt);
+    owned.end();
+
+    var layers: [1]Layer = .{std.mem.zeroes(Layer)};
+    layers[0].gate_bias = b_bos;
+    layers[0].gate_bias_non_bos = b_non_bos;
+
+    var cache: [1]BiasHostCache = .{.{}};
+    defer cache[0].deinit(t.allocator);
+    try cache[0].ensureEff(E, s);
+    _ = try cache[0].cachedBias(t.allocator, b_bos, 0);
+    _ = try cache[0].cachedBias(t.allocator, b_non_bos, 1);
+
+    const PenMock = struct {
+        step: u32 = 0,
+        fn penHost(ptr: *anyopaque, _: usize, out: []f32) anyerror!bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.step += 1;
+            const delta: f32 = -0.25 * @as(f32, @floatFromInt(self.step));
+            for (out, 0..) |*v, i| v.* = if ((i & 1) == 0) 0 else delta;
+            return true;
+        }
+        fn hasPen(_: *anyopaque, _: usize) bool {
+            return true;
+        }
+    };
+    var mock: PenMock = .{};
+    const hk: Experts.Hook = .{
+        .ctx = &mock,
+        .apply = undefined,
+        .lease = undefined,
+        .release = undefined,
+        .penalty_host = PenMock.penHost,
+        .has_penalty = PenMock.hasPen,
+    };
+    const exp: Experts = .{ .hook = hk };
+    var cfg: Config = .{ .layers = 1, .experts = E };
+    const ctx: MoeCtx = .{
+        .gpa = t.allocator,
+        .s = s,
+        .cfg = &cfg,
+        .layers = &layers,
+        .experts = &exp,
+        .dspark = null,
+        .act = .bfloat16,
+        .fused = true,
+        .shared_fold = true,
+        .sync_layers = false,
+        .route_spec = false,
+        .route_spec_rebuilds = 0,
+        .prefetch_lead_rows = 0,
+        .prefetch_n = 0,
+        .prefetch_m = 0,
+        .pipe_depth = 0,
+        .rows = .{},
+        .prefill_int8 = false,
+        .trace = null,
+        .tap = null,
+        .profile = null,
+        .bias_cache = &cache,
+    };
+
+    var sc = Scope.plain(t.allocator, s);
+    defer sc.deinit();
+
+    // Gate Cooler's pool to prove ping-pong eff_bias allocates ZERO transient pool bytes and dispatches ZERO GPU adds.
+    mlx.engine.gatePool(.refuse);
+    defer mlx.engine.gatePool(.open);
+
+    var seen_ctxs: [BiasHostCache.eff_slots]?*anyopaque = @splat(null);
+    for (0..BiasHostCache.eff_slots) |i| {
+        const use_non_bos = (i & 1) == 1;
+        const base_arr = if (use_non_bos) b_non_bos else b_bos;
+        const base_vals = if (use_non_bos) non_bos_vals else bos_vals;
+        const eff = try applyHostPenalty(&sc, ctx, 0, base_arr, false, hk, PenMock.penHost);
+        seen_ctxs[i] = eff.ctx;
+        const got = try sc_mod.hostResultF32Async(eff);
+        const delta: f32 = -0.25 * @as(f32, @floatFromInt(i + 1));
+        for (base_vals, got, 0..) |b, g, e| {
+            const want = b + if ((e & 1) == 0) @as(f32, 0) else delta;
+            try t.expectEqual(want, g);
+        }
+    }
+    // All 4 ping-pong slots are distinct handles, and the 5th wraps back to slot 0.
+    for (0..BiasHostCache.eff_slots) |i| {
+        for (i + 1..BiasHostCache.eff_slots) |j| try t.expect(seen_ctxs[i] != seen_ctxs[j]);
+    }
+    const wrapped = try applyHostPenalty(&sc, ctx, 0, b_bos, false, hk, PenMock.penHost);
+    try t.expectEqual(seen_ctxs[0], wrapped.ctx);
+
+    // Mutating `layers[0].gate_bias` auto-invalidates the host cache on `cachedHostBias`.
+    layers[0].gate_bias = b_alt;
+    const refreshed = try cachedHostBias(ctx, 0, b_alt);
+    try t.expectEqualSlices(f32, &bos_alt_vals, refreshed);
 }

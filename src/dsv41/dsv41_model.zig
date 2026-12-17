@@ -418,6 +418,8 @@ pub const Model = struct {
     full_markov_head: ?A = null,
     full_markov_head_src: ?*anyopaque = null,
     full_markov_head_cached: bool = false,
+    /// Per-layer host-cached router biases + 4-slot Cooler ping-pong `eff_bias` buffers.
+    bias_cache: []moe_mod.BiasHostCache = &.{},
     prefill_int8: bool = false,
     /// `--loop`: attached Cooler-native looped reasoning weights and schedule; null when off (stock path).
     loop: ?*Loop = null,
@@ -630,6 +632,7 @@ pub const Model = struct {
             .profile = self.profile,
             .loop_meta = if (self.loop) |lp| lp.meta else null,
             .loop_depth = if (self.loop) |lp| lp.depth else 1,
+            .bias_cache = if (self.bias_cache.len != 0) self.bias_cache else null,
         };
     }
 
@@ -778,6 +781,9 @@ pub const Model = struct {
             self.gpa.free(ds.stq);
         }
         self.freeLogitsBlocks();
+        for (self.bias_cache) |*bc| bc.deinit(self.gpa);
+        if (self.bias_cache.len != 0) self.gpa.free(self.bias_cache);
+        self.bias_cache = &.{};
         if (self.suppress_slice) |a| _ = mlx.mlx_array_free(a);
         self.suppress_slice = null;
         self.suppress_src = null;
@@ -815,6 +821,14 @@ pub const Model = struct {
         try fixed_ring.ensureShapeSlice(&self.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
         self.logits_turn = 0;
         self.pick_turn = 0;
+        if (moe_mod.streamsExperts(&self.experts) and self.bias_cache.len == self.layers.len) {
+            const st_s = stateStream(self);
+            for (self.layers, self.bias_cache) |*ly, *bc| {
+                try bc.ensureEff(self.cfg.experts, st_s);
+                if (ly.gate_bias.ctx != null) _ = try bc.cachedBias(self.gpa, ly.gate_bias, 0);
+                if (ly.gate_bias_non_bos.ctx != null) _ = try bc.cachedBias(self.gpa, ly.gate_bias_non_bos, 1);
+            }
+        }
     }
 
     pub fn freeLogitsBlocks(self: *Model) void {
@@ -1143,6 +1157,8 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
 
     m.layers = try gpa.alloc(Layer, c.layers);
     @memset(m.layers, std.mem.zeroes(Layer));
+    m.bias_cache = try gpa.alloc(moe_mod.BiasHostCache, c.layers);
+    @memset(m.bias_cache, .{});
     var auto_1214_fingerprint = false;
     var auto_1214_experts: usize = 0;
     var auto_1214_layers: usize = 0;
@@ -4478,7 +4494,10 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
             _ = mlx.mlx_array_free(p.targets[t]);
             p.targets[t] = none;
         }
-        const tgt = try sc.astype(try sc.mean(try sc.astype(p.x, .float32), 1, false), m.act);
+        // Stage rings only keep the trailing `c.window` rows (`commitMain`), so slice `p.x` before
+        // widening to `.float32` instead of converting all `L` rows of a wide prefill chunk.
+        const x_tgt = if (p.st.verify == null and L > c.window) try sc.slice(p.x, 0, L - c.window, L) else p.x;
+        const tgt = try sc.astype(try sc.mean(try sc.astype(x_tgt, .float32), 1, false), m.act);
         if (m.activePassFixed()) |pf| if (L <= NARROW_ROWS and p.targets_fixed and pf.targets[t] != null) {
             p.targets[t] = try store_mod.storeFixed(&pf.targets[t], tgt, pf.target_cap, sc.s);
         } else {
@@ -4694,7 +4713,11 @@ pub fn advancePass(m: *Model, p: *Pass) !void {
             } else {
                 v.mh = msc.out(main_rows);
             }
-        } else try commitMain(&msc, m, p.st, main_rows, p.p0, if (L > exl3.kernels.DECODE_ROWS_MAX) .wait else .lazy);
+        } else {
+            const main_n = dim(main_rows, 0);
+            const main_p0 = p.p0 + (L - main_n);
+            try commitMain(&msc, m, p.st, main_rows, main_p0, if (L > exl3.kernels.DECODE_ROWS_MAX) .wait else .lazy);
+        }
     }
 }
 
@@ -4787,7 +4810,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
 
 pub fn projectHead(sc: *Scope, m: *Model, xs: A, ps: A) !A {
     const hn = try sc.rms(try w_mod.hcCollapse(sc, xs, ps), m.norm, m.cfg.eps);
-    return m.head.apply(sc, try sc.astype(hn, .float32));
+    return m.head.applyF32Out(sc, hn);
 }
 
 /// `headLogits`, submitted.

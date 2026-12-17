@@ -1503,7 +1503,7 @@ fn draftPass(
         return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
     }
     const hout = try w_mod.hcCollapse(&sc, x, pre); // [B, dim]
-    const local_logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [B, local_vocab] f32
+    const local_logits = try m.head.applyF32Out(&sc, try sc.rms(hout, ds.norm, c.eps)); // [B, local_vocab] f32
     const sharded = m.vocabSharded();
     const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
     const fused = dsv41_model.fusedOn(&sc, m);
@@ -1526,6 +1526,13 @@ fn draftPass(
         (if (dsamp.sampling.suppress_mask != null) try sc.f(-std.math.inf(f32)) else none)
     else
         none;
+    const suppress_2d = if (draft_sample) |dsamp|
+        (if (dsamp.sampling.suppress_mask) |mask|
+            (if (mlx.mlx_array_size(mask) == c.vocab) try sc.reshape(mask, &.{ 1, ci(c.vocab) }) else none)
+        else
+            none)
+    else
+        none;
     const fixed_blocks: *[2]?A = if (m.bound) |r| &r.logits_fixed else &m.logits_fixed;
     const can_use_fixed = fixed_blocks[0] != null and m.logits_rows > 0 and B <= @as(usize, @intCast(m.logits_rows));
     const keep_gpu_heads = draft_sample != null and
@@ -1546,7 +1553,9 @@ fn draftPass(
                 break :blk r;
             };
             if (mlx.streamIsGpu(sc.s) and sampler_draw.fits(1, .float32)) {
-                const row_for_draw = if (dsamp.sampling.suppress_mask) |mask| blk: {
+                const row_for_draw = if (suppress_2d.ctx != null)
+                    try sc.where(suppress_2d, neg_inf, row)
+                else if (dsamp.sampling.suppress_mask) |mask| blk: {
                     const row3d = try sc.reshape(row, &.{ 1, 1, ci(c.vocab) });
                     const masked3d = try sc.where(mask, neg_inf, row3d);
                     break :blk try sc.reshape(masked3d, &.{ 1, ci(c.vocab) });
@@ -1609,23 +1618,21 @@ fn draftPass(
     const conf = if (with_conf) try sc.reshape(try sc.concat(confs[0..B], 0), &.{ci(B)}) else all;
     const timed_pick = if (meter) |timing| timing.fence_draft else false;
     if (meter) |timing| if (!timed_pick) timing.mark(.markov);
-    try evalAll(&.{ all, heads, conf });
     var out: Draft = .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .logits_gpu = none, .conf = &.{} };
     errdefer out.deinit();
-    if (keep_gpu_heads) {
-        if (can_use_fixed) {
-            const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;
-            const turn = try store_mod.pickSolePair(fixed_blocks, turn_ptr, sc.s);
-            const out_blk = &fixed_blocks[turn];
-            try store_mod.writeFixed(out_blk, heads, &.{ m.logits_rows, @intCast(c.vocab) }, sc.s);
-            var view = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(view);
-            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
-            try mlx.check(mlx.mlx_array_eval(view));
-            out.logits_gpu = view;
-        } else {
-            out.logits_gpu = sc.out(heads);
-        }
+    if (keep_gpu_heads and can_use_fixed) {
+        const turn_ptr: *u1 = if (m.bound) |r| &r.logits_turn else &m.logits_turn;
+        const turn = try store_mod.pickSolePair(fixed_blocks, turn_ptr, sc.s);
+        const out_blk = &fixed_blocks[turn];
+        try store_mod.writeFixed(out_blk, heads, &.{ m.logits_rows, @intCast(c.vocab) }, sc.s);
+        var view = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(B), @intCast(c.vocab) }, 2, &[_]c_int{ 1, 1 }, 2, sc.s));
+        out.logits_gpu = view;
+        try evalAll(&.{ all, out.logits_gpu, conf });
+    } else {
+        try evalAll(&.{ all, heads, conf });
+        if (keep_gpu_heads) out.logits_gpu = sc.out(heads);
     }
     if (meter) |timing| if (timed_pick) timing.mark(.markov);
     out.ids = try gpa.alloc(u32, B + 1);
@@ -1773,7 +1780,7 @@ pub fn draftBatch(
         return;
     }
     const hout = try w_mod.hcCollapse(&sc, x, pre); // [total_b, dim]
-    const local_logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [total_b, local_vocab] f32
+    const local_logits = try m.head.applyF32Out(&sc, try sc.rms(hout, ds.norm, c.eps)); // [total_b, local_vocab] f32
     const sharded = m.vocabSharded();
     const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
     const fused = dsv41_model.fusedOn(&sc, m);

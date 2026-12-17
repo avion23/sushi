@@ -285,6 +285,17 @@ pub fn Rounds(comptime A: type) type {
         /// (running plain 1-row steps when fixed-width rounds lose to plain, e.g. Step-5 BF16 `bf16_split` packs).
         const gate_non_exact: bool = if (@hasDecl(A, "gate_non_exact")) A.gate_non_exact else false;
 
+        /// Bounds extreme single-round cold-SSD fill spikes on streamed loads (`policy.cost.prior >= 5.0`)
+        /// so one transient multi-hundred-ms disk fill does not poison an entire 8-round `EpisodeGate`
+        /// window into a 64-token `.plain` lockout. Sustained slowdowns still climb through `SoloCost`'s
+        /// EMA and trip `EpisodeGate` normally.
+        pub fn streamedVerifyMs(policy: *const drafter_rows.Policy, rows: u32, verify_ms: f32) f32 {
+            if (!(policy.cost.prior >= 5.0) or !std.math.isFinite(verify_ms) or verify_ms <= 0) return verify_ms;
+            const expected = policy.cost.verifyMs(rows);
+            if (!std.math.isFinite(expected) or expected <= 0) return verify_ms;
+            return @min(verify_ms, expected * 2.5);
+        }
+
         fn plainAfter(self: *const Generator, fixed_rows: ?usize, steps: u32) bool {
             if (self.spec_disabled_runtime and self.spec_disable_reason == .max_ctx) return true;
             const gated = fixed_rows == null or gate_non_exact;
@@ -513,13 +524,22 @@ pub fn Rounds(comptime A: type) type {
             var stage_conf_len: usize = block_len - 1;
             var blind_replaced: bool = false;
             // Under stochastic rejection sampling, `ids_buf[1..block_len]` must stay paired 1:1 with `block.logits_gpu`.
-            if (forced == null and !stochastic_on) {
-                const assist = try blindZoneAssist(self, allocator, &ids_buf, conf_buf[0 .. block_len - 1], stage_rows, block_len, think_room, copy_backoff_skipped);
-                if (assist.assisted) {
-                    wanted = assist.rows;
-                    stage_conf_len = assist.neural_drafts;
-                    blind_replaced = assist.replaced;
-                } else {
+            // Full-block context extension (`stage_rows == block_len`) appends strictly past `block_len - 1`, which
+            // both `sampler_draw.rejectionVerdict` and `spec_commit.rejectionSampleVerdict` verify as exact point-mass rows.
+            if (forced == null) {
+                if (!stochastic_on) {
+                    const assist = try blindZoneAssist(self, allocator, &ids_buf, conf_buf[0 .. block_len - 1], stage_rows, block_len, think_room, copy_backoff_skipped);
+                    if (assist.assisted) {
+                        wanted = assist.rows;
+                        stage_conf_len = assist.neural_drafts;
+                        blind_replaced = assist.replaced;
+                    } else {
+                        wanted = try extendStageWithRoom(self, allocator, &ids_buf, stage_rows, block_len, think_room);
+                        if (wanted > stage_rows) {
+                            stage_conf_len = @min(block_len - 1, stage_rows - 1);
+                        }
+                    }
+                } else if (stage_rows == block_len) {
                     wanted = try extendStageWithRoom(self, allocator, &ids_buf, stage_rows, block_len, think_room);
                     if (wanted > stage_rows) {
                         stage_conf_len = @min(block_len - 1, stage_rows - 1);
@@ -643,7 +663,10 @@ pub fn Rounds(comptime A: type) type {
                     }
                 } else {
                     self.drafter_copy_backoff.observeStage(n_commit, draft_ms + verify_ms);
-                    if (block == null) policy.observePlain(verify_ms) else policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, verify_ms);
+                    if (block == null)
+                        policy.observePlain(verify_ms)
+                    else
+                        policy.observeRound(conf_buf[0..stage_conf_len], @intCast(rows), accepted, draft_ms, streamedVerifyMs(policy, @intCast(rows), verify_ms));
                 }
             }
             if (meter) |m| {
@@ -3718,4 +3741,69 @@ test "splithunt3: sampleRejectionVerdict GPU path with bfloat16/float16 logits a
         const verdict = try R.sampleRejectionVerdict(&gen, testing.allocator, v_dt, &ids, &.{}, d_dt, 8, 0x1234, 0);
         try testing.expect(verdict.pending != 0);
     }
+}
+
+test "drafter_round: streamedVerifyMs prevents single cold SSD fill spike from tripping EpisodeGate while sustained slowdown still trips" {
+    const Dummy = struct {
+        pub const Draft = struct {
+            ids: []const u32 = &.{},
+            conf: []const f32 = &.{},
+            pub fn deinit(_: *@This()) void {}
+        };
+        pub const copy_narrow: usize = 8;
+        pub const max_verify_rows: u8 = 16;
+        pub const diag_env: [:0]const u8 = "SUSHI_TEST_DIAG";
+        pub const row_grammar = @import("text/row_grammar.zig");
+        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
+            return .{};
+        }
+        pub fn verify(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 8;
+        }
+        pub fn stageBlock(_: *const Trunk) u32 {
+            return 5;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+    };
+    const R = Rounds(Dummy);
+
+    // 1. Streamed load (default prior = 9.0 ms): single 400 ms cold SSD spike in an 8-round window
+    //    is winsorized to 2.5x expected verify_ms and does not trip EpisodeGate into `.plain`.
+    var streamed = drafter_rows.Policy.init(.{}, 5);
+    streamed.gate.serial_ms = 35.0;
+    streamed.gate.strike = true; // Already on strike 1 so any losing window would enter `.plain`.
+    const conf = [_]f32{ 2.0, 2.0, 2.0 };
+    for (0..8) |i| {
+        const raw_ms: f32 = if (i == 3) 400.0 else 55.0;
+        const obs_ms = R.streamedVerifyMs(&streamed, 4, raw_ms);
+        if (i == 3) try testing.expect(obs_ms < 200.0);
+        streamed.observeRound(&conf, 4, 2, 6.0, obs_ms);
+    }
+    try testing.expect(streamed.gate.mode == .rounds);
+
+    // 2. Sustained slowdown (losing every round with 0 accepted) still trips EpisodeGate into `.plain`.
+    var slow = drafter_rows.Policy.init(.{}, 5);
+    slow.gate.serial_ms = 35.0;
+    slow.gate.strike = true;
+    for (0..8) |_| {
+        const obs_ms = R.streamedVerifyMs(&slow, 4, 200.0);
+        slow.observeRound(&conf, 4, 0, 6.0, obs_ms);
+    }
+    try testing.expect(slow.gate.mode == .plain);
+
+    // 3. Resident load (prior < 5.0): streamedVerifyMs leaves verify_ms untouched.
+    const resident = drafter_rows.Policy.initWithPriors(.{}, 5, .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 });
+    try testing.expectEqual(@as(f32, 400.0), R.streamedVerifyMs(&resident, 4, 400.0));
 }

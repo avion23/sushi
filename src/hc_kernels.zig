@@ -24,14 +24,12 @@ fn ci(v: usize) c_int {
 
 /// A mix's index into the three scales (pre, post, comb) the checkpoint ships.
 pub const HC_HEADER =
+    \\#include <metal_simdgroup_matrix>
     \\inline int sushi_scale_at(int m, int hc) { return m < hc ? 0 : (m < 2 * hc ? 1 : 2); }
 ;
 
-/// `hcMixes`' projection: per row, the mixing logits of the flattened stream, rms-scaled, times scale plus base.
-/// One threadgroup an R-row x M-mix tile, so each fn and stream load serves the tile; every (row, mix) dot keeps
-/// `HC_STAGE_SOURCE`'s order (thread tid the terms k = tid + c * TG in c order, one simd sum, the simdgroups in
-/// order), which is what makes the two agree to the bit.
-pub const HC_MIX_SOURCE =
+/// Scalar `hcMixes` body kept separate so `HC_IDENT_MIX_EXPAND_SOURCE` derives from it directly.
+const HC_MIX_SCALAR_SOURCE =
     \\#pragma clang fp contract(off)
     \\const int m0 = threadgroup_position_in_grid.x * M, l0 = threadgroup_position_in_grid.y * R;
     \\const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
@@ -65,6 +63,134 @@ pub const HC_MIX_SOURCE =
     \\  }
     \\}
     \\threadgroup float t_d[R_CAP][M_CAP][32], t_s[R_CAP][32];
+    \\#pragma clang loop unroll(full)
+    \\for (int r = 0; r < R_CAP; ++r) {
+    \\  if (r >= R) break;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int j = 0; j < M_CAP; ++j) { if (j >= M) break; const float v = metal::simd_sum(d[r][j]); if (lane == 0) t_d[r][j][sg] = v; }
+    \\  const float v = metal::simd_sum(ss[r]);
+    \\  if (lane == 0) t_s[r][sg] = v;
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (int(tid) < R * M) {
+    \\  const int r = int(tid) / M, j = int(tid) % M;
+    \\  float a = 0.0f, b = 0.0f;
+    \\  for (int g = 0; g < TG / 32; ++g) { a += t_d[r][j][g]; b += t_s[r][g]; }
+    \\  if (l0 + r < L) z[(l0 + r) * MIX + m0 + j] = a * metal::precise::rsqrt(b / float(N) + eps[0]) * scale[sushi_scale_at(m0 + j, HC)] + base[m0 + j];
+    \\}
+;
+
+/// `hcMixes`' projection: per row, the mixing logits of the flattened stream, rms-scaled, times scale plus base.
+/// Wide non-NAX bf16 calls (`threadgroups_per_grid.x == 1 && M < MIX`, TG = 256) tile 16 rows x all mixes over
+/// `simdgroup_float8x8` with 4-way K-split (`BK = 32`, pairwise K-sum, FP32 inputs + FP32 accumulation, 8x less
+/// `fn_w` bandwidth than R=2 scalar); narrow and explicit-tile calls keep `HC_STAGE_SOURCE`'s exact scalar order.
+pub const HC_MIX_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int N = fn_shape[1], MIX = fn_shape[0], L = x_shape[0];
+    \\alignas(16) threadgroup float tg_mem[1664];
+    \\if (threadgroups_per_grid.x == 1u && M < MIX) {
+    \\  const int l0 = int(threadgroup_position_in_grid.y) * 16;
+    \\  const int row_blk = int(sg >> 2u);
+    \\  const int ks = int(sg & 3u);
+    \\  const int r_x = int(tid >> 4u);
+    \\  const int c_x = int(tid & 15u) * 2;
+    \\  const int m_f = int(tid >> 3u);
+    \\  const int c_f = int(tid & 7u) * 4;
+    \\  const bool r_ok = (l0 + r_x) < L;
+    \\  const bool m_ok = m_f < MIX;
+    \\  const int n_tiles = MIX >> 3;
+    \\  threadgroup float* s_x = tg_mem;
+    \\  threadgroup float* s_fn = tg_mem + 576;
+    \\  threadgroup float* t_rs = tg_mem + 1536;
+    \\  metal::simdgroup_float8x8 acc[3];
+    \\  acc[0] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\  acc[1] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\  acc[2] = metal::make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    \\  float ss_part = 0.0f;
+    \\  for (int k = 0; k < N; k += 32) {
+    \\    float2 xv = float2(0.0f);
+    \\    if (r_ok) {
+    \\      const size_t xo = size_t(l0 + r_x) * size_t(N) + size_t(k + c_x);
+    \\      xv = float2(float(x[xo]), float(x[xo + 1]));
+    \\      ss_part = metal::fma(xv.x, xv.x, ss_part);
+    \\      ss_part = metal::fma(xv.y, xv.y, ss_part);
+    \\    }
+    \\    *(threadgroup float2*)(s_x + r_x * 36 + c_x) = xv;
+    \\    if (m_ok) {
+    \\      const size_t fo = size_t(m_f) * size_t(N) + size_t(k + c_f);
+    \\      *(threadgroup float4*)(s_fn + m_f * 36 + c_f) = float4(fn[fo], fn[fo + 1], fn[fo + 2], fn[fo + 3]);
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    metal::simdgroup_float8x8 ma;
+    \\    metal::simdgroup_load(ma, s_x + row_blk * 8 * 36 + ks * 8, 36, ulong2(0, 0), false);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < 3; ++j) {
+    \\      if (j < n_tiles) {
+    \\        metal::simdgroup_float8x8 mb;
+    \\        metal::simdgroup_load(mb, s_fn + j * 8 * 36 + ks * 8, 36, ulong2(0, 0), true);
+    \\        metal::simdgroup_multiply_accumulate(acc[j], ma, mb, acc[j]);
+    \\      }
+    \\    }
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
+    \\  ss_part += metal::simd_shuffle_xor(ss_part, ushort(1));
+    \\  ss_part += metal::simd_shuffle_xor(ss_part, ushort(2));
+    \\  ss_part += metal::simd_shuffle_xor(ss_part, ushort(4));
+    \\  ss_part += metal::simd_shuffle_xor(ss_part, ushort(8));
+    \\  if ((lane & 15u) == 0u) {
+    \\    t_rs[r_x] = metal::precise::rsqrt(ss_part / float(N) + eps[0]);
+    \\  }
+    \\  threadgroup float* s_out = tg_mem;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int j = 0; j < 3; ++j) {
+    \\    if (j < n_tiles) {
+    \\      metal::simdgroup_store(acc[j], s_out + ks * 384 + row_blk * 8 * 24 + j * 8, 24, ulong2(0, 0), false);
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  for (int idx = int(tid); idx < 16 * MIX; idx += 256) {
+    \\    const int r = idx / MIX;
+    \\    const int m = idx % MIX;
+    \\    if (l0 + r < L) {
+    \\      const float a = (s_out[r * 24 + m] + s_out[384 + r * 24 + m]) +
+    \\                      (s_out[768 + r * 24 + m] + s_out[1152 + r * 24 + m]);
+    \\      z[size_t(l0 + r) * size_t(MIX) + size_t(m)] = a * t_rs[r] * scale[sushi_scale_at(m, HC)] + base[m];
+    \\    }
+    \\  }
+    \\  return;
+    \\}
+    \\const int m0 = threadgroup_position_in_grid.x * M, l0 = threadgroup_position_in_grid.y * R;
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int R_CAP = 4;
+    \\constexpr int M_CAP = 12;
+    \\#else
+    \\constexpr int R_CAP = R;
+    \\constexpr int M_CAP = M;
+    \\#endif
+    \\float d[R_CAP][M_CAP], ss[R_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int r = 0; r < R_CAP; ++r) {
+    \\  if (r >= R) break;
+    \\  ss[r] = 0.0f;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int j = 0; j < M_CAP; ++j) { if (j >= M) break; d[r][j] = 0.0f; }
+    \\}
+    \\for (int k = tid; k < N; k += TG) {
+    \\  float fv[M_CAP];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int j = 0; j < M_CAP; ++j) { if (j >= M) break; fv[j] = fn[size_t(m0 + j) * N + k]; }
+    \\  #pragma clang loop unroll(full)
+    \\  for (int r = 0; r < R_CAP; ++r) {
+    \\    if (r >= R) break;
+    \\    const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int j = 0; j < M_CAP; ++j) { if (j >= M) break; d[r][j] = metal::fma(v, fv[j], d[r][j]); }
+    \\    ss[r] = metal::fma(v, v, ss[r]);
+    \\  }
+    \\}
+    \\threadgroup float (*t_d)[M_CAP][32] = (threadgroup float (*)[M_CAP][32])tg_mem;
+    \\threadgroup float (*t_s)[32] = (threadgroup float (*)[32])(tg_mem + R_CAP * M_CAP * 32);
     \\#pragma clang loop unroll(full)
     \\for (int r = 0; r < R_CAP; ++r) {
     \\  if (r >= R) break;
@@ -402,6 +528,8 @@ pub var hc_tg: usize = hc_tg_widest;
 /// only moves the time, and `hc_mix_tile` is its test seam.
 pub const HcMixTile = struct { rows: usize, cols: usize };
 pub var hc_mix_tile: HcMixTile = .{ .rows = 2, .cols = 12 };
+/// Test seam for the wide non-NAX `simdgroup_float8x8` path inside `mixTiled` (`false` forces scalar reference).
+pub var hc_mix_smat: bool = true;
 
 pub const HcWeights = struct { fn_w: A, scale: A, base: A };
 pub const HcSplit = struct { pre: A, post: A, comb: A };
@@ -463,9 +591,22 @@ pub fn mixTiled(s: mlx.mlx_stream, x: A, hw: HcWeights, eps: A, tile: HcMixTile)
     const L = dim(x, 0);
     const hc = dim(x, 1);
     const mix = dim(hw.fn_w, 0);
+    const n = dim(hw.fn_w, 1);
     const cols = if (tile.cols != 0 and mix % tile.cols == 0) tile.cols else 1;
     if (tile.rows == 0 or tile.rows > 4 or cols == 0 or cols > 12 or hc == 0 or hc > 8 or hc_tg < 32 or hc_tg % 32 != 0 or tile.rows * cols > hc_tg) return error.UnsupportedHcGeometry;
     var o: [1]A = undefined;
+    if (hc_mix_smat and L > 16 and mlx.mlx_array_dtype(x) == .bfloat16 and
+        (mix == 8 or mix == 16 or mix == 24) and n % 32 == 0 and hc_tg >= 256 and
+        (hc == 2 or hc == 4 or hc == 8) and
+        tile.rows == hc_mix_tile.rows and tile.cols == hc_mix_tile.cols)
+    {
+        const smat_tg: usize = 256;
+        const smat_m: usize = if (mix == 24) 12 else 4;
+        try launch(s, &hc_mix_def, &.{ x, hw.fn_w, hw.scale, hw.base, eps }, &.{.{ .shape = &.{ ci(L), ci(mix) }, .dt = .float32 }}, .{ smat_tg, (L + 15) / 16, 1 }, .{ smat_tg, 1, 1 }, &.{
+            .{ .name = "TG", .v = ci(smat_tg) }, .{ .name = "R", .v = 4 }, .{ .name = "M", .v = ci(smat_m) }, .{ .name = "HC", .v = ci(hc) },
+        }, &.{}, &o);
+        return o[0];
+    }
     try launch(s, &hc_mix_def, &.{ x, hw.fn_w, hw.scale, hw.base, eps }, &.{.{ .shape = &.{ ci(L), ci(mix) }, .dt = .float32 }}, .{ mix / cols * hc_tg, (L + tile.rows - 1) / tile.rows, 1 }, .{ hc_tg, 1, 1 }, &.{
         .{ .name = "TG", .v = ci(hc_tg) }, .{ .name = "R", .v = ci(tile.rows) }, .{ .name = "M", .v = ci(cols) }, .{ .name = "HC", .v = ci(hc) },
     }, &.{}, &o);
@@ -646,7 +787,7 @@ fn sub(comptime src: []const u8, comptime old: []const u8, comptime new: []const
 
 /// `HC_MIX_SOURCE` over the stream `post·y + h` it expands as it reads, `HC_IDENT_EXPAND_SOURCE`'s two roundings; the
 /// mix tile at x 0 stores it as `m`.
-pub const HC_IDENT_MIX_EXPAND_SOURCE = sub(sub(HC_MIX_SOURCE, "L = x_shape[0];", "L = h_shape[0], D = h_shape[2];"),
+pub const HC_IDENT_MIX_EXPAND_SOURCE = sub(sub(HC_MIX_SCALAR_SOURCE, "L = x_shape[0];", "L = h_shape[0], D = h_shape[2];"),
     "const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;",
     \\float v = 0.0f;
     \\    if (l0 + r < L) {
@@ -912,4 +1053,80 @@ test "hc identity probe: a threadgroup above the GPU's cap is halved until the i
     hc_tg = 4096;
     try probeIdentity(mlx.gpuStream(), 4, 256);
     try testing.expect(hc_tg >= 32 and hc_tg < 4096);
+}
+
+test "hc mix simdgroup_matrix: wide bf16 matches scalar FP32 within 2e-6, stays width-invariant, and runs on MLX and Cooler" {
+    try mlx.requireGpu();
+    const was_eng = mlx.engine.enabled;
+    const was_smat = hc_mix_smat;
+    defer {
+        mlx.engine.enabled = was_eng;
+        hc_mix_smat = was_smat;
+    }
+    const a = testing.allocator;
+    const HC: usize = 4;
+    const D: usize = 5120;
+    const N: usize = HC * D;
+    const MIX: usize = (2 + HC) * HC;
+    const fnb = try a.alloc(f32, MIX * N);
+    defer a.free(fnb);
+    testValues(fnb, 701, 0.02);
+    var sb = [_]f32{ 0.3, 0.5, 0.7 };
+    var bb: [MIX]f32 = undefined;
+    testValues(&bb, 702, 0.5);
+    const xb_all = try a.alloc(f32, 64 * N);
+    defer a.free(xb_all);
+    testValues(xb_all, 703, 1.5);
+
+    for ([_]bool{ false, true }) |on_engine| {
+        mlx.engine.enabled = on_engine;
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        var o: Ops = .{ .s = s };
+        defer o.deinit();
+        const fn_w = try o.own(try mlx.newData(fnb.ptr, &.{ ci(MIX), ci(N) }, .float32));
+        const scale = try o.own(try mlx.newData(&sb, &.{3}, .float32));
+        const base = try o.own(try mlx.newData(&bb, &.{ci(MIX)}, .float32));
+        const eps = try o.own(try mlx.newData(&[_]f32{ 1e-6, 1e-6 }, &.{2}, .float32));
+        const hw: HcWeights = .{ .fn_w = fn_w, .scale = scale, .base = base };
+
+        // 1. Narrow L=9 stays bit-exact with scalar path.
+        {
+            const x9 = try o.cast(try o.own(try mlx.newData(xb_all.ptr, &.{ 9, ci(HC), ci(D) }, .float32)), .bfloat16);
+            hc_mix_smat = false;
+            const ref9 = try o.own(try mixTiled(s, x9, hw, eps, hc_mix_tile));
+            hc_mix_smat = true;
+            const got9 = try o.own(try mixTiled(s, x9, hw, eps, hc_mix_tile));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(try hostF32(ref9)), std.mem.sliceAsBytes(try hostF32(got9)));
+        }
+
+        // 2. Wide non-multiple and multiple-of-32 shapes match scalar reference within 2e-6 of peak.
+        for ([_]usize{ 17, 32, 40 }) |L| {
+            const x = try o.cast(try o.own(try mlx.newData(xb_all.ptr, &.{ ci(L), ci(HC), ci(D) }, .float32)), .bfloat16);
+            hc_mix_smat = false;
+            const ref = try o.own(try mixTiled(s, x, hw, eps, hc_mix_tile));
+            hc_mix_smat = true;
+            const got = try o.own(try mixTiled(s, x, hw, eps, hc_mix_tile));
+            const rv = try hostF32(ref);
+            const gv = try hostF32(got);
+            var worst: f64 = 0;
+            var peak: f64 = 0;
+            for (rv, gv) |w, g| {
+                peak = @max(peak, @abs(@as(f64, w)));
+                worst = @max(worst, @abs(@as(f64, g) - @as(f64, w)));
+            }
+            try testing.expect(peak > 0 and worst <= 2e-6 * peak);
+        }
+
+        // 3. Width-invariance: rows 5..42 of L=64 produce the exact bytes of L=37.
+        {
+            const x64 = try o.cast(try o.own(try mlx.newData(xb_all.ptr, &.{ 64, ci(HC), ci(D) }, .float32)), .bfloat16);
+            const x37 = try o.cast(try o.own(try mlx.newData(xb_all.ptr + 5 * N, &.{ 37, ci(HC), ci(D) }, .float32)), .bfloat16);
+            hc_mix_smat = true;
+            const whole = try o.own(try mixTiled(s, x64, hw, eps, hc_mix_tile));
+            const part = try o.own(try mixTiled(s, x37, hw, eps, hc_mix_tile));
+            const wv = try hostF32(whole);
+            const pv = try hostF32(part);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(wv[5 * MIX .. 42 * MIX]), std.mem.sliceAsBytes(pv));
+        }
+    }
 }
