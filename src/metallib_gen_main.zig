@@ -34,7 +34,7 @@ const OpsBuffers = struct {
     }
 
     fn opsBuf(self: *OpsBuffers, unit: OpsUnit) *std.ArrayList(u8) {
-        return &self.ops[@intFromEnum(unit)];
+        return &self.ops[@backingInt(unit)];
     }
 
     fn ensureBuilt(self: *OpsBuffers) !void {
@@ -269,9 +269,9 @@ fn emitCast(out: *std.ArrayList(u8), a: std.mem.Allocator, fn_name: []const u8, 
         else
             null;
         if (rhs) |expr| {
-            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}; break;\n", .{ indent, @intFromEnum(to), to.metalType(), dst, expr });
+            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}; break;\n", .{ indent, @backingInt(to), to.metalType(), dst, expr });
         } else {
-            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}(x); break;\n", .{ indent, @intFromEnum(to), to.metalType(), dst, to.metalType() });
+            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}(x); break;\n", .{ indent, @backingInt(to), to.metalType(), dst, to.metalType() });
         }
     }
     if (in_dtype == .bool_) {
@@ -334,7 +334,7 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
                 \\  uint3 at [[thread_position_in_grid]]{s}) {{
                 \\  if (FC_OP == {d} && ndim == 1 && s0[0] == 1 && so[0] == 1) {{
                 \\
-            , .{ fn_name, im, if (has_grid) ",\n  uint3 grid [[threads_per_grid]]" else "", @intFromEnum(in_d) });
+            , .{ fn_name, im, if (has_grid) ",\n  uint3 grid [[threads_per_grid]]" else "", @backingInt(in_d) });
             if (in_d != .bool_) {
                 try out.print(a,
                     \\    constexpr uint U4_N = 16u / uint(sizeof({s}));
@@ -371,7 +371,7 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
                     \\    return;
                     \\  }}
                     \\
-                , .{ @intFromEnum(in_d), im, im, im, im });
+                , .{ @backingInt(in_d), im, im, im, im });
             }
             try out.print(a,
                 \\  const {s} x = in[sushi_loc(at, shape, s0, ndim)];
@@ -381,9 +381,9 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
             , .{im});
             for (Dtype.all) |to| {
                 if (to == .bool_ and (in_d == .float32 or in_d == .bfloat16)) {
-                    try out.print(a, "    case {d}: reinterpret_cast<device bool*>(out)[dst] = sushi_true(x); break;\n", .{@intFromEnum(to)});
+                    try out.print(a, "    case {d}: reinterpret_cast<device bool*>(out)[dst] = sushi_true(x); break;\n", .{@backingInt(to)});
                 } else {
-                    try out.print(a, "    case {d}: reinterpret_cast<device {s}*>(out)[dst] = {s}(x); break;\n", .{ @intFromEnum(to), to.metalType(), to.metalType() });
+                    try out.print(a, "    case {d}: reinterpret_cast<device {s}*>(out)[dst] = {s}(x); break;\n", .{ @backingInt(to), to.metalType(), to.metalType() });
                 }
             }
             try out.appendSlice(a, "  }\n}\n");
@@ -403,7 +403,7 @@ fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel
         },
         .red => |d| {
             const mt = d.metalType();
-            const sum_id = @intFromEnum(spec.RedOp.sum);
+            const sum_id = @backingInt(spec.RedOp.sum);
             const is64 = d == .uint64 or d == .int64;
             const is_signed = d.isSignedInt();
             try out.print(a,

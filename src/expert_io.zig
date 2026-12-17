@@ -3545,7 +3545,7 @@ test "expert io PinnedScaleSlab: contiguous mmap layout, wired_pin accounting, r
             locks += 1;
             if (fail_next) {
                 fail_next = false;
-                return @intCast(@intFromEnum(std.c.E.AGAIN));
+                return @intCast(@backingInt(std.c.E.AGAIN));
             }
             return 0;
         }

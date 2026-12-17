@@ -36,7 +36,7 @@ if (l < L) {
     w_reg[r] = sushi_fc_ld(w, wb + size_t(r * 8 + fm), WDT_DT) * wsc_v;
   }
 }
-const device T* qr = q + size_t(l) * IH * IHD;
+const device T* qr = (l < L) ? (q + size_t(l) * IH * IHD) : nullptr;
 const uint total_t4 = uint(KSTEP * C4);
 for (int step = 0; step < 2; ++step) {
   const int ns = n0 + step * KSTEP;

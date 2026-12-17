@@ -21,7 +21,6 @@ fn ci(v: usize) c_int {
     return @intCast(v);
 }
 
-
 /// A mix's index into the three scales (pre, post, comb) the checkpoint ships.
 pub const HC_HEADER =
     \\#include <metal_simdgroup_matrix>
@@ -677,20 +676,21 @@ pub const IdentityNormed = struct { pre: A, post: A, h: A };
 /// The identity-comb split of row `l` (pre, and post when the mixes carry it) into threadgroup `t_pre` and the outputs.
 fn identitySplit(comptime with_post: bool) []const u8 {
     return
-        \\#pragma clang fp contract(off)
-        \\const int l = threadgroup_position_in_grid.y;
-        \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
-        \\const int D = x_shape[2];
-        \\threadgroup float t_pre[8];
-        \\if (tid < HC) {
-        \\  const float pv = 1.0f / (1.0f + metal::precise::exp(-z[l * ZW + tid])) + eps[1];
-        \\  t_pre[tid] = pv;
-        \\  pre[l * HC + tid] = pv;
-        \\
+    \\#pragma clang fp contract(off)
+    \\const int l = threadgroup_position_in_grid.y;
+    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup;
+    \\const int D = x_shape[2];
+    \\threadgroup float t_pre[8];
+    \\if (tid < HC) {
+    \\  const float pv = 1.0f / (1.0f + metal::precise::exp(-z[l * ZW + tid])) + eps[1];
+    \\  t_pre[tid] = pv;
+    \\  pre[l * HC + tid] = pv;
+    \\
     ++ (if (with_post)
         \\  post[l * HC + tid] = (1.0f / (1.0f + metal::precise::exp(-z[l * ZW + HC + tid]))) * eps[2] + eps[1];
         \\
-    else "") ++
+    else
+        "") ++
         \\}
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\float cp[8];
@@ -739,7 +739,6 @@ var hc_ident_norm_def = Def{ .name = "hc_ident_norm", .ins = &.{ "z", "x", "w", 
 var hc_ident_head_def = Def{ .name = "hc_ident_head", .ins = &.{ "z", "x", "w", "eps" }, .outs = &.{ "pre", "h_out" }, .source = HC_IDENT_HEAD_SOURCE };
 var hc_ident_expand_def = Def{ .name = "hc_ident_expand", .ins = &.{ "h", "y", "post" }, .outs = &.{"out"}, .source = HC_IDENT_EXPAND_SOURCE };
 
-
 /// With no comb: from the mixes `z` [L, 2·HC], `pre = σ(z[:HC]) + ε` and `post = magnitude·σ(z[HC:]) + ε`, and the
 /// stream `x` [L, HC, D] collapsed by this `pre` and rms-normed by `norm_w`. The caller frees all three.
 pub fn normIdentity(s: mlx.mlx_stream, z: A, x: A, norm_w: A, eps: A) !IdentityNormed {
@@ -787,8 +786,7 @@ fn sub(comptime src: []const u8, comptime old: []const u8, comptime new: []const
 
 /// `HC_MIX_SOURCE` over the stream `post·y + h` it expands as it reads, `HC_IDENT_EXPAND_SOURCE`'s two roundings; the
 /// mix tile at x 0 stores it as `m`.
-pub const HC_IDENT_MIX_EXPAND_SOURCE = sub(sub(HC_MIX_SCALAR_SOURCE, "L = x_shape[0];", "L = h_shape[0], D = h_shape[2];"),
-    "const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;",
+pub const HC_IDENT_MIX_EXPAND_SOURCE = sub(sub(HC_MIX_SCALAR_SOURCE, "L = x_shape[0];", "L = h_shape[0], D = h_shape[2];"), "const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;",
     \\float v = 0.0f;
     \\    if (l0 + r < L) {
     \\      const size_t o = size_t(l0 + r) * N + k;

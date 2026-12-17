@@ -6124,15 +6124,34 @@ test "dsv41 attnDecode SIMD: non-finite sink (#1137), non-finite score, all-mask
 
         for ([_]usize{ 1, 4 }) |splits| {
             const out_bf = try attnDecodeSplit(&sc, .{
-                .q = q, .ring = ring, .comp = comp, .topk = topk, .sink = sink,
-                .p0 = nw - 1, .window = nw, .scale = 1.0 / 22.6274, .out_dt = .bfloat16, .nax = false,
+                .q = q,
+                .ring = ring,
+                .comp = comp,
+                .topk = topk,
+                .sink = sink,
+                .p0 = nw - 1,
+                .window = nw,
+                .scale = 1.0 / 22.6274,
+                .out_dt = .bfloat16,
+                .nax = false,
             }, splits);
             for (try hostOf(&sc, try sc.astype(out_bf, .float32))) |v| try testing.expect(std.math.isFinite(v));
 
             const out_pk = try attnDecodeSplit(&sc, .{
-                .q = q, .ring = ring, .comp = pk.codes, .comp_scales = pk.scales, .comp_n = 16,
-                .pack_mode = .fp4_e4m3, .pack_group = 16, .topk = topk, .sink = sink,
-                .p0 = nw - 1, .window = nw, .scale = 1.0 / 22.6274, .out_dt = .bfloat16, .nax = false,
+                .q = q,
+                .ring = ring,
+                .comp = pk.codes,
+                .comp_scales = pk.scales,
+                .comp_n = 16,
+                .pack_mode = .fp4_e4m3,
+                .pack_group = 16,
+                .topk = topk,
+                .sink = sink,
+                .p0 = nw - 1,
+                .window = nw,
+                .scale = 1.0 / 22.6274,
+                .out_dt = .bfloat16,
+                .nax = false,
             }, splits);
             for (try hostOf(&sc, try sc.astype(out_pk, .float32))) |v| try testing.expect(std.math.isFinite(v));
         }
@@ -6147,8 +6166,16 @@ test "dsv41 attnDecode SIMD: non-finite sink (#1137), non-finite score, all-mask
         const ninf_sink = try sc.floats(&ninf_sink_h, &.{ 1, ci(H), 1 });
         for ([_]usize{ 1, 4 }) |splits| {
             const out_empty = try attnDecodeSplit(&sc, .{
-                .q = q, .ring = ring, .comp = comp, .topk = neg_tk, .sink = ninf_sink,
-                .p0 = 0, .window = 0, .scale = 1.0 / 22.6274, .out_dt = .float32, .nax = false,
+                .q = q,
+                .ring = ring,
+                .comp = comp,
+                .topk = neg_tk,
+                .sink = ninf_sink,
+                .p0 = 0,
+                .window = 0,
+                .scale = 1.0 / 22.6274,
+                .out_dt = .float32,
+                .nax = false,
             }, splits);
             for (try hostOf(&sc, out_empty)) |v| try testing.expectEqual(@as(f32, 0.0), v);
         }
@@ -6175,8 +6202,14 @@ test "dsv41 attnDecode SIMD: non-finite sink (#1137), non-finite score, all-mask
             const sink = try sc.floats(&sink_h, &.{ 1, ci(H), 1 });
             for ([_]usize{ 1, 2 }) |splits| {
                 const out = try attnDecodeSplit(&sc, .{
-                    .q = q, .ring = ring, .sink = sink,
-                    .p0 = nw - 1, .window = nw, .scale = 1.0, .out_dt = .float32, .nax = false,
+                    .q = q,
+                    .ring = ring,
+                    .sink = sink,
+                    .p0 = nw - 1,
+                    .window = nw,
+                    .scale = 1.0,
+                    .out_dt = .float32,
+                    .nax = false,
                 }, splits);
                 const got = try hostOf(&sc, out);
                 for (got) |v| try testing.expect(std.math.isFinite(v));
@@ -6192,14 +6225,26 @@ test "dsv41 attnDecode SIMD: non-finite sink (#1137), non-finite score, all-mask
         const sink = try trialValues(&sc, &.{ 1, ci(H), 1 }, .float32, 0xB422, 5.0);
         kernels.attn_decode_simd_override = false;
         const ref = try hostOf(&sc, try attnDecodeSplit(&sc, .{
-            .q = try sc.astype(q, .float32), .ring = try sc.astype(ring, .float32), .sink = sink,
-            .p0 = 63, .window = 64, .scale = 0.5, .out_dt = .float32, .nax = false,
+            .q = try sc.astype(q, .float32),
+            .ring = try sc.astype(ring, .float32),
+            .sink = sink,
+            .p0 = 63,
+            .window = 64,
+            .scale = 0.5,
+            .out_dt = .float32,
+            .nax = false,
         }, 1));
         kernels.attn_decode_simd_override = true;
         for ([_]usize{ 1, 4 }) |splits| {
             const got = try hostOf(&sc, try attnDecodeSplit(&sc, .{
-                .q = q, .ring = ring, .sink = sink,
-                .p0 = 63, .window = 64, .scale = 0.5, .out_dt = .float32, .nax = false,
+                .q = q,
+                .ring = ring,
+                .sink = sink,
+                .p0 = 63,
+                .window = 64,
+                .scale = 0.5,
+                .out_dt = .float32,
+                .nax = false,
             }, splits));
             var max_abs: f32 = 0.0;
             for (got, ref) |g, r| {
