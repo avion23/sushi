@@ -977,6 +977,12 @@ pub const Manager = struct {
         self.region.host_asked = live_host_bytes;
         self.region.host_replicas_used = live_reps;
     }
+
+    /// Remaining unallocated host-ring bytes in the active arena execution (`null` when no arena is active).
+    pub fn hostRoom(self: *const Manager) ?u64 {
+        const ar = self.active_arena orelse return null;
+        return ar.layout.h -| self.region.host_asked;
+    }
 };
 
 test "arena: wide band refuses reach past aligned scratchCap without overlap or underflow" {

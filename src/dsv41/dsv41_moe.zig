@@ -931,7 +931,10 @@ pub fn streamsExperts(experts: *const Experts) bool {
 /// `pipe_depth` are in flight.
 pub fn pipeSubmit(pc: PipeCtx, ev: []const A, x: A) !void {
     try w_mod.submitAll(ev);
-    if (pc.pipe.push(pc.pipe_depth, w_mod.handle(x))) |old| try w_mod.waitFree(old);
+    if (pc.pipe.push(pc.pipe_depth, w_mod.handle(x))) |old| {
+        const async_ok = mlx.engine.isOurs(old) and dim(old, 0) <= 128 and (mlx.engine.hostRoom() orelse std.math.maxInt(u64)) >= 64 * 1024;
+        if (async_ok) try w_mod.waitFreeAsync(old) else try w_mod.waitFree(old);
+    }
 }
 
 /// Waits for every pipelined layer and for the rest queued on the stream. A failed wait still empties the ring.
@@ -2903,4 +2906,67 @@ test "dsv41 BiasHostCache: ping-pong eff_bias runs zero-alloc under closed Coole
     const out_dry = try applyHostPenalty(&sc, ctx, 0, b_bos, false, hk, PenMock.penHost);
     try t.expectEqual(cache[0].eff[turn_before_dry].?.ctx, out_dry.ctx);
     try t.expectEqual(turn_before_dry, cache[0].eff_turn);
+}
+
+test "dsv41 moe: pipeSubmit uses waitFreeAsync for <= 128-row dec tails without draining later passes" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = was;
+
+    const s = mlx.engine.stream();
+    var prep = Scope.plain(t.allocator, s);
+    defer prep.deinit();
+    const row_data = [_]f32{ 1.0, 2.0, 3.0, 4.0 };
+    const x0 = prep.out(try prep.floats(&row_data, &.{ 1, 4 }));
+    defer _ = mlx.mlx_array_free(x0);
+    const x1 = prep.out(try prep.add(x0, try prep.f(1.0)));
+    defer _ = mlx.mlx_array_free(x1);
+    const x2 = prep.out(try prep.add(x1, try prep.f(1.0)));
+    defer _ = mlx.mlx_array_free(x2);
+    try mlx.check(mlx.mlx_array_eval(x0));
+    try mlx.check(mlx.mlx_array_eval(x1));
+    try mlx.check(mlx.mlx_array_eval(x2));
+
+    const na = try core.narrowArenaCreate(.{ .g = 64 << 10, .h = 128 << 10, .guard = 256 });
+    defer core.narrowArenaDestroy(na) catch {};
+    try core.beginNarrowOn(na);
+    var ended = false;
+    defer if (!ended) core.abortNarrow();
+
+    var pipe: w_mod.Inflight = .{};
+    defer while (pipe.pop()) |old| {
+        _ = mlx.mlx_array_free(old);
+    };
+    var fault: ?anyerror = null;
+    const pc: PipeCtx = .{ .s = s, .pipe = &pipe, .pipe_depth = 2, .drain_fault = &fault };
+    try pipeSubmit(pc, &.{x0}, x0);
+    try pipeSubmit(pc, &.{x1}, x1);
+
+    // Queue an unrelated op and a transient host ask before the 3rd pipeSubmit pops x0 (1 <= 128 rows).
+    // waitFreeAsync must skip evalPoint/syncState (so waits do not increase and hostRoom is not reset by evalPoint).
+    {
+        var sc_tmp = Scope.plain(t.allocator, s);
+        defer sc_tmp.deinit();
+        _ = try sc_tmp.f(3.5);
+    }
+    const room_before = mlx.engine.hostRoom().?;
+    try t.expect(room_before < (128 << 10));
+    const waits_before = mlx.engine.stats().waits;
+    var later = mlx.mlx_array_new();
+    defer if (later.ctx != null) {
+        _ = mlx.mlx_array_free(later);
+    };
+    try mlx.check(mlx.mlx_multiply(&later, x2, x2, s));
+    try pipeSubmit(pc, &.{x2}, x2);
+    try t.expectEqual(waits_before, mlx.engine.stats().waits);
+    try t.expectEqual(room_before, mlx.engine.hostRoom().?);
+
+    try mlx.check(mlx.mlx_array_eval(later));
+    _ = mlx.mlx_array_free(later);
+    later = .{ .ctx = null };
+    try core.endNarrow();
+    ended = true;
 }

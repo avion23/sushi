@@ -1134,7 +1134,7 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     const armed = m.arm(if (n == 1) .step else .prefill);
     defer armed.end();
     const is_state_only = m.ced_split != null and tailUnread(m.cfg.window, n, ctx.ahead_min_rows, ctx.holds_point) and st.verify == null;
-    if (dsv41_macro.canRun(m, n, vision, self.expert_stream)) {
+    if (dsv41_macro.canRunFor(self, m, n, vision)) {
         _ = dsv41_model.ownBegin(m);
         const mac = dsv41_macro.runWithAhead(m, host, vision, if (is_state_only) null else .last, self.expert_stream.?, ahead);
         dsv41_model.ownEnd(m, self.s);

@@ -1760,7 +1760,57 @@ test "dsv41 macro: GPU run() matches chunked wideState+wideAhead for both final 
     for (wref_final, wmac_final) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
     for (wref_next, wmac_next) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
 
-    // 5. Reject rem <= DECODE_ROWS_MAX directly in run() as well as staticEligible guards.
+    // 5. K=1 (N == sub_rows) macro parity (final + state-only) and K=4 multi-sub-batch parity (exercises Engram
+    //    multi-sub-batch wide band without host-ring replica wrap).
+    {
+        try dsv41_model.reserveNew(m, reach);
+        const ref_k1 = blk: {
+            const lg = try dsv41_plan.wideAhead(m, ids[0..sub_rows], .last, null, &.{});
+            defer _ = mlx.mlx_array_free(lg);
+            break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+        };
+        defer testing.allocator.free(ref_k1);
+        dsv41_model.resetState(m);
+
+        try dsv41_model.reserveNew(m, reach);
+        const mac_k1 = blk: {
+            const lg = try dsv41_macro.run(m, ids[0..sub_rows], null, .last, engine);
+            defer _ = mlx.mlx_array_free(lg);
+            break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+        };
+        defer testing.allocator.free(mac_k1);
+        for (ref_k1, mac_k1) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+        dsv41_model.resetState(m);
+
+        const n_k4: usize = 4 * sub_rows;
+        if (reach >= n_k4) {
+            const ids4 = try testing.allocator.alloc(u32, n_k4);
+            defer testing.allocator.free(ids4);
+            for (ids4, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % m.cfg.vocab);
+
+            try dsv41_model.reserveNew(m, reach);
+            for (0..3) |ci| try dsv41_plan.wideState(m, ids4[ci * sub_rows .. (ci + 1) * sub_rows], null, &.{});
+            const ref_k4 = blk: {
+                const lg = try dsv41_plan.wideAhead(m, ids4[3 * sub_rows ..], .last, null, &.{});
+                defer _ = mlx.mlx_array_free(lg);
+                break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+            };
+            defer testing.allocator.free(ref_k4);
+            dsv41_model.resetState(m);
+
+            try dsv41_model.reserveNew(m, reach);
+            const mac_k4 = blk: {
+                const lg = try dsv41_macro.run(m, ids4, null, .last, engine);
+                defer _ = mlx.mlx_array_free(lg);
+                break :blk try testing.allocator.dupe(f32, try evalSlice(lg));
+            };
+            defer testing.allocator.free(mac_k4);
+            for (ref_k4, mac_k4) |a, b| try testing.expectApproxEqAbs(a, b, 1e-2);
+            dsv41_model.resetState(m);
+        }
+    }
+
+    // 6. Reject rem <= DECODE_ROWS_MAX directly in run() as well as staticEligible guards.
     try testing.expectError(error.Dsv41NoCedSplit, dsv41_macro.run(m, warm_ids[0 .. 2 * sub_rows + 4], null, .last, engine));
     if (dsv41_macro.staticEligible(m, engine)) {
         {

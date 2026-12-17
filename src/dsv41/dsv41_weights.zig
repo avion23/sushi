@@ -1072,6 +1072,17 @@ pub fn waitFree(x: A) !void {
     try mlx.check(mlx.mlx_array_eval(x));
 }
 
+/// Like `waitFree`, but on Cooler waits only for the pass that wrote `x` (`waitWritten`) without
+/// calling `evalPoint` / `syncState`, keeping later pipelined layers in flight and `sched.kick_after` warm.
+pub fn waitFreeAsync(x: A) !void {
+    defer _ = mlx.mlx_array_free(x);
+    if (mlx.engine.isOurs(x)) {
+        try mlx.engine.waitWritten(x);
+    } else {
+        try mlx.check(mlx.mlx_array_eval(x));
+    }
+}
+
 /// Queues `x`'s graph on the GPU without waiting for it to finish.
 pub fn submit(x: A) !void {
     return submitWith(x, &.{});

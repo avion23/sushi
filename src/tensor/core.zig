@@ -1901,6 +1901,11 @@ pub fn evalPoint() Error!void {
     arena_mgr.resetHostRingAfterEval();
 }
 
+/// Remaining host-ring bytes in the active arena execution (`null` when no arena is active).
+pub fn hostRoom() ?u64 {
+    return arena_mgr.hostRoom();
+}
+
 /// A store over an MLX array that waits for a pass of ours is freed now, its passes waited on.
 pub fn settleMlxAliases() void {
     const s = &(state orelse return);

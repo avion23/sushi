@@ -1276,6 +1276,11 @@ pub fn waitWritten(a: A) !void {
     try core.waitWritten(t);
 }
 
+/// Remaining host-ring bytes in the active arena execution (`null` when no arena is active).
+pub fn hostRoom() ?u64 {
+    return if (enabled) core.hostRoom() else null;
+}
+
 /// Dispatches encoded and not yet handed over.
 pub fn openDispatches() u32 {
     return if (enabled) core.openDispatches() else 0;

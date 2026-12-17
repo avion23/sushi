@@ -1417,6 +1417,30 @@ pub const Table = struct {
         return (Packed{ .w = wa, .s = sa }).dequant(dt, s);
     }
 
+    /// Like `dequantAs`, but on Cooler stages `raw` into page-aligned mapped buffers (`core.wrapMapped`) outside
+    /// the active wide arena's host ring so multi-sub-batch macro bands never exhaust or wrap the 2-replica host ring.
+    pub fn dequantMappedAs(self: *const Table, raw: Raw, n: usize, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+        if (n == 0 or !mlx.engine.isStream(s) or mlx.engine.dryOn()) return self.dequantAs(raw, n, dt, s);
+        const rows: c_int = @intCast(n);
+        if (self.sdim == 0) {
+            var w_dst: []align(4) u8 = undefined;
+            const va = try stagingArray(.bfloat16, &[_]c_int{ rows, @intCast(self.head_dim) }, n * self.w_row, &w_dst);
+            @memcpy(w_dst, raw.w[0 .. n * self.w_row]);
+            if (dt == .bfloat16) return va;
+            defer _ = mlx.mlx_array_free(va);
+            var wide = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(wide);
+            try mlx.check(mlx.mlx_astype(&wide, va, dt, s));
+            return wide;
+        }
+        var dst: Raw = undefined;
+        const packed_rows = try self.allocPacked(n, &dst);
+        defer packed_rows.deinit();
+        @memcpy(dst.w, raw.w[0 .. n * self.w_row]);
+        @memcpy(dst.s, raw.s[0 .. n * self.sdim]);
+        return packed_rows.dequant(dt, s);
+    }
+
     /// The first `n` rows of `raw` dequantized: f32 `[n, head_dim]` (the caller frees).
     pub fn dequant(self: *const Table, raw: Raw, n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
         return self.dequantAs(raw, n, .float32, s);
@@ -2345,10 +2369,66 @@ test "engram: warm TP staging dequantizes to the same bytes as a table read" {
             const got = try input.dequant(&table, n, dt, stream);
             defer _ = mlx.mlx_array_free(got);
             try testing.expectEqualSlices(u8, try mlx.engine.hostResult(u8, want, null), try mlx.engine.hostResult(u8, got, null));
+            const mapped = try table.dequantMappedAs(reference, n, dt, stream);
+            defer _ = mlx.mlx_array_free(mapped);
+            try testing.expectEqualSlices(u8, try mlx.engine.hostResult(u8, want, null), try mlx.engine.hostResult(u8, mapped, null));
         }
     };
     try mlx.engine.sync();
     try testing.expectEqual(before, mlx.engine.stats().mapped_bytes);
+}
+
+test "engram: dequantMappedAs consumes zero active arena host-ring bytes across K=4 sub-batches and matches dequantAs bit-for-bit" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    var cache = try RowCache.init(testing.allocator, 16, 256, 8);
+    defer cache.deinit();
+    var table = Table{ .fd = -1, .rows = 16, .head_dim = 256, .w_off = 0, .s_off = 0, .sdim = 8, .w_row = 256, .cache = &cache };
+    const seed_ids = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    var weights: [8 * 256]u8 = undefined;
+    var scales: [8 * 8]u8 = undefined;
+    for (&weights, 0..) |*code, i| code.* = patternByte(0, i / 256, i % 256);
+    for (&scales, 0..) |*scale, i| scale.* = patternByte(1, i / 8, i % 8);
+    cache.insert(&seed_ids, &seed_ids, &weights, &scales);
+    // 64 rows * 264 B = 16,896 B > 16 KiB arena host ring: `dequantAs` would hit WideFull on sub-batch 0,
+    // whereas `dequantMappedAs` uses zero host-ring bytes across all K=4 sub-batches in one band.
+    var ids: [64]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((i * 3 + 1) % seed_ids.len);
+    const raw = try table.read(testing.allocator, &ids);
+    defer raw.deinit(testing.allocator);
+
+    const was_en = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = was_en;
+    const stream = mlx.engine.stream();
+    const host = mlx.engine.enter(stream);
+    defer host.end();
+    try mlx.engine.sync();
+    const before_mapped = mlx.engine.stats().mapped_bytes;
+
+    const want = try table.dequantAs(raw, ids.len, .bfloat16, stream);
+    defer _ = mlx.mlx_array_free(want);
+    const want_bytes = try testing.allocator.dupe(u8, try mlx.engine.hostResult(u8, want, null));
+    defer testing.allocator.free(want_bytes);
+
+    const na = try core.narrowArenaCreate(.{ .g = 512 << 10, .h = 16 << 10, .guard = 256 });
+    defer core.narrowArenaDestroy(na) catch {};
+    try core.beginNarrowOn(na);
+    var ended = false;
+    defer if (!ended) core.abortNarrow();
+
+    const room_before = mlx.engine.hostRoom().?;
+    try testing.expectEqual(@as(u64, 16 << 10), room_before);
+    for (0..4) |_| {
+        const got = try table.dequantMappedAs(raw, ids.len, .bfloat16, stream);
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqual(room_before, mlx.engine.hostRoom().?);
+        try testing.expectEqualSlices(u8, want_bytes, try mlx.engine.hostResult(u8, got, null));
+    }
+    try core.endNarrow();
+    ended = true;
+    try mlx.engine.sync();
+    try testing.expectEqual(before_mapped, mlx.engine.stats().mapped_bytes);
 }
 
 const layer1: Table.Names = .{ .weight = "layers.1.engram.embed.weight", .scale = "layers.1.engram.embed.scale" };

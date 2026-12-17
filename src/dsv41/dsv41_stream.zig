@@ -793,7 +793,10 @@ pub const StqStream = struct {
         if (self.mode_banks != null) return error.Dsv41AdaptiveRequiresResidentStq;
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
-        const wide = @as(usize, @intCast(mlx.getShape(x)[0])) > exl3.kernels.DECODE_ROWS_MAX;
+        const rows: usize = @intCast(mlx.getShape(x)[0]);
+        const wide = rows > exl3.kernels.DECODE_ROWS_MAX;
+        const on_engine = mlx.engine.isStream(sc.s);
+        const topk: usize = @intCast(mlx.getShape(idx)[1]);
         const tolerance = expert_plan.pick_tolerance;
         // The pick compares sqrt-softplus scores, the weights' own scale: log of the score is half log softplus.
         const scores: ?A = if (tolerance > 0 and !wide and logits.ctx != null)
@@ -802,10 +805,14 @@ pub const StqStream = struct {
             null;
         const idx32 = try sc.astype(idx, .int32);
         // The wait for the picks is the GPU's attention of this layer; the breakdown line reports it as idswait.
-        // Wide prefill chunks call `evalAll` (with `evalPoint`) so the wide host ring reclaims per-layer host asks;
-        // decode widths wait only for `idx32` (and optional `scores`) so `sharedExpert` stays in flight on the GPU.
+        // Wide prefill chunks > 128 rows call `evalAll` (with `evalPoint`) so the wide host ring reclaims per-layer
+        // host asks; decode widths and small coalesced wide chunks (`<= 128` rows on Cooler with host-ring room)
+        // wait only for `idx32` (and optional `scores`) via `waitWritten`, keeping later GPU work in flight and
+        // `sched.kick_after` warm.
         const read_t0 = w_mod.readStart();
-        const ids = if (wide) blk: {
+        const layer_host_need: u64 = @as(u64, rows) * topk * 4 + 32 * 1024;
+        const async_picks = !wide or (on_engine and rows <= 128 and (mlx.engine.hostRoom() orelse std.math.maxInt(u64)) >= layer_host_need);
+        const ids = if (!async_picks) blk: {
             try sc_mod.evalAll(if (scores) |sv| &.{ idx32, sv } else &.{idx32});
             break :blk try sc_mod.hostResultI32(idx32, @intCast(self.cfg.experts));
         } else blk: {
@@ -819,11 +826,9 @@ pub const StqStream = struct {
         if (!dry) self.engine.noteRoute(@intCast(layer), false, .{ .ids_wait_ns = clock.lap() });
         const host = try self.fillPicks(gpa, ids);
         if (scores) |sv| {
-            const svals = if (wide) try sc_mod.hostResultF32(sv) else try sc_mod.hostResultF32Async(sv);
+            const svals = if (!async_picks) try sc_mod.hostResultF32(sv) else try sc_mod.hostResultF32Async(sv);
             if (!dry) _ = try self.engine.swapGroupedMisses(@intCast(layer), host, svals, tolerance, @intCast(mlx.getShape(idx)[1]));
         }
-        const on_engine = mlx.engine.isStream(sc.s);
-        const topk: usize = @intCast(mlx.getShape(idx)[1]);
         const limit: c_int = @intFromFloat(self.cfg.swiglu_limit);
         const can_overlap = !wide and self.overlap and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer)) and blk: {
             const gl = self.engine.layers[layer].grouped orelse break :blk false;
@@ -916,7 +921,9 @@ pub const StqStream = struct {
             }
         }
         const staged = wide and self.overlap and (!on_engine or self.stage_on_engine);
-        const ranged = wide and self.overlap and on_engine and !self.stage_on_engine;
+        // Small wide chunks (`rows <= 128`, e.g. CED `dec` tail) have tiny GPU GEMM latency (~3-4 ms vs ~50 ms SSD),
+        // so coalesce all rate groups into one sorted `(fd, offset)` `prepareHostWide` batch + `stqRoutedEarly`.
+        const ranged = wide and self.overlap and on_engine and !self.stage_on_engine and rows > 128;
         if (!dry) self.mlx_order_routes += @intFromBool(staged);
         var prepared = if (dry) blk: {
             const use_ws = if (wide) (!self.engine.plan.resident) else (self.engine.routeMayOverflow(@intCast(layer), host.len) and plan_api.choose(@src(), bool, false));
@@ -939,9 +946,10 @@ pub const StqStream = struct {
         const wait_before = self.engine.layers[@intCast(layer)].stats.fill_wait_ns;
         var early: exl3.rate_groups.EarlyPlanes = .{};
         defer early.deinit();
+        const dry_split_probe = dry and (ranged or (wide and !staged));
         const dry_gl = if (dry) (self.engine.layers[layer].grouped orelse return error.Dsv41StqLayerNotGrouped) else null;
         const DryBankKind = enum { cache, @"union", split };
-        const dry_bank_kind: DryBankKind = if (dry and ranged) blk: {
+        const dry_bank_kind: DryBankKind = if (dry_split_probe) blk: {
             if (!self.engine.plan.resident and dry_gl.?.union_ragged.count == dry_gl.?.cache_ragged.count) {
                 break :blk plan_api.choose(@src(), DryBankKind, .cache);
             }
@@ -1005,15 +1013,17 @@ pub const StqStream = struct {
             .stall_ns = self.stall_ns,
             .held = &self.held_at_read,
             .s = sc.s,
-            .dry_cache = if (dry and ranged) &dry_gl.?.cache_ragged else null,
-            .dry_union = if (dry and ranged) &dry_gl.?.union_ragged else null,
+            .dry_cache = if (dry_split_probe) &dry_gl.?.cache_ragged else null,
+            .dry_union = if (dry_split_probe) &dry_gl.?.union_ragged else null,
             .dry_kind = dry_bank_kind,
         };
         defer reads.deinit();
         const out = if (ranged)
             try moe_mod.stqRoutedStaged(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), x, local, wts, shared, .{ .ctx = &reads, .scales = Reads.scales, .group = Reads.group })
-        else
-            try moe_mod.stqRoutedEarly(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), prepared.ragged orelse return error.Dsv41StqLayerNotGrouped, x, local, wts, shared, if (staged) &early else null, null);
+        else blk: {
+            const rb = if (dry_split_probe) try Reads.scales(&reads) else (prepared.ragged orelse return error.Dsv41StqLayerNotGrouped);
+            break :blk try moe_mod.stqRoutedEarly(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared, if (staged) &early else null, null);
+        };
         if (ranged and !dry) try self.engine.stageEnd(&prepared);
         if (staged and !dry) {
             const Start = struct {

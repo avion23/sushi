@@ -311,6 +311,7 @@ pub fn PrepareFor(comptime Deps: type) type {
 
         /// `prepareHost` for a route only the per-group prefill GEMMs read (`rate_groups.moePrefill`): a rate-grouped layer
         /// whose group overflows its pool then reads its cached experts in place instead of copying them into the union.
+        /// Coalesces scales and all rate groups into one sorted `(fd, offset)` `FillPool` batch per layer.
         pub fn prepareHostWide(self: *Engine, layer_index: u16, occurrences: []const u16) !Prepared {
             self.defer_split_bank = true;
             var prepared = blk: {
@@ -318,8 +319,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 break :blk try prepareWide(self, layer_index, occurrences);
             };
             errdefer prepared.deinit();
-            var unused: u8 = 0;
-            try fillStaged(self, &prepared, &unused, noReady);
+            try fillCoalesced(self, &prepared);
             if (prepared.staged != null and prepared.ragged == null) _ = try self.stageBankOn(&prepared, self.s);
             return prepared;
         }
@@ -1024,6 +1024,36 @@ pub fn PrepareFor(comptime Deps: type) type {
             const prepared = try prepareWide(self, layer_index, occurrences);
             if (prepared.staged != null) self.staged_routes += 1;
             return prepared;
+        }
+
+        /// Reads a staged route's scales and all rate-group trellises in one sorted `(fd, offset)` `FillPool` batch,
+        /// avoiding per-group barriers when GPU GEMM time is too small to hide multiple SSD stages (e.g. `rows <= 128`).
+        fn fillCoalesced(self: *Engine, p: *Prepared) !void {
+            const st = p.staged orelse return;
+            if (st.ended) return error.StagedFillEnded;
+            var total_spans: usize = 0;
+            for (st.spans[0..st.stages()]) |list| total_spans += list.items.len;
+            if (total_spans > 0) {
+                const spans = try self.allocator.alloc(io_mod.FillSpan, total_spans);
+                defer self.allocator.free(spans);
+                var at: usize = 0;
+                for (st.spans[0..st.stages()]) |list| {
+                    @memcpy(spans[at..][0..list.items.len], list.items);
+                    at += list.items.len;
+                }
+                try runFill(self, st.layer, spans, .{
+                    .misses = st.misses,
+                    .overlap_mode = if (p.workspace) "union_overflow" else "fallback",
+                });
+            }
+            try Deps.keepRead(self, st.layer, st.scale_reads.items);
+            st.scale_reads.clearRetainingCapacity();
+            for (0..st.stages()) |stage| {
+                st.done_mask |= stageBit(stage);
+                st.unmark(stage);
+            }
+            st.done = @popCount(st.done_mask);
+            try stageEnd(self, p);
         }
 
         /// Reads a staged route: the scales of every miss, then each rate group's trellis in turn. `ready(ctx, g)` runs

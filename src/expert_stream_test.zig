@@ -4039,3 +4039,32 @@ test "expert stream prefetch: two-phase staged prefetch supports non-contiguous 
     q.spans[idx] = orig;
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
+
+test "expert_stream: prepareHostWide coalesces all rate groups into one fill and matches prepareHostStaged bit-exact" {
+    const t = std.testing;
+    var fx_wide: OneSlotPools = undefined;
+    try fx_wide.open(t.allocator);
+    defer fx_wide.close();
+    var fx_staged: OneSlotPools = undefined;
+    try fx_staged.open(t.allocator);
+    defer fx_staged.close();
+
+    const layer: u16 = 1;
+    const occ = [_]u16{ 0, 1, 2, 3 }; // Spans both rate groups and overflows 1-slot caches into grouped_union.
+
+    var prep_wide = try fx_wide.eng.prepareHostWide(layer, &occ);
+    defer prep_wide.deinit();
+
+    var prep_staged = try fx_staged.eng.prepareHostStaged(layer, &occ);
+    defer prep_staged.deinit();
+    var unused: u8 = 0;
+    try fx_staged.eng.fillStaged(&prep_staged, &unused, Engine.noReady);
+
+    try t.expectEqualSlices(u16, prep_staged.remapped, prep_wide.remapped);
+    try t.expectEqual(prep_staged.workspace, prep_wide.workspace);
+    try t.expectEqual(fx_staged.eng.layers[layer].stats.fill_bytes, fx_wide.eng.layers[layer].stats.fill_bytes);
+    try t.expect(fx_wide.eng.layers[layer].stats.fill_bytes > 0);
+    try t.expectEqual(fx_staged.eng.fill_experts_total, fx_wide.eng.fill_experts_total);
+    try expectReadySlotsHoldTheirExperts(&fx_wide.eng, fx_wide.source_file);
+    try expectReadySlotsHoldTheirExperts(&fx_staged.eng, fx_staged.source_file);
+}
