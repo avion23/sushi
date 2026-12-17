@@ -13,6 +13,7 @@ const bills_machine = @import("../billing/machine.zig");
 const bills_policy = @import("../billing/policy.zig");
 const transient_peak = @import("../transient_peak.zig");
 const expert_stream = @import("../expert_stream.zig");
+const expert_prepare = @import("../expert_stream/prepare.zig");
 const exl3 = @import("sushi_exl3");
 const GemmScope = exl3.linear.GemmScope;
 
@@ -132,6 +133,13 @@ pub fn macroScratchBytes(spec: ScratchSpec, k_subs: usize) u64 {
     const mask_rows = @as(u64, k_subs) * spec.sub_max + spec.window;
     const mask_bytes = mask_rows + if (spec.bos_guard) mask_rows else 0;
     return @as(u64, k_subs) * per_sub + sub_x + sub_cpre + moe_y + engram_pf_bytes + tail_bytes + mask_bytes;
+}
+
+/// Max sub-batches that safely share one wide arena band without exceeding half the wide host ring.
+pub fn macroBandBatchCap(wide_host_bytes: u64, per_sub_host: u64, max_k: usize) usize {
+    if (max_k <= 1 or per_sub_host == 0 or wide_host_bytes == 0) return 1;
+    const half = wide_host_bytes / 2;
+    return std.math.clamp(@as(usize, @intCast(@min(half / per_sub_host, @as(u64, max_k)))), 1, max_k);
 }
 
 /// Minimum free headroom cushion kept above macro prefill external ring buffers.
@@ -546,9 +554,10 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
 
     const host_id_scratch = try gpa.alloc(i32, sub_max);
     defer gpa.free(host_id_scratch);
-    const slot_scratch = try gpa.alloc(i32, @max(sub_max, moe_batch_max) * top_k);
-    defer gpa.free(slot_scratch);
-    const all_experts = try gpa.alloc(u16, engine.geometry.kept());
+    const kept_experts = engine.geometry.kept();
+    const slot_map_scratch = try gpa.alloc(i32, kept_experts);
+    defer gpa.free(slot_map_scratch);
+    const all_experts = try gpa.alloc(u16, kept_experts);
     defer gpa.free(all_experts);
     for (all_experts, 0..) |*d, i| d.* = @intCast(i);
 
@@ -565,45 +574,77 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
         next_split_started = true;
     }
 
-    // Step 1: Initial embeddings -> `subs[k].x_buf`, `subs[k].cpre_buf`.
-    for (subs) |*sb| {
-        var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
-        defer wide_guard.deinit();
-        {
-            const gscope = try GemmScope.begin();
-            defer gscope.end();
-            var sc = m.scope();
-            defer sc.deinit();
-            for (ids[sb.off .. sb.off + sb.len], host_id_scratch[0..sb.len]) |t, *dst| dst.* = @intCast(t);
-            const id_arr = try sc.ints(host_id_scratch[0..sb.len], &.{ci(sb.len)});
-            var emb = try m.embed.rows(&sc, id_arr, m.act);
-            var img: A = none;
-            defer if (img.ctx != null) {
-                _ = mlx.mlx_array_free(img);
+    const wide_h = p.layout().h;
+    // Step 1: Initial embeddings -> `subs[k].x_buf`, `subs[k].cpre_buf` (batched within wide host-ring cap).
+    {
+        const embed_per_sub_h = std.mem.alignForward(u64, @as(u64, sub_max) * 4, 256) + 4096;
+        const embed_batch = macroBandBatchCap(wide_h, embed_per_sub_h, K);
+        var ek0: usize = 0;
+        while (ek0 < K) {
+            const ek1 = @min(K, ek0 + embed_batch);
+            var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
+            defer wide_guard.deinit();
+            {
+                const gscope = try GemmScope.begin();
+                defer gscope.end();
+                for (subs[ek0..ek1]) |*sb| {
+                    var sc = m.scope();
+                    defer sc.deinit();
+                    for (ids[sb.off .. sb.off + sb.len], host_id_scratch[0..sb.len]) |t, *dst| dst.* = @intCast(t);
+                    const id_arr = try sc.ints(host_id_scratch[0..sb.len], &.{ci(sb.len)});
+                    var emb = try m.embed.rows(&sc, id_arr, m.act);
+                    var img: A = none;
+                    defer if (img.ctx != null) {
+                        _ = mlx.mlx_array_free(img);
+                    };
+                    if (sb.vision) |vr| img = try dsv41_model.spliceImage(&sc, m, ids[sb.off..][0..sb.len], id_arr, vr, &emb);
+                    const x0, const cpre0 = try dsv41_model.startStreams(&sc, m, emb, sb.len, null);
+                    defer _ = mlx.mlx_array_free(x0);
+                    defer _ = mlx.mlx_array_free(cpre0);
+                    const vx = try store_mod.storeFixed(&sb.x_buf, x0, cap_x, sc.s);
+                    defer _ = mlx.mlx_array_free(vx);
+                    const vc = try store_mod.storeFixed(&sb.cpre_buf, cpre0, cap_cpre, sc.s);
+                    defer _ = mlx.mlx_array_free(vc);
+                    const vi: A = if (img.ctx != null) try store_mod.storeFixed(&sb.img_buf, img, ci(sb.len), sc.s) else none;
+                    defer if (vi.ctx != null) {
+                        _ = mlx.mlx_array_free(vi);
+                    };
+                    try mlx.engine.submit();
+                }
+            }
+            wide_guard.finish() catch |e| {
+                log.err("[dsv41-macro] wide_guard.finish failed step=embed off={d}: {s}\n", .{ subs[ek0].off, @errorName(e) });
+                return e;
             };
-            if (sb.vision) |vr| img = try dsv41_model.spliceImage(&sc, m, ids[sb.off..][0..sb.len], id_arr, vr, &emb);
-            const x0, const cpre0 = try dsv41_model.startStreams(&sc, m, emb, sb.len, null);
-            defer _ = mlx.mlx_array_free(x0);
-            defer _ = mlx.mlx_array_free(cpre0);
-            const vx = try store_mod.storeFixed(&sb.x_buf, x0, cap_x, sc.s);
-            defer _ = mlx.mlx_array_free(vx);
-            const vc = try store_mod.storeFixed(&sb.cpre_buf, cpre0, cap_cpre, sc.s);
-            defer _ = mlx.mlx_array_free(vc);
-            const vi: A = if (img.ctx != null) try store_mod.storeFixed(&sb.img_buf, img, ci(sb.len), sc.s) else none;
-            defer if (vi.ctx != null) {
-                _ = mlx.mlx_array_free(vi);
-            };
-            try sc_mod.evalAll(if (vi.ctx != null) &.{ vx, vc, vi } else &.{ vx, vc });
+            ek0 = ek1;
         }
-        wide_guard.finish() catch |e| {
-            log.err("[dsv41-macro] wide_guard.finish failed step=embed off={d}: {s}\n", .{ sb.off, @errorName(e) });
-            return e;
-        };
     }
+
+    // Whether the trailing `c.window`-row CED decoder tail is dense enough (`window * top_k >= 4 * kept`)
+    // to benefit from cross-layer full-layer `startPrefillSplit` across `split..c.layers` (checked after
+    // Step 1's `beginWideBand` so tail-aliased layers already carry their live `borrowed` flag).
+    // On sparse tails (e.g. `t = 128` on 384-expert Flash), blind 384-expert reads transfer ~1.8-2.2x more
+    // SSD bytes than routed misses, so `dec` runs selective staged fills via `runLayers` instead.
+    const dec_prefetch_dense = blk: {
+        if (want_opt == null or c.window <= exl3.kernels.DECODE_ROWS_MAX) break :blk false;
+        if (!expert_prepare.shouldPrefillAllExperts(c.window, top_k, kept_experts)) break :blk false;
+        for (split..c.layers) |li| {
+            if (li >= engine.layers.len) break :blk false;
+            const ly_st = &engine.layers[li];
+            if (!ly_st.active or ly_st.grouped == null) break :blk false;
+            if (m.layers[li].top_k != top_k) break :blk false;
+            // Tail-aliased borrowed layers use `prepareBorrowedStaged` into `grouped_union` ONLY (never touching
+            // `layer.slabs` in the wide arena tail); non-aliased `borrowLayer`-dropped layers lack live caches.
+            if (ly_st.borrowed and (!ly_st.aliased or ly_st.grouped.?.caches_made != ly_st.grouped.?.groups.count)) break :blk false;
+        }
+        break :blk true;
+    };
 
     // Step 2: Layer-major encoder loop `0..split`.
     const mctx = m.moeCtx();
     const actx = m.attnCtx();
+    const attn_per_sub_h: u64 = @as(u64, sub_max) * 16 + 32768;
+    const attn_batch_plain = macroBandBatchCap(wide_h, attn_per_sub_h, K);
     for (0..split) |li| {
         const ly = &m.layers[li];
         const resident_rr = engine.residentRoute(@intCast(li));
@@ -620,121 +661,124 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
         errdefer if (split_active) engine.cancelPrefillSplit();
 
         // Sub-Phase A: Attention + hc_ffn + router for `k = 0..K-1` (hides SSD read behind K x Attention).
+        // Submits asynchronously without per-sub-batch `evalAll` drains so GPU streams continuously while
+        // `PrefillTask` reads layer `li`'s experts from SSD.
         const t_attn = std.Io.Timestamp.now(io, .boot);
-        for (subs, 0..) |*sb, k| {
+        const attn_batch = if (c.engram.layerAt(li) != null) @as(usize, 1) else attn_batch_plain;
+        var ak0: usize = 0;
+        while (ak0 < K) {
+            const ak1 = @min(K, ak0 + attn_batch);
             var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
             defer wide_guard.deinit();
             {
                 const gscope = try GemmScope.begin();
                 defer gscope.end();
-                var sc = m.scope();
-                defer sc.deinit();
-                defer sb.clearSharedHandles();
-                const is_idx_src = c.isIndexSource(li);
-                if (!is_idx_src and c.index_topk > 0) {
-                    for (0..sb.sh.topk.len) |si| {
-                        if (sb.topk_cols[si] > 0) {
-                            sb.sh.topk[si] = try store_mod.viewFixed(sb.topk_bufs[si].?, &.{ ci(sb.topk_rows[si]), ci(sb.topk_cols[si]) }, sc.s);
+                for (subs[ak0..ak1], ak0..) |*sb, k| {
+                    var sc = m.scope();
+                    defer sc.deinit();
+                    defer sb.clearSharedHandles();
+                    const is_idx_src = c.isIndexSource(li);
+                    if (!is_idx_src and c.index_topk > 0) {
+                        for (0..sb.sh.topk.len) |si| {
+                            if (sb.topk_cols[si] > 0) {
+                                sb.sh.topk[si] = try store_mod.viewFixed(sb.topk_bufs[si].?, &.{ ci(sb.topk_rows[si]), ci(sb.topk_cols[si]) }, sc.s);
+                            }
                         }
                     }
-                }
-                var x_in = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
-                const cpre_in = try sc.keep(try store_mod.viewFixed(sb.cpre_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
-                const img_in: A = if (sb.img_buf) |b| try sc.keep(try store_mod.viewFixed(b, &.{ci(sb.len)}, sc.s)) else none;
-                if (c.engram.layerAt(li)) |ei| {
-                    const hs = &m.hash.?;
-                    const nc = hs.cols();
-                    const e = &m.engrams[ei];
-                    const raw_eng = if (engram_pf) |pf| blk: {
-                        const raw = try pf.take(p0, ei, k);
-                        defer raw.deinit(gpa);
-                        break :blk try e.table.dequantAs(raw, sb.len * nc, m.act, sc.s);
-                    } else blk: {
-                        const mine = try gpa.alloc(u32, sb.len * nc);
-                        defer gpa.free(mine);
-                        for (0..sb.len) |ti| @memcpy(mine[ti * nc ..][0..nc], all_engram_rows[((sb.off + ti) * hs.n_layers + ei) * nc ..][0..nc]);
-                        break :blk try e.table.gatherAs(gpa, mine, m.act, sc.s);
+                    var x_in = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
+                    const cpre_in = try sc.keep(try store_mod.viewFixed(sb.cpre_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
+                    const img_in: A = if (sb.img_buf) |b| try sc.keep(try store_mod.viewFixed(b, &.{ci(sb.len)}, sc.s)) else none;
+                    if (c.engram.layerAt(li)) |ei| {
+                        const hs = &m.hash.?;
+                        const nc = hs.cols();
+                        const e = &m.engrams[ei];
+                        const raw_eng = if (engram_pf) |pf| blk: {
+                            const raw = try pf.take(p0, ei, k);
+                            defer raw.deinit(gpa);
+                            break :blk try e.table.dequantAs(raw, sb.len * nc, m.act, sc.s);
+                        } else blk: {
+                            const mine = try gpa.alloc(u32, sb.len * nc);
+                            defer gpa.free(mine);
+                            for (0..sb.len) |ti| @memcpy(mine[ti * nc ..][0..nc], all_engram_rows[((sb.off + ti) * hs.n_layers + ei) * nc ..][0..nc]);
+                            break :blk try e.table.gatherAs(gpa, mine, m.act, sc.s);
+                        };
+                        const table_rows = try sc.keep(raw_eng);
+                        x_in = try moe_mod.engramWrite(&sc, mctx, e, x_in, table_rows, img_in);
+                        if (ei + 1 == m.engrams.len and k + 1 == K and ahead.len > 0) {
+                            startAheadMacroEngram(m, st, ahead, sub_max) catch {};
+                        }
+                    }
+                    var pa = try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_in, null, cpre_in, &ly.hc_attn, ly.attn_norm);
+                    const x_attn = pa.x1;
+                    var expanded = false;
+                    const a = blk: {
+                        var asc = sc.child();
+                        defer asc.deinit();
+                        var rode: ?qat_mod.Split = null;
+                        const ride: ?mla.RideSplit = if (pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
+                        const o = try mla.attention(&asc, actx, st, li, pa.h, p0 + sb.off, &sb.sh, w_mod.SPAN, ride);
+                        if (rode) |rd| pa.mix.sp = .{ .pre = try sc.keep(asc.out(rd.pre)), .post = try sc.keep(asc.out(rd.post)), .comb = try sc.keep(asc.out(rd.comb)) };
+                        break :blk try sc.keep(asc.out(o));
                     };
-                    const table_rows = try sc.keep(raw_eng);
-                    x_in = try moe_mod.engramWrite(&sc, mctx, e, x_in, table_rows, img_in);
-                    if (ei + 1 == m.engrams.len and k + 1 == K and ahead.len > 0) {
-                        startAheadMacroEngram(m, st, ahead, sub_max) catch {};
+                    const pf_ffn = if (expanded)
+                        try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm)
+                    else
+                        try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_attn, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
+                    var mix = pf_ffn.mix;
+                    const r = try moe_mod.router(&sc, mctx, li, pf_ffn.h, img_in, sb.sh.bos, &mix, false);
+                    const sf = try mix.splitOnce(&sc, c);
+                    const idx32 = try sc.astype(r.idx, .int32);
+                    const wts32 = try sc.astype(r.wts, .float32);
+
+                    const vx = try store_mod.storeFixed(&tmp_x, pf_ffn.x1, cap_x, sc.s);
+                    defer _ = mlx.mlx_array_free(vx);
+                    const vc = try store_mod.storeFixed(&tmp_cpre, sf.pre, cap_cpre, sc.s);
+                    defer _ = mlx.mlx_array_free(vc);
+                    const vh = try store_mod.storeFixed(&sb.h_buf, pf_ffn.h, @intCast(sb.len * D), sc.s);
+                    defer _ = mlx.mlx_array_free(vh);
+                    const vpost = try store_mod.storeFixed(&sb.post_buf, sf.post, @intCast(sb.len * hc), sc.s);
+                    defer _ = mlx.mlx_array_free(vpost);
+                    const vcomb = try store_mod.storeFixed(&sb.comb_buf, sf.comb, @intCast(sb.len * hc * hc), sc.s);
+                    defer _ = mlx.mlx_array_free(vcomb);
+                    const vidx = try store_mod.storeFixed(&sb.idx_buf, idx32, @intCast(sb.len * top_k), sc.s);
+                    defer _ = mlx.mlx_array_free(vidx);
+                    const vwts = try store_mod.storeFixed(&sb.wts_buf, wts32, @intCast(sb.len * top_k), sc.s);
+                    defer _ = mlx.mlx_array_free(vwts);
+
+                    var parked_topk = try gpa.alloc(A, if (is_idx_src and c.index_topk > 0) sb.sh.topk.len else 0);
+                    @memset(parked_topk, none);
+                    defer {
+                        for (parked_topk) |*v| w_mod.freeHandle(v);
+                        if (parked_topk.len > 0) gpa.free(parked_topk);
                     }
-                }
-                var pa = try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_in, null, cpre_in, &ly.hc_attn, ly.attn_norm);
-                const x_attn = pa.x1;
-                var expanded = false;
-                const a = blk: {
-                    var asc = sc.child();
-                    defer asc.deinit();
-                    var rode: ?qat_mod.Split = null;
-                    const ride: ?mla.RideSplit = if (pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
-                    const o = try mla.attention(&asc, actx, st, li, pa.h, p0 + sb.off, &sb.sh, w_mod.SPAN, ride);
-                    if (rode) |rd| pa.mix.sp = .{ .pre = try sc.keep(asc.out(rd.pre)), .post = try sc.keep(asc.out(rd.post)), .comb = try sc.keep(asc.out(rd.comb)) };
-                    break :blk try sc.keep(asc.out(o));
-                };
-                const pf_ffn = if (expanded)
-                    try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm)
-                else
-                    try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_attn, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
-                var mix = pf_ffn.mix;
-                const r = try moe_mod.router(&sc, mctx, li, pf_ffn.h, img_in, sb.sh.bos, &mix, false);
-                const sf = try mix.splitOnce(&sc, c);
-                const idx32 = try sc.astype(r.idx, .int32);
-                const wts32 = try sc.astype(r.wts, .float32);
-
-                const vx = try store_mod.storeFixed(&tmp_x, pf_ffn.x1, cap_x, sc.s);
-                defer _ = mlx.mlx_array_free(vx);
-                const vc = try store_mod.storeFixed(&tmp_cpre, sf.pre, cap_cpre, sc.s);
-                defer _ = mlx.mlx_array_free(vc);
-                const vh = try store_mod.storeFixed(&sb.h_buf, pf_ffn.h, @intCast(sb.len * D), sc.s);
-                defer _ = mlx.mlx_array_free(vh);
-                const vpost = try store_mod.storeFixed(&sb.post_buf, sf.post, @intCast(sb.len * hc), sc.s);
-                defer _ = mlx.mlx_array_free(vpost);
-                const vcomb = try store_mod.storeFixed(&sb.comb_buf, sf.comb, @intCast(sb.len * hc * hc), sc.s);
-                defer _ = mlx.mlx_array_free(vcomb);
-                const vidx = try store_mod.storeFixed(&sb.idx_buf, idx32, @intCast(sb.len * top_k), sc.s);
-                defer _ = mlx.mlx_array_free(vidx);
-                const vwts = try store_mod.storeFixed(&sb.wts_buf, wts32, @intCast(sb.len * top_k), sc.s);
-                defer _ = mlx.mlx_array_free(vwts);
-
-                var ev: std.ArrayList(A) = .empty;
-                defer ev.deinit(gpa);
-                try ev.appendSlice(gpa, &.{ vx, vc, vh, vpost, vcomb, vidx, vwts });
-                var parked_topk = try gpa.alloc(A, if (is_idx_src and c.index_topk > 0) sb.sh.topk.len else 0);
-                @memset(parked_topk, none);
-                defer {
-                    for (parked_topk) |*v| w_mod.freeHandle(v);
-                    if (parked_topk.len > 0) gpa.free(parked_topk);
-                }
-                if (is_idx_src and c.index_topk > 0) {
-                    for (0..sb.sh.topk.len) |si| {
-                        if (sb.sh.topk[si].ctx != null) {
-                            const tsh = mlx.getShape(sb.sh.topk[si]);
-                            if (tsh.len != 2 or tsh[0] <= 0 or tsh[1] <= 0) return error.Dsv41CheckpointMismatch;
-                            const src_tk = if (mlx.mlx_array_dtype(sb.sh.topk[si]) == .int32)
-                                sb.sh.topk[si]
-                            else
-                                try sc.astype(sb.sh.topk[si], .int32);
-                            parked_topk[si] = try store_mod.storeFixed(&sb.topk_bufs[si], src_tk, sb.topk_caps[si], sc.s);
-                            try ev.append(gpa, parked_topk[si]);
-                            sb.topk_rows[si] = @intCast(tsh[0]);
-                            sb.topk_cols[si] = @intCast(tsh[1]);
-                        } else {
-                            sb.topk_rows[si] = 0;
-                            sb.topk_cols[si] = 0;
+                    if (is_idx_src and c.index_topk > 0) {
+                        for (0..sb.sh.topk.len) |si| {
+                            if (sb.sh.topk[si].ctx != null) {
+                                const tsh = mlx.getShape(sb.sh.topk[si]);
+                                if (tsh.len != 2 or tsh[0] <= 0 or tsh[1] <= 0) return error.Dsv41CheckpointMismatch;
+                                const src_tk = if (mlx.mlx_array_dtype(sb.sh.topk[si]) == .int32)
+                                    sb.sh.topk[si]
+                                else
+                                    try sc.astype(sb.sh.topk[si], .int32);
+                                parked_topk[si] = try store_mod.storeFixed(&sb.topk_bufs[si], src_tk, sb.topk_caps[si], sc.s);
+                                sb.topk_rows[si] = @intCast(tsh[0]);
+                                sb.topk_cols[si] = @intCast(tsh[1]);
+                            } else {
+                                sb.topk_rows[si] = 0;
+                                sb.topk_cols[si] = 0;
+                            }
                         }
                     }
+                    try mlx.engine.submit();
+                    std.mem.swap(?A, &sb.x_buf, &tmp_x);
+                    std.mem.swap(?A, &sb.cpre_buf, &tmp_cpre);
                 }
-                try w_mod.appendStateArrays(gpa, &ev, &st.layers[li]);
-                try sc_mod.evalAll(ev.items);
             }
             wide_guard.finish() catch |e| {
-                log.err("[dsv41-macro] wide_guard.finish failed step=attn li={d} k={d}: {s}\n", .{ li, k, @errorName(e) });
+                log.err("[dsv41-macro] wide_guard.finish failed step=attn li={d} k0={d}: {s}\n", .{ li, ak0, @errorName(e) });
                 return e;
             };
-            std.mem.swap(?A, &sb.x_buf, &tmp_x);
-            std.mem.swap(?A, &sb.cpre_buf, &tmp_cpre);
+            ak0 = ak1;
         }
         attn_ns += @intCast(@max(@as(i96, 0), t_attn.untilNow(io, .boot).nanoseconds));
 
@@ -750,10 +794,22 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
             break :blk prepared_opt.?.ragged orelse return error.Dsv41StqLayerNotGrouped;
         };
         const expert_to_slot: ?[]const u16 = if (prepared_opt) |*pr| pr.remapped else null;
+        if (expert_to_slot) |map| {
+            for (map, slot_map_scratch) |slot, *dst| dst.* = slot;
+        }
         ssd_wait_ns += @intCast(@max(@as(i96, 0), t_ssd.untilNow(io, .boot).nanoseconds));
 
+        // Next layer to speculatively prefetch once layer `li`'s final MoE batch releases `grouped_union`:
+        // encoder `li + 1 < split`, OR CED decoder layer `split` when dense (`dec_prefetch_dense`).
+        const next_prefetch_li: ?u16 = if (li + 1 < split)
+            (if (engine.residentRoute(@intCast(li + 1)) == null) @as(u16, @intCast(li + 1)) else null)
+        else if (dec_prefetch_dense and engine.residentRoute(@intCast(split)) == null)
+            @as(u16, @intCast(split))
+        else
+            null;
+
         // Sub-Phase C: Routed MoE + hcExpand across `k = 0..K-1` against the pinned bank (no extra SSD I/O).
-        // When `moe_batch_max > sub_max`, merges consecutive sub-batches into one `stqRoutedEarly` call.
+        // Uses GPU `sc.take` over the tiny `[kept]i32` slot map (eliminating CPU `hostResultI32` stalls).
         const t_moe = std.Io.Timestamp.now(io, .boot);
         var k0: usize = 0;
         while (k0 < K) {
@@ -766,14 +822,6 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
             }
             if (k1 - k0 == 1) {
                 const sb = &subs[k0];
-                const n_picks = sb.len * top_k;
-                if (expert_to_slot) |map| {
-                    const raw_ids = try sc_mod.hostResultI32(sb.idx_buf.?, @intCast(c.experts));
-                    for (raw_ids[0..n_picks], slot_scratch[0..n_picks]) |eid, *dst| {
-                        if (eid < 0 or eid >= c.experts) return error.ExpertOutOfRange;
-                        dst.* = map[@intCast(eid)];
-                    }
-                }
                 var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
                 defer wide_guard.deinit();
                 {
@@ -786,37 +834,42 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                     const x1 = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
                     const post = try sc.keep(try store_mod.viewFixed(sb.post_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
                     const comb = try sc.keep(try store_mod.viewFixed(sb.comb_buf.?, &.{ ci(sb.len), ci(hc), ci(hc) }, sc.s));
-                    const local = if (expert_to_slot != null)
-                        try sc.ints(slot_scratch[0..n_picks], &.{ ci(sb.len), ci(top_k) })
+                    const slot_map_gpu = if (expert_to_slot != null)
+                        try sc.ints(slot_map_scratch, &.{ci(slot_map_scratch.len)})
                     else
-                        try sc.take(resident_rr.?.map, try sc.keep(try store_mod.viewFixed(sb.idx_buf.?, &.{ ci(sb.len), ci(top_k) }, sc.s)), 0);
+                        resident_rr.?.map;
+                    const idx_view = try sc.keep(try store_mod.viewFixed(sb.idx_buf.?, &.{ ci(sb.len), ci(top_k) }, sc.s));
+                    const local = try sc.take(slot_map_gpu, idx_view, 0);
                     const y_raw = try moe_mod.stqRoutedEarly(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, h2, local, wts, .{ .layer = m.sharedLayer(li, null) }, null, null);
                     const y = try sc.astype(y_raw, m.act);
                     const x_next = try w_mod.hcExpand(&sc, m.fused, x1, y, post, comb);
                     const vx = try store_mod.storeFixed(&tmp_x, x_next, cap_x, sc.s);
                     defer _ = mlx.mlx_array_free(vx);
-                    try sc_mod.evalAll(&.{vx});
+                    if (k1 == K) {
+                        try sc_mod.evalAll(&.{vx});
+                    } else {
+                        try mlx.engine.submit();
+                    }
                 }
                 wide_guard.finish() catch |e| {
                     log.err("[dsv41-macro] wide_guard.finish failed step=moe li={d} off={d}: {s}\n", .{ li, sb.off, @errorName(e) });
                     return e;
                 };
                 std.mem.swap(?A, &sb.x_buf, &tmp_x);
-            } else {
-                const grp = subs[k0..k1];
-                const batch_picks = batch_rows * top_k;
-                if (expert_to_slot) |map| {
-                    var pick_off: usize = 0;
-                    for (grp) |*sb| {
-                        const np = sb.len * top_k;
-                        const raw_ids = try sc_mod.hostResultI32(sb.idx_buf.?, @intCast(c.experts));
-                        for (raw_ids[0..np], slot_scratch[pick_off .. pick_off + np]) |eid, *dst| {
-                            if (eid < 0 or eid >= c.experts) return error.ExpertOutOfRange;
-                            dst.* = map[@intCast(eid)];
-                        }
-                        pick_off += np;
+                if (k1 == K) {
+                    if (prepared_opt) |*pr| {
+                        pr.deinit();
+                        prepared_opt = null;
+                    }
+                    if (next_prefetch_li) |nxt| {
+                        // `evalAll(&.{vx})` above already synchronized the Cooler stream; drain pending readers directly.
+                        engine.drainPendingReaders();
+                        try engine.startPrefillSplit(nxt);
+                        next_split_started = true;
                     }
                 }
+            } else {
+                const grp = subs[k0..k1];
                 // Band 1: merged `stqRoutedEarly` over all `batch_rows` rows -> `moe_y_buf`.
                 {
                     var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
@@ -832,21 +885,24 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                         for (grp, 0..) |*sb, gi| {
                             h_list[gi] = try sc.keep(try store_mod.viewFixed(sb.h_buf.?, &.{ ci(sb.len), ci(D) }, sc.s));
                             w_list[gi] = try sc.keep(try store_mod.viewFixed(sb.wts_buf.?, &.{ ci(sb.len), ci(top_k) }, sc.s));
-                            if (expert_to_slot == null) {
-                                i_list[gi] = try sc.keep(try store_mod.viewFixed(sb.idx_buf.?, &.{ ci(sb.len), ci(top_k) }, sc.s));
-                            }
+                            i_list[gi] = try sc.keep(try store_mod.viewFixed(sb.idx_buf.?, &.{ ci(sb.len), ci(top_k) }, sc.s));
                         }
                         const h_cat = try sc.concat(h_list[0..grp.len], 0);
                         const w_cat = try sc.concat(w_list[0..grp.len], 0);
-                        const local_cat = if (expert_to_slot != null)
-                            try sc.ints(slot_scratch[0..batch_picks], &.{ ci(batch_rows), ci(top_k) })
+                        const slot_map_gpu = if (expert_to_slot != null)
+                            try sc.ints(slot_map_scratch, &.{ci(slot_map_scratch.len)})
                         else
-                            try sc.take(resident_rr.?.map, try sc.concat(i_list[0..grp.len], 0), 0);
+                            resident_rr.?.map;
+                        const local_cat = try sc.take(slot_map_gpu, try sc.concat(i_list[0..grp.len], 0), 0);
                         const y_raw = try moe_mod.stqRoutedEarly(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, h_cat, local_cat, w_cat, .{ .layer = m.sharedLayer(li, null) }, null, null);
                         const y = try sc.astype(y_raw, m.act);
                         const vy = try store_mod.storeFixed(&moe_y_buf, y, cap_moe_y, sc.s);
                         defer _ = mlx.mlx_array_free(vy);
-                        try sc_mod.evalAll(&.{vy});
+                        if (k1 == K) {
+                            try sc_mod.evalAll(&.{vy});
+                        } else {
+                            try mlx.engine.submit();
+                        }
                     }
                     wide_guard.finish() catch |e| {
                         log.err("[dsv41-macro] wide_guard.finish failed step=moe_merged li={d} k0={d} rows={d}: {s}\n", .{ li, k0, batch_rows, @errorName(e) });
@@ -854,46 +910,48 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                     };
                 }
                 // Once the final merged MoE batch finishes evaluating into `moe_y_buf`, `grouped_union` is no longer
-                // read by layer `li`: release its prepared split bank and immediately launch layer `li + 1`'s SSD split
-                // read so Band 2 `hcExpand` overlaps with NVMe I/O.
+                // read by layer `li`: release its prepared split bank and immediately launch the next layer's SSD split
+                // read so Band 2 `hcExpand` overlaps with NVMe I/O (`evalAll(&.{vy})` already synced the GPU stream).
                 if (k1 == K) {
                     if (prepared_opt) |*pr| {
                         pr.deinit();
                         prepared_opt = null;
                     }
-                    if (li + 1 < split and engine.residentRoute(@intCast(li + 1)) == null) {
-                        if (engine.pendingReaders() > 0) _ = mlx.mlx_synchronize(s);
+                    if (next_prefetch_li) |nxt| {
                         engine.drainPendingReaders();
-                        try engine.startPrefillSplit(@intCast(li + 1));
+                        try engine.startPrefillSplit(nxt);
                         next_split_started = true;
                     }
                 }
-                // Band 2: scatter-expand `moe_y_buf` back into each sub-batch's `x_buf`.
-                var row_off: usize = 0;
-                for (grp) |*sb| {
+                // Band 2: scatter-expand `moe_y_buf` back into each sub-batch's `x_buf` inside one wide band
+                // (zero host-ring allocations; submits asynchronously into next batch / layer `li + 1` Attention).
+                {
                     var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
                     defer wide_guard.deinit();
                     {
                         const gscope = try GemmScope.begin();
                         defer gscope.end();
-                        var sc = m.scope();
-                        defer sc.deinit();
-                        const y_all = try sc.keep(try store_mod.viewFixed(moe_y_buf.?, &.{ ci(batch_rows), ci(D) }, sc.s));
-                        const y_sub = try sc.slice(y_all, 0, row_off, row_off + sb.len);
-                        const x1 = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
-                        const post = try sc.keep(try store_mod.viewFixed(sb.post_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
-                        const comb = try sc.keep(try store_mod.viewFixed(sb.comb_buf.?, &.{ ci(sb.len), ci(hc), ci(hc) }, sc.s));
-                        const x_next = try w_mod.hcExpand(&sc, m.fused, x1, y_sub, post, comb);
-                        const vx = try store_mod.storeFixed(&tmp_x, x_next, cap_x, sc.s);
-                        defer _ = mlx.mlx_array_free(vx);
-                        try sc_mod.evalAll(&.{vx});
+                        var row_off: usize = 0;
+                        for (grp) |*sb| {
+                            var sc = m.scope();
+                            defer sc.deinit();
+                            const y_all = try sc.keep(try store_mod.viewFixed(moe_y_buf.?, &.{ ci(batch_rows), ci(D) }, sc.s));
+                            const y_sub = try sc.slice(y_all, 0, row_off, row_off + sb.len);
+                            const x1 = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
+                            const post = try sc.keep(try store_mod.viewFixed(sb.post_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
+                            const comb = try sc.keep(try store_mod.viewFixed(sb.comb_buf.?, &.{ ci(sb.len), ci(hc), ci(hc) }, sc.s));
+                            const x_next = try w_mod.hcExpand(&sc, m.fused, x1, y_sub, post, comb);
+                            const vx = try store_mod.storeFixed(&tmp_x, x_next, cap_x, sc.s);
+                            defer _ = mlx.mlx_array_free(vx);
+                            try mlx.engine.submit();
+                            std.mem.swap(?A, &sb.x_buf, &tmp_x);
+                            row_off += sb.len;
+                        }
                     }
                     wide_guard.finish() catch |e| {
-                        log.err("[dsv41-macro] wide_guard.finish failed step=moe_expand li={d} off={d}: {s}\n", .{ li, sb.off, @errorName(e) });
+                        log.err("[dsv41-macro] wide_guard.finish failed step=moe_expand li={d} k0={d}: {s}\n", .{ li, k0, @errorName(e) });
                         return e;
                     };
-                    std.mem.swap(?A, &sb.x_buf, &tmp_x);
-                    row_off += sb.len;
                 }
             }
             k0 = k1;
@@ -901,31 +959,106 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
         moe_ns += @intCast(@max(@as(i96, 0), t_moe.untilNow(io, .boot).nanoseconds));
     }
 
-    // Step 3: CED split compressor at layer `split` across `k = 0..K-1`.
+    // Step 3 (+ Step 4 tail extraction when `want_opt != null`): CED split compressor at layer `split`
+    // across `k = 0..K-1`, fused with trailing `window`-row tail extraction in the final wide band so
+    // `subs` buffers are evaluated once and reclaimed cleanly before decoder layers `split..c.layers`.
     const t_dec = std.Io.Timestamp.now(io, .boot);
-    for (subs) |*sb| {
-        var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
-        defer wide_guard.deinit();
-        {
-            const gscope = try GemmScope.begin();
-            defer gscope.end();
-            var sc = m.scope();
-            defer sc.deinit();
-            defer sb.clearSharedHandles();
-            const x_in = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
-            const cpre_in = try sc.keep(try store_mod.viewFixed(sb.cpre_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
-            const ly = &m.layers[split];
-            const pa = try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_in, null, cpre_in, &ly.hc_attn, ly.attn_norm);
-            try mla.compress(&sc, actx, st, split, pa.h, p0 + sb.off, none, &sb.sh, null);
-            var ev: std.ArrayList(A) = .empty;
-            defer ev.deinit(gpa);
-            try w_mod.appendStateArrays(gpa, &ev, &st.layers[split]);
-            try sc_mod.evalAll(ev.items);
+    const t: usize = c.window;
+    const cap_tx: c_int = @intCast(t * hc * D);
+    const cap_tc: c_int = @intCast(t * hc);
+    var tail_x_buf: ?A = null;
+    var tail_cpre_buf: ?A = null;
+    var tail_img_buf: ?A = null;
+    defer freeOpt(&tail_x_buf);
+    defer freeOpt(&tail_cpre_buf);
+    defer freeOpt(&tail_img_buf);
+    // A tail row is an image row only inside a sub-batch that splices; elsewhere its image id is a plain token.
+    const tail_img = if (want_opt != null) for (N - t..N) |g| {
+        if (subs[g / sub_max].img_buf != null and ids[g] == c.image_token_id) break true;
+    } else false else false;
+    if (want_opt != null) {
+        const pool = core.widePhase();
+        defer pool.end();
+        tail_x_buf = try allocRing1D(cap_tx, m.act, s);
+        tail_cpre_buf = try allocRing1D(cap_tc, .float32, s);
+        if (tail_img) tail_img_buf = try allocRing1D(ci(t), .bool_, s);
+    }
+    {
+        const comp_per_sub_h = std.mem.alignForward(u64, @as(u64, sub_max) * 4, 256) + 4096;
+        const comp_batch = macroBandBatchCap(wide_h, comp_per_sub_h, K);
+        var ck0: usize = 0;
+        while (ck0 < K) {
+            const ck1 = @min(K, ck0 + comp_batch);
+            const is_last = ck1 == K;
+            var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
+            defer wide_guard.deinit();
+            {
+                const gscope = try GemmScope.begin();
+                defer gscope.end();
+                for (subs[ck0..ck1]) |*sb| {
+                    var sc = m.scope();
+                    defer sc.deinit();
+                    defer sb.clearSharedHandles();
+                    const x_in = try sc.keep(try store_mod.viewFixed(sb.x_buf.?, &.{ ci(sb.len), ci(hc), ci(D) }, sc.s));
+                    const cpre_in = try sc.keep(try store_mod.viewFixed(sb.cpre_buf.?, &.{ ci(sb.len), ci(hc) }, sc.s));
+                    const ly = &m.layers[split];
+                    const pa = try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_in, null, cpre_in, &ly.hc_attn, ly.attn_norm);
+                    try mla.compress(&sc, actx, st, split, pa.h, p0 + sb.off, none, &sb.sh, null);
+                    try mlx.engine.submit();
+                }
+                if (is_last) {
+                    var ev: std.ArrayList(A) = .empty;
+                    defer ev.deinit(gpa);
+                    try w_mod.appendStateArrays(gpa, &ev, &st.layers[split]);
+                    if (want_opt != null) {
+                        var sc = m.scope();
+                        defer sc.deinit();
+                        const last_sb = &subs[K - 1];
+                        const tx, const tc = if (last_sb.len >= t) blk: {
+                            const xv = try sc.keep(try store_mod.viewFixed(last_sb.x_buf.?, &.{ ci(last_sb.len), ci(hc), ci(D) }, sc.s));
+                            const cv = try sc.keep(try store_mod.viewFixed(last_sb.cpre_buf.?, &.{ ci(last_sb.len), ci(hc) }, sc.s));
+                            break :blk .{ try sc.slice(xv, 0, last_sb.len - t, last_sb.len), try sc.slice(cv, 0, last_sb.len - t, last_sb.len) };
+                        } else blk: {
+                            const prev_sb = &subs[K - 2];
+                            const need_prev = t - last_sb.len;
+                            const pxv = try sc.keep(try store_mod.viewFixed(prev_sb.x_buf.?, &.{ ci(prev_sb.len), ci(hc), ci(D) }, sc.s));
+                            const pcv = try sc.keep(try store_mod.viewFixed(prev_sb.cpre_buf.?, &.{ ci(prev_sb.len), ci(hc) }, sc.s));
+                            const lxv = try sc.keep(try store_mod.viewFixed(last_sb.x_buf.?, &.{ ci(last_sb.len), ci(hc), ci(D) }, sc.s));
+                            const lcv = try sc.keep(try store_mod.viewFixed(last_sb.cpre_buf.?, &.{ ci(last_sb.len), ci(hc) }, sc.s));
+                            const xs = try sc.concat(&.{ try sc.slice(pxv, 0, prev_sb.len - need_prev, prev_sb.len), lxv }, 0);
+                            const cs = try sc.concat(&.{ try sc.slice(pcv, 0, prev_sb.len - need_prev, prev_sb.len), lcv }, 0);
+                            break :blk .{ xs, cs };
+                        };
+                        const vtx = try store_mod.storeFixed(&tail_x_buf, tx, cap_tx, sc.s);
+                        defer _ = mlx.mlx_array_free(vtx);
+                        const vtc = try store_mod.storeFixed(&tail_cpre_buf, tc, cap_tc, sc.s);
+                        defer _ = mlx.mlx_array_free(vtc);
+                        const timg: A = if (!tail_img)
+                            none
+                        else if (last_sb.len >= t)
+                            try imgSlice(&sc, last_sb, last_sb.len - t, last_sb.len)
+                        else
+                            try sc.concat(&.{
+                                try imgSlice(&sc, &subs[K - 2], subs[K - 2].len - (t - last_sb.len), subs[K - 2].len),
+                                try imgSlice(&sc, last_sb, 0, last_sb.len),
+                            }, 0);
+                        const vti: A = if (timg.ctx != null) try store_mod.storeFixed(&tail_img_buf, timg, ci(t), sc.s) else none;
+                        defer if (vti.ctx != null) {
+                            _ = mlx.mlx_array_free(vti);
+                        };
+                        try ev.appendSlice(gpa, if (vti.ctx != null) &.{ vtx, vtc, vti } else &.{ vtx, vtc });
+                        try sc_mod.evalAll(ev.items);
+                    } else {
+                        try sc_mod.evalAll(ev.items);
+                    }
+                }
+            }
+            wide_guard.finish() catch |e| {
+                log.err("[dsv41-macro] wide_guard.finish failed step=compress off={d}: {s}\n", .{ subs[ck0].off, @errorName(e) });
+                return e;
+            };
+            ck0 = ck1;
         }
-        wide_guard.finish() catch |e| {
-            log.err("[dsv41-macro] wide_guard.finish failed step=compress off={d}: {s}\n", .{ sb.off, @errorName(e) });
-            return e;
-        };
     }
 
     if (want_opt == null) {
@@ -945,71 +1078,6 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
         return none;
     }
 
-    // Extract last `window` rows into tiny fixed tail buffers, then free all K macro buffers before decoder layers `split..layers`.
-    const t: usize = c.window;
-    const cap_tx: c_int = @intCast(t * hc * D);
-    const cap_tc: c_int = @intCast(t * hc);
-    var tail_x_buf: ?A = null;
-    var tail_cpre_buf: ?A = null;
-    var tail_img_buf: ?A = null;
-    defer freeOpt(&tail_x_buf);
-    defer freeOpt(&tail_cpre_buf);
-    defer freeOpt(&tail_img_buf);
-    // A tail row is an image row only inside a sub-batch that splices; elsewhere its image id is a plain token.
-    const tail_img = for (N - t..N) |g| {
-        if (subs[g / sub_max].img_buf != null and ids[g] == c.image_token_id) break true;
-    } else false;
-    {
-        const pool = core.widePhase();
-        defer pool.end();
-        tail_x_buf = try allocRing1D(cap_tx, m.act, s);
-        tail_cpre_buf = try allocRing1D(cap_tc, .float32, s);
-        if (tail_img) tail_img_buf = try allocRing1D(ci(t), .bool_, s);
-    }
-    {
-        var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
-        defer wide_guard.deinit();
-        {
-            var sc = m.scope();
-            defer sc.deinit();
-            const last_sb = &subs[K - 1];
-            const tx, const tc = if (last_sb.len >= t) blk: {
-                const xv = try sc.keep(try store_mod.viewFixed(last_sb.x_buf.?, &.{ ci(last_sb.len), ci(hc), ci(D) }, sc.s));
-                const cv = try sc.keep(try store_mod.viewFixed(last_sb.cpre_buf.?, &.{ ci(last_sb.len), ci(hc) }, sc.s));
-                break :blk .{ try sc.slice(xv, 0, last_sb.len - t, last_sb.len), try sc.slice(cv, 0, last_sb.len - t, last_sb.len) };
-            } else blk: {
-                const prev_sb = &subs[K - 2];
-                const need_prev = t - last_sb.len;
-                const pxv = try sc.keep(try store_mod.viewFixed(prev_sb.x_buf.?, &.{ ci(prev_sb.len), ci(hc), ci(D) }, sc.s));
-                const pcv = try sc.keep(try store_mod.viewFixed(prev_sb.cpre_buf.?, &.{ ci(prev_sb.len), ci(hc) }, sc.s));
-                const lxv = try sc.keep(try store_mod.viewFixed(last_sb.x_buf.?, &.{ ci(last_sb.len), ci(hc), ci(D) }, sc.s));
-                const lcv = try sc.keep(try store_mod.viewFixed(last_sb.cpre_buf.?, &.{ ci(last_sb.len), ci(hc) }, sc.s));
-                const xs = try sc.concat(&.{ try sc.slice(pxv, 0, prev_sb.len - need_prev, prev_sb.len), lxv }, 0);
-                const cs = try sc.concat(&.{ try sc.slice(pcv, 0, prev_sb.len - need_prev, prev_sb.len), lcv }, 0);
-                break :blk .{ xs, cs };
-            };
-            const vtx = try store_mod.storeFixed(&tail_x_buf, tx, cap_tx, sc.s);
-            defer _ = mlx.mlx_array_free(vtx);
-            const vtc = try store_mod.storeFixed(&tail_cpre_buf, tc, cap_tc, sc.s);
-            defer _ = mlx.mlx_array_free(vtc);
-            const timg: A = if (!tail_img)
-                none
-            else if (last_sb.len >= t)
-                try imgSlice(&sc, last_sb, last_sb.len - t, last_sb.len)
-            else
-                try sc.concat(&.{
-                    try imgSlice(&sc, &subs[K - 2], subs[K - 2].len - (t - last_sb.len), subs[K - 2].len),
-                    try imgSlice(&sc, last_sb, 0, last_sb.len),
-                }, 0);
-            const vti: A = if (timg.ctx != null) try store_mod.storeFixed(&tail_img_buf, timg, ci(t), sc.s) else none;
-            defer if (vti.ctx != null) {
-                _ = mlx.mlx_array_free(vti);
-            };
-            try sc_mod.evalAll(if (vti.ctx != null) &.{ vtx, vtc, vti } else &.{ vtx, vtc });
-        }
-        try wide_guard.finish();
-    }
-
     // Reclaim all K macro sub-batch buffers before decoder replay.
     for (subs[0..subs_init]) |*sb| sb.freeBufs();
     freeOpt(&tmp_x);
@@ -1018,6 +1086,8 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
     core.trim();
 
     // Run CED decoder layers `split..c.layers` + `finishPass` on the `t`-row tail inside one wide band.
+    // `tail_*_buf` are contiguous fixed buffers outliving `dec_pass`, so zero-copy `viewFixed` feeds `dec_pass`
+    // directly without redundant `sc.contiguous` GPU copies.
     var logits: A = none;
     {
         var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
@@ -1030,23 +1100,17 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
             errdefer if (dec_sh_owned) dec_sh.deinit(gpa);
             try dec_sh.setBos(gpa, s, c, ids[N - t ..]);
             dec_sh.floor = p0 + N - t;
-            const dx, const dc, const di = blk: {
-                var sc = m.scope();
-                defer sc.deinit();
-                const xv = try sc.keep(try store_mod.viewFixed(tail_x_buf.?, &.{ ci(t), ci(hc), ci(D) }, sc.s));
-                const cv = try sc.keep(try store_mod.viewFixed(tail_cpre_buf.?, &.{ ci(t), ci(hc) }, sc.s));
-                const xc = try sc.contiguous(xv);
-                const cc = try sc.contiguous(cv);
-                const ic: ?A = if (tail_img_buf) |b|
-                    try sc.contiguous(try sc.keep(try store_mod.viewFixed(b, &.{ci(t)}, sc.s)))
-                else
-                    null;
-                break :blk .{
-                    sc.out(xc),
-                    sc.out(cc),
-                    if (ic) |v| sc.out(v) else none,
-                };
+            const dx = try store_mod.viewFixed(tail_x_buf.?, &.{ ci(t), ci(hc), ci(D) }, s);
+            var dec_x_owned = true;
+            errdefer if (dec_x_owned) {
+                _ = mlx.mlx_array_free(dx);
             };
+            const dc = try store_mod.viewFixed(tail_cpre_buf.?, &.{ ci(t), ci(hc) }, s);
+            var dec_c_owned = true;
+            errdefer if (dec_c_owned) {
+                _ = mlx.mlx_array_free(dc);
+            };
+            const di: A = if (tail_img_buf) |b| try store_mod.viewFixed(b, &.{ci(t)}, s) else none;
             var dec_img_owned = true;
             errdefer if (dec_img_owned and di.ctx != null) {
                 _ = mlx.mlx_array_free(di);
@@ -1064,10 +1128,98 @@ pub fn runWithAhead(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows
                 .img = di,
             };
             dec_sh_owned = false;
+            dec_x_owned = false;
+            dec_c_owned = false;
             dec_img_owned = false;
             defer dec_pass.deinit(gpa);
             errdefer moe_mod.pipeDrain(m.pipeCtx()) catch {};
-            try dsv41_model.runLayers(m, &dec_pass, split, c.layers);
+            if (dec_prefetch_dense) {
+                // Dense CED tail (`window * top_k >= 4 * kept`): cross-layer `startPrefillSplit` across `split..c.layers`.
+                // Tail-aliased borrowed layers stage ONLY into `grouped_union` (`prepareBorrowedStaged`), never touching
+                // `layer.slabs` inside the wide arena tail.
+                for (split..c.layers) |li| {
+                    const ly = &m.layers[li];
+                    const resident_rr = engine.residentRoute(@intCast(li));
+                    var split_active = false;
+                    if (next_split_started) {
+                        split_active = true;
+                        next_split_started = false;
+                    } else if (resident_rr == null) {
+                        if (engine.pendingReaders() > 0) _ = mlx.mlx_synchronize(s);
+                        engine.drainPendingReaders();
+                        try engine.startPrefillSplit(@intCast(li));
+                        split_active = true;
+                    }
+                    errdefer if (split_active) engine.cancelPrefillSplit();
+
+                    var sc = m.scope();
+                    defer sc.deinit();
+                    var ev: std.ArrayList(A) = .empty;
+                    defer ev.deinit(gpa);
+                    try dsv41_model.layerInput(m, &dec_pass, li, &sc, &ev, false);
+                    dec_pass.sh.img = dec_pass.img;
+                    var pa = try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, dec_pass.x, null, dec_pass.cpre, &ly.hc_attn, ly.attn_norm);
+                    const x_attn = pa.x1;
+                    var expanded = false;
+                    const a = blk: {
+                        var asc = sc.child();
+                        defer asc.deinit();
+                        var rode: ?qat_mod.Split = null;
+                        const ride: ?mla.RideSplit = if (pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
+                        const o = try mla.attention(&asc, actx, st, li, pa.h, dec_pass.p0, &dec_pass.sh, w_mod.SPAN, ride);
+                        if (rode) |rd| pa.mix.sp = .{ .pre = try sc.keep(asc.out(rd.pre)), .post = try sc.keep(asc.out(rd.post)), .comb = try sc.keep(asc.out(rd.comb)) };
+                        break :blk try sc.keep(asc.out(o));
+                    };
+                    const pf_ffn = if (expanded)
+                        try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm)
+                    else
+                        try w_mod.hcPre(&sc, c, m.fused, m.hc_mix_nax, x_attn, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
+                    var mix = pf_ffn.mix;
+                    const r = try moe_mod.router(&sc, mctx, li, pf_ffn.h, dec_pass.img, dec_pass.sh.bos, &mix, false);
+                    const sf = try mix.splitOnce(&sc, c);
+                    const idx32 = try sc.astype(r.idx, .int32);
+                    const wts32 = try sc.astype(r.wts, .float32);
+                    // Hand Attention + Router to GPU before joining `PrefillTask` so GPU runs alongside SSD wait.
+                    try mlx.engine.submit();
+
+                    var prepared_opt: ?expert_stream.Prepared = null;
+                    defer if (prepared_opt) |*pr| pr.deinit();
+                    const rb: *const exl3.Ragged = if (resident_rr) |rr| rr.bank else blk: {
+                        split_active = false;
+                        prepared_opt = try engine.finishPrefillSplitOn(all_experts, s);
+                        break :blk prepared_opt.?.ragged orelse return error.Dsv41StqLayerNotGrouped;
+                    };
+                    const slot_map_gpu = if (prepared_opt) |*pr| blk: {
+                        for (pr.remapped, slot_map_scratch) |slot, *dst| dst.* = slot;
+                        break :blk try sc.ints(slot_map_scratch, &.{ci(slot_map_scratch.len)});
+                    } else resident_rr.?.map;
+                    const local = try sc.take(slot_map_gpu, idx32, 0);
+                    const y_raw = try moe_mod.stqRoutedEarly(&sc, c.expert_dec.?, @intFromFloat(c.swiglu_limit), rb, pf_ffn.h, local, wts32, .{ .layer = m.sharedLayer(li, null) }, null, null);
+                    const y = try sc.astype(y_raw, m.act);
+                    try w_mod.appendStateArrays(gpa, &ev, &st.layers[li]);
+                    try ev.append(gpa, y);
+                    try sc_mod.evalAll(ev.items);
+                    if (prepared_opt) |*pr| {
+                        pr.deinit();
+                        prepared_opt = null;
+                    }
+                    if (li + 1 < c.layers and engine.residentRoute(@intCast(li + 1)) == null) {
+                        engine.drainPendingReaders();
+                        try engine.startPrefillSplit(@intCast(li + 1));
+                        next_split_started = true;
+                    }
+                    const x_next = try w_mod.hcExpand(&sc, m.fused, pf_ffn.x1, y, sf.post, sf.comb);
+                    const next_x = sc.out(x_next);
+                    const next_pre = sc.out(sf.pre);
+                    _ = mlx.mlx_array_free(dec_pass.x);
+                    _ = mlx.mlx_array_free(dec_pass.cpre);
+                    dec_pass.x = next_x;
+                    dec_pass.cpre = next_pre;
+                    try mlx.engine.submit();
+                }
+            } else {
+                try dsv41_model.runLayers(m, &dec_pass, split, c.layers);
+            }
             logits = try dsv41_model.finishPass(m, &dec_pass, want_opt.?);
             try moe_mod.pipeDrain(m.pipeCtx());
         }
@@ -1246,4 +1398,50 @@ test "dsv41 macro: macroAvailFor deducts Engram host RAM only from static_ledger
     try t.expectEqual(@as(u64, 2560 * mib), live_bound);
     try t.expect(capSubBatchesForHeadroom(8, spec, ceiling, live_bound) >= 4);
     try t.expectEqual(@as(u64, 0), macroAvailFor(4096 * mib, 256 * mib, 545 * mib));
+}
+
+test "dsv41 macro: macroBandBatchCap bounds sub-batches per wide band to half the wide host ring" {
+    const t = std.testing;
+    // Flash 4 MiB host ring (2 MiB half budget) with 64 KiB/sub-batch fits all K=8 sub-batches in 1 band.
+    try t.expectEqual(@as(usize, 8), macroBandBatchCap(4 * 1024 * 1024, 64 * 1024, 8));
+    // 256 KiB host ring (128 KiB half) with 64 KiB/sub-batch caps at 2 sub-batches per band.
+    try t.expectEqual(@as(usize, 2), macroBandBatchCap(256 * 1024, 64 * 1024, 8));
+    // Tiny host ring (16 KiB) always falls back safely to 1 sub-batch per band (never 0).
+    try t.expectEqual(@as(usize, 1), macroBandBatchCap(16 * 1024, 64 * 1024, 8));
+    try t.expectEqual(@as(usize, 1), macroBandBatchCap(0, 64 * 1024, 8));
+    try t.expectEqual(@as(usize, 1), macroBandBatchCap(4 * 1024 * 1024, 64 * 1024, 1));
+}
+
+test "dsv41 macro / prepare: NVMe selective vs full-layer prefill crossover thresholds" {
+    const t = std.testing;
+    // Exact 7/8 (87.5%) byte/IOPS crossover: below 7/8 prefers selective direct preads; >= 7/8 allows full-layer read.
+    try t.expect(!expert_prepare.shouldReadAllOverSelective(0, 384));
+    try t.expect(!expert_prepare.shouldReadAllOverSelective(100, 0));
+    try t.expect(!expert_prepare.shouldReadAllOverSelective(335, 384)); // 87.24% < 87.5%
+    try t.expect(expert_prepare.shouldReadAllOverSelective(336, 384)); // 87.50% == 7/8
+    try t.expect(expert_prepare.shouldReadAllOverSelective(384, 384));
+    try t.expect(!expert_prepare.shouldReadAllOverSelective(200, 300)); // 66.7% < 87.5%
+    try t.expect(!expert_prepare.shouldReadAllOverSelective(6, 8)); // 75% < 87.5%
+    try t.expect(expert_prepare.shouldReadAllOverSelective(7, 8)); // 87.5% == 7/8
+
+    // Pre-router speculative lookahead crossover (`rows * top_k >= 4 * kept`):
+    // DeepSeek-V4.1-Flash (384 experts, top-6): sparse t=128 CED tail MUST NOT trigger blind all_experts read;
+    // dense >= 256-row chunks (512, 2048, 4096) DO trigger full-layer prefill split.
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(0, 6, 384));
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(128, 6, 0));
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(128, 0, 384));
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(17, 6, 384));
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(64, 6, 384));
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(128, 6, 384)); // CED t=128 tail: 768 < 1536 -> selective!
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(255, 6, 384)); // 1530 < 1536 -> selective!
+    try t.expect(expert_prepare.shouldPrefillAllExperts(256, 6, 384)); // 1536 == 4 * 384 -> full-layer!
+    try t.expect(expert_prepare.shouldPrefillAllExperts(512, 6, 384));
+    try t.expect(expert_prepare.shouldPrefillAllExperts(2048, 6, 384));
+    try t.expect(expert_prepare.shouldPrefillAllExperts(4096, 6, 384));
+
+    // Tiny fixture (8 experts, top-2): >= 16 rows triggers full-layer, < 16 stays selective.
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(4, 2, 8));
+    try t.expect(!expert_prepare.shouldPrefillAllExperts(15, 2, 8));
+    try t.expect(expert_prepare.shouldPrefillAllExperts(16, 2, 8));
+    try t.expect(expert_prepare.shouldPrefillAllExperts(24, 2, 8));
 }
