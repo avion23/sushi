@@ -372,10 +372,14 @@ Index: [AGENTS.md](../AGENTS.md#docs-index). Related: [engine-exl3-experts](engi
 - **M1–M4 EXL3 register/occupancy specialization** (`src/exl3/kernels_source_{f16,fused}.zig`; transformed at build time into
   `FC_NHW` function-constant kernels in `sushi.metallib` by `src/tensor/metallib_exl3_common.zig` and `metallib_exl3_{dense,moe,rg}.zig` via `fcCleanSource`,
   `exl3_lane_fc`, `smat_group_fc`, and `nax_wfrag_fc`):
-  - `GEMM_SIMDMAT_SOURCE` specializes the run loop via `SMAT_RUN(MB_R)` (`MB_R = 1..4`) with a hoisted `xrun` base
+  - `GEMM_SIMDMAT_SOURCE` specializes the run loop via `SMAT_RUN_DIRECT(MB_R)` (`MB_R = 1..4`) with a hoisted `xrun` base
     pointer and `fn_off`/`r0_last`/`r1_last` offsets instead of an `size_t xo[4][2]` table and fixed `acc[4][4]`,
     lifting PSO `maxThreads` from 512 to 576–640 on M1 Max (`flash_gate_up n36` 13.10 → 9.90 ms, 1.32x; `attn_o`
     8.87 → 8.15 ms, 7.91 TF/s = 97% of dense BF16).
+  - `WIN = 32 + 65536` selects `SMAT_RUN_SMEM`, a second PSO for `win == 32` dispatches with `rows >= nwin * 17`
+    (`gemmSimdmatUseSmem`): K=32 of `x` double-buffered in 5 KiB of column-major threadgroup SRAM (`MS_STRIDE = 40`,
+    128-bit loads) and 16-byte coalesced output stores (`YS_STRIDE = 136`); narrower dispatches keep the
+    zero-threadgroup direct-L1 PSO. `smat_group` / `smat_group_fc` funnel PAIR1 `N > 42` from a single window (`w0`/`w1`).
   - Decode funnel kernels (`DOWN_FUSED_SOURCE`, `PAIR_GEMV_SOURCE`, `pairGroupedSource`, `downGroupedBody`,
     `pairPreparedGroupedBody`) halve `acc[...][8]` to `acc[...][4]` (`ai = p & 2u`), keep staged inputs as `half ins`
     with `half4` device loads, replace `const device half *pm[mc]` pointer arrays with `pbase + po[mc]` 32-bit offsets,

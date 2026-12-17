@@ -636,16 +636,18 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
     };
     var pso_batch: PsoBatch = .{};
     defer pso_batch.deinit(testing.allocator);
-    // One rate per distinct smat_group_fc leaf arm (7 scalar + 3 PAIR1).
+    // One rate per distinct smat_group_fc leaf arm (7 scalar + 3 PAIR1), direct and SMEM (WIN+65536) PSOs.
     for ([_]i32{ 16, 38, 58, 64, 86, 110, 126 }) |n_smat| {
-        const smat_targs = [_]catalog.RuntimeTarg{
-            .{ .name = "NHW", .value = .{ .int = n_smat } },
-            .{ .name = "IDIM", .value = .{ .int = 512 } },
-            .{ .name = "ODIM", .value = .{ .int = 512 } },
-            .{ .name = "WIN", .value = .{ .int = 32 } },
-        };
-        try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &smat_targs, &res));
-        try pso_batch.addResolved(testing.allocator, &res, 256);
+        for ([_]i32{ 32, 32 + 65536 }) |win| {
+            const smat_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "NHW", .value = .{ .int = n_smat } },
+                .{ .name = "IDIM", .value = .{ .int = 512 } },
+                .{ .name = "ODIM", .value = .{ .int = 512 } },
+                .{ .name = "WIN", .value = .{ .int = win } },
+            };
+            try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &smat_targs, &res));
+            try pso_batch.addResolved(testing.allocator, &res, if (win > 65536) 128 else 256);
+        }
     }
     // One rate per distinct exl3_lane_fc arm + exl3_lane_word_fc shift bucket (6 scalar).
     for ([_]i32{ 16, 38, 42, 80, 110, 126 }) |n_lane| {
@@ -718,14 +720,16 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
     // `sushi_exl3_k4_gemm_simdmat` launches 128 threads; non-NAX GPUs (M1 Max) grant 576 on PAIR1.
     const min_smat_p1: usize = if (has_nax) 640 else 256;
     for ([_]i32{ 24, 56, 64 }) |n_p1| {
-        const smat_targs = [_]catalog.RuntimeTarg{
-            .{ .name = "NHW", .value = .{ .int = n_p1 } },
-            .{ .name = "IDIM", .value = .{ .int = 512 } },
-            .{ .name = "ODIM", .value = .{ .int = 512 } },
-            .{ .name = "WIN", .value = .{ .int = 32 } },
-        };
-        try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_pair1", &gemm_ins, &.{.float16}, &smat_targs, &res));
-        try pso_batch.addResolved(testing.allocator, &res, min_smat_p1);
+        for ([_]i32{ 32, 32 + 65536 }) |win| {
+            const smat_targs = [_]catalog.RuntimeTarg{
+                .{ .name = "NHW", .value = .{ .int = n_p1 } },
+                .{ .name = "IDIM", .value = .{ .int = 512 } },
+                .{ .name = "ODIM", .value = .{ .int = 512 } },
+                .{ .name = "WIN", .value = .{ .int = win } },
+            };
+            try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_pair1", &gemm_ins, &.{.float16}, &smat_targs, &res));
+            try pso_batch.addResolved(testing.allocator, &res, if (win > 65536) 128 else min_smat_p1);
+        }
     }
     if (has_nax) {
         for ([_]i32{ 24, 32, 36, 56, 64 }) |n_p1| {

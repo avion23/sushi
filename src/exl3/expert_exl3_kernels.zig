@@ -395,6 +395,13 @@ pub fn resolveGemmWindowRows(raw: ?[]const u8) ?c_int {
     return n;
 }
 
+/// Whether a non-NAX `GEMM_SIMDMAT` dispatch selects the 5 KiB K=32 TG SRAM PSO (`WIN + 65536`)
+/// instead of the zero-TG direct L1 PSO (`WIN`): enabled when `win == 32` and `rows >= nwin * 17`
+/// over the dispatched window capacity (`nwin > 0`).
+pub fn gemmSimdmatUseSmem(win: c_int, rows: c_int, nwin: c_int) bool {
+    return win == 32 and nwin > 0 and @as(i64, rows) >= @as(i64, nwin) * 17;
+}
+
 pub fn gemmWindowRows() c_int {
     if (gemm_win_cached) |v| return v;
     const v = blk: {
@@ -1885,7 +1892,9 @@ fn gemmSortedInto(
     }
     // x feeds `simdgroup_matrix<half>` as stored, so only f16 activations take the matrix body.
     if ((gemm_simdmat_force orelse true) and @rem(out_dim, 128) == 0 and mlx.mlx_array_dtype(x) == .float16) {
-        const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, key);
+        const use_smem = gemmSimdmatUseSmem(win, n, tab.nwin);
+        const smat_key = GemmSortedKey{ .in_dim = in_dim, .out_dim = out_dim, .rows = n, .win = if (use_smem) win + 65536 else win, .n = rate.n };
+        const cfg = try sortedGemmCfg(&gemm_simdmat_cfgs, smat_key);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, out_dim, tab.nwin, 1));
         const out = try applySortedGemm(s, try getGemmSimdmatKernel(dec, order), cfg, x, trellis, eids, tab, into);
         if (!gemm_simdmat_engaged) {
