@@ -821,9 +821,9 @@ pub const Model = struct {
         try fixed_ring.ensureShapeSlice(&self.pick_fixed, &.{self.logits_rows}, .uint32, stateStream(self));
         self.logits_turn = 0;
         self.pick_turn = 0;
-        if (moe_mod.streamsExperts(&self.experts) and self.bias_cache.len == self.layers.len) {
+        if (moe_mod.streamsExperts(&self.experts) and self.bias_cache.len == self.cfg.layers and self.layers.len >= self.cfg.layers) {
             const st_s = stateStream(self);
-            for (self.layers, self.bias_cache) |*ly, *bc| {
+            for (self.layers[0..self.cfg.layers], self.bias_cache) |*ly, *bc| {
                 try bc.ensureEff(self.cfg.experts, st_s);
                 if (ly.gate_bias.ctx != null) _ = try bc.cachedBias(self.gpa, ly.gate_bias, 0);
                 if (ly.gate_bias_non_bos.ctx != null) _ = try bc.cachedBias(self.gpa, ly.gate_bias_non_bos, 1);
@@ -4502,11 +4502,12 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
             p.targets[t] = try store_mod.storeFixed(&pf.targets[t], tgt, pf.target_cap, sc.s);
         } else {
             p.targets[t] = sc.out(tgt);
-            try if (wait) mlx.check(mlx.mlx_array_eval(p.targets[t])) else ev.append(gpa, p.targets[t]);
+            try ev.append(gpa, p.targets[t]);
         } else {
             p.targets[t] = sc.out(tgt);
-            try if (wait) mlx.check(mlx.mlx_array_eval(p.targets[t])) else ev.append(gpa, p.targets[t]);
+            try ev.append(gpa, p.targets[t]);
         }
+        _ = wait;
     };
 }
 
@@ -4639,6 +4640,16 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !BuildOut {
         return .{ .unres = new_unres, .committed = true };
     }
     if (wait) {
+        const next_streams = mlx.engine.isStream(m.s) and !m.sync_layers and !tp.on() and
+            m.ced_split != null and li >= m.ced_split.? and li + 1 < m.cfg.layers and
+            moe_mod.streamsExperts(&m.experts) and !moe_mod.residentLayer(mctx, li + 1);
+        if (next_streams) {
+            // Next streamed decoder layer's `applyScored` calls `evalAll(&.{idx32})` before touching slabs
+            // or resetting the host ring, so hand off `hcExpand(li)` asynchronously into `Attention(li + 1)`.
+            try w_mod.settleEngineArrays(ev.items);
+            try mlx.engine.submit();
+            return .{ .unres = new_unres, .committed = true };
+        }
         try evalAll(ev.items);
         return .{ .unres = new_unres, .committed = true };
     }
@@ -5046,7 +5057,12 @@ fn cedReplay(m: *Model, p: *Pass, li: usize, t: usize) !void {
     try ev.appendSlice(gpa, &.{ x, pre });
     if (img.ctx != null) try ev.append(gpa, img);
     try w_mod.appendStateArrays(gpa, &ev, &p.st.layers[li]);
-    try evalAll(ev.items);
+    if (mlx.engine.isStream(m.s) and !m.sync_layers and prof(m, L) == null) {
+        try w_mod.settleEngineArrays(ev.items);
+        try mlx.engine.submit();
+    } else {
+        try evalAll(ev.items);
+    }
     var sh = try Shared.init(gpa, (t + p.span - 1) / p.span);
     errdefer sh.deinit(gpa);
     try sh.setBos(gpa, m.s, &m.cfg, p.ids[L - t ..]);

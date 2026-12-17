@@ -5026,3 +5026,318 @@ test "dsv41 loop: inactive loop (depth=1, control=false) does not block canNextS
     try testing.expect(dsv41_model.canNextSpecSolo(&m, &pass, 4));
     try testing.expect(forward.canNextSpecRows(&m, 2, 4));
 }
+
+test "dsv41 model: makeLogitsBlocks populates bias_cache across all backbone layers when DSpark appends stages" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var m: Model = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .on_engine = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .cfg = .{
+            .vocab = 32,
+            .dim = 64,
+            .layers = 4,
+            .experts = 8,
+            .n_mtp = 2,
+        },
+        .layers = &.{},
+        .embed = undefined,
+        .norm = none,
+        .head = undefined,
+        .rope_plain = undefined,
+        .rope_yarn = undefined,
+    };
+    const total_layers: usize = m.cfg.layers + m.cfg.n_mtp;
+    const layers = try testing.allocator.alloc(Layer, total_layers);
+    defer testing.allocator.free(layers);
+    @memset(layers, std.mem.zeroes(Layer));
+    m.layers = layers;
+    m.bias_cache = try testing.allocator.alloc(moe_mod.BiasHostCache, m.cfg.layers);
+    @memset(m.bias_cache, .{});
+    defer testing.allocator.free(m.bias_cache);
+
+    var bias_vals: [8]f32 = undefined;
+    for (&bias_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.25 - 0.5;
+    var non_bos_vals: [8]f32 = undefined;
+    for (&non_bos_vals, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * -0.125 + 1.0;
+
+    const DummyHook = struct {
+        fn apply(_: *anyopaque, _: *Scope, _: usize, _: A, _: A, _: A, _: A, _: A, _: ?w_mod.SharedOp) anyerror!A {
+            unreachable;
+        }
+        fn lease(_: *anyopaque, _: *Scope, _: usize, _: A) anyerror!w_mod.Experts.Lease {
+            unreachable;
+        }
+        fn release(_: *anyopaque) void {}
+    };
+    var dummy_ctx: u8 = 0;
+    m.experts = .{ .hook = .{
+        .ctx = &dummy_ctx,
+        .apply = DummyHook.apply,
+        .lease = DummyHook.lease,
+        .release = DummyHook.release,
+    } };
+
+    // Non-vacuous check: DSpark appends `n_mtp` layers past `cfg.layers` while `bias_cache` covers `cfg.layers`.
+    try testing.expectEqual(@as(usize, 6), m.layers.len);
+    try testing.expectEqual(@as(usize, 4), m.bias_cache.len);
+    try testing.expect(m.layers.len > m.cfg.layers);
+
+    const was_eng = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_eng;
+    const own = dsv41_model.ownBegin(&m);
+    defer dsv41_model.ownEnd(&m, own);
+    defer for (m.bias_cache) |*bc| bc.deinit(testing.allocator);
+    var biases: [4]A = @splat(none);
+    var non_bos_biases: [4]A = @splat(none);
+    defer for (&biases) |*b| if (b.ctx != null) {
+        _ = mlx.mlx_array_free(b.*);
+    };
+    defer for (&non_bos_biases) |*b| if (b.ctx != null) {
+        _ = mlx.mlx_array_free(b.*);
+    };
+    for (0..m.cfg.layers) |li| {
+        biases[li] = try mlx.newData(&bias_vals, &.{@intCast(m.cfg.experts)}, .float32);
+        m.layers[li].gate_bias = biases[li];
+        if (li == 0) {
+            non_bos_biases[li] = try mlx.newData(&non_bos_vals, &.{@intCast(m.cfg.experts)}, .float32);
+            m.layers[li].gate_bias_non_bos = non_bos_biases[li];
+        }
+    }
+
+    try m.makeLogitsBlocks();
+    defer m.freeLogitsBlocks();
+
+    for (m.bias_cache, 0..) |*bc, li| {
+        try testing.expect(bc.eff[0] != null);
+        try testing.expectEqualSlices(f32, &bias_vals, bc.vals[0]);
+        if (li == 0) {
+            try testing.expectEqualSlices(f32, &non_bos_vals, bc.vals[1]);
+        } else {
+            try testing.expectEqual(@as(usize, 0), bc.vals[1].len);
+        }
+    }
+}
+
+test "dsv41 macro / prepare: startPrefillSplitFor reads sparse subset with fail-closed remap and prepareBorrowedStaged keeps aliased tail untouched" {
+    const expert_stream = @import("../expert_stream.zig");
+    const expert_prepare = @import("../expert_stream/prepare.zig");
+    const expert_io = @import("../expert_io.zig");
+    const quant = @import("../expert_quant.zig");
+    const fill_marks = @import("../fill_marks.zig");
+
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    // Synthesize a minimal 2-active-layer (layers 1..2), 4-expert, 2-rate-group EXL3 STQ safetensors pack.
+    {
+        var header: std.ArrayList(u8) = .empty;
+        defer header.deinit(a);
+        var index: std.ArrayList(u8) = .empty;
+        defer index.deinit(a);
+        try header.append(a, '{');
+        try index.appendSlice(a, "{\"weight_map\":{");
+        var offset: usize = 0;
+        const group_n = [_]usize{ 32, 48 };
+        const experts_per_group: usize = 2;
+        for (1..3) |layer| {
+            for (0..2) |g| {
+                for (0..9) |comp_i| {
+                    const comp: quant.Component = @fromBackingInt(@intCast(comp_i));
+                    const weight = comp_i % 3 == 0;
+                    const n = group_n[g];
+                    const bytes: usize = experts_per_group * (if (weight) 8 * 8 * n * 2 else 128 * 2);
+                    const kname = try std.fmt.allocPrint(a, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{
+                        layer,
+                        @tagName(quant.projectionOf(comp)),
+                        g,
+                        if (weight) "trellis" else if (comp_i % 3 == 1) "suh" else "svh",
+                    });
+                    defer a.free(kname);
+                    const shape = if (weight)
+                        try std.fmt.allocPrint(a, "{d},8,8,{d}", .{ experts_per_group, n })
+                    else
+                        try std.fmt.allocPrint(a, "{d},128", .{experts_per_group});
+                    defer a.free(shape);
+                    const sep = if (offset == 0) "" else ",";
+                    const item = try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{
+                        sep,
+                        kname,
+                        if (weight) "U16" else "F16",
+                        shape,
+                        offset,
+                        offset + bytes,
+                    });
+                    defer a.free(item);
+                    try header.appendSlice(a, item);
+                    const entry = try std.fmt.allocPrint(a, "{s}\"{s}\":\"grouped.safetensors\"", .{ sep, kname });
+                    defer a.free(entry);
+                    try index.appendSlice(a, entry);
+                    offset += bytes;
+                }
+            }
+        }
+        try header.append(a, '}');
+        try index.appendSlice(a, "}}");
+        const file = try a.alloc(u8, 8 + header.items.len + offset);
+        defer a.free(file);
+        std.mem.writeInt(u64, file[0..8], header.items.len, .little);
+        @memcpy(file[8..][0..header.items.len], header.items);
+        for (file[8 + header.items.len ..], 0..) |*byte, i| byte.* = @truncate((i *% 37) +% (i / 19) +% 7);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "grouped.safetensors", .data = file });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+    }
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+    const source_file = try tmp.dir.readFileAlloc(testing.io, "grouped.safetensors", a, .limited(1 << 20));
+    defer a.free(source_file);
+
+    const geometry: @import("../expert_plan.zig").Geometry = .{
+        .layers = 3,
+        .experts = 4,
+        .hidden = 128,
+        .intermediate = 128,
+        .first_moe_layer = 1,
+        .exl3_n = 48,
+    };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const whole = blk: {
+        var resident = try expert_stream.Engine.initWithOptions(a, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        defer resident.deinit();
+        break :blk resident.plan.cache_bytes;
+    };
+    var engine = try expert_stream.Engine.initWithOptions(a, path, geometry, whole / 2, s, .{ .layout = .exl3_k4, .io_workers = 2 });
+    defer engine.deinit();
+    try testing.expect(!engine.plan.resident);
+    const base_marks = fill_marks.live.load(.acquire);
+
+    // 1. Selective `startPrefillSplitFor` reads strictly fewer bytes than full-layer `startPrefillSplit`,
+    //    remaps valid experts cleanly, and fails closed (`error.ExpertBindingMissing`) on un-prefetched experts.
+    const sparse = [_]u16{ 0, 2, 0 };
+    const bytes_before_sparse = engine.fill_bytes_total;
+    try expert_prepare.startPrefillSplitFor(&engine, 1, &sparse);
+    {
+        var prep = try engine.finishPrefillSplitOn(&sparse, s);
+        defer prep.deinit();
+        try testing.expectEqual(sparse.len, prep.remapped.len);
+        try testing.expectEqual(prep.remapped[0], prep.remapped[2]);
+        try testing.expect(prep.remapped[0] != prep.remapped[1]);
+    }
+    const sparse_bytes = engine.fill_bytes_total - bytes_before_sparse;
+    try testing.expect(sparse_bytes > 0);
+    engine.drainPendingReaders();
+
+    // Fail-closed check: requesting expert 3 when only `{0, 2}` were prefetched MUST fail with ExpertBindingMissing.
+    try expert_prepare.startPrefillSplitFor(&engine, 1, &sparse);
+    try testing.expectError(error.ExpertBindingMissing, engine.finishPrefillSplitOn(&.{ 0, 3 }, s));
+    engine.drainPendingReaders();
+
+    // Compare against full-layer `startPrefillSplit` on cold layer 2 (same expert geometry): sparse < full.
+    const bytes_before_full = engine.fill_bytes_total;
+    try engine.startPrefillSplit(2);
+    {
+        var prep = try engine.finishPrefillSplitOn(&.{ 0, 1, 2, 3 }, s);
+        defer prep.deinit();
+        try testing.expectEqual(@as(usize, 4), prep.remapped.len);
+    }
+    const full_bytes = engine.fill_bytes_total - bytes_before_full;
+    try testing.expect(sparse_bytes < full_bytes);
+    engine.drainPendingReaders();
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 2. Tail-aliased borrowed layer (`li = 2`) with preloaded `KeptScales`:
+    //    `prepareBorrowedStaged` copies scales from RAM (0 scale SSD spans!), stages ONLY `grouped_union`
+    //    (`st.sets == 2`, `st.begun == .{0, 9}`), leaves `layer.slabs` in the arena tail 100% untouched,
+    //    and cancel / finish / SlabLeased rollback leave 0 wedged slabs and 0 leaked `fill_marks`.
+    try engine.keepScales();
+    try engine.preloadKeptScales();
+
+    const ap = engine.aliasPlan(2, null);
+    try testing.expect(ap.layer_count == 1 and ap.total_bytes > 0);
+    const tail = try a.alignedAlloc(u8, .fromByteUnits(expert_io.align_bytes), @intCast(ap.total_bytes));
+    defer a.free(tail);
+    const installed = try engine.installAliasedLayers(2, tail);
+    defer engine.releaseAliasedLayers();
+    try testing.expectEqual(@as(usize, 1), installed);
+    try testing.expect(engine.layers[2].aliased);
+
+    // Simulate active wide-arena tail lease: clear aliased layer's CPU caches and mark it borrowed.
+    const gl2 = engine.layers[2].grouped.?;
+    for (gl2.caches[0..gl2.caches_made]) |*cache| cache.reset();
+    engine.layers[2].borrowed = true;
+    defer engine.layers[2].borrowed = false;
+    try testing.expectEqual(gl2.groups.count, gl2.caches_made);
+
+    // 2a. Async `startPrefillSplit` on tail-aliased borrowed layer stages ONLY `grouped_union` (`begun[0] == 0`),
+    //     zero scale SSD spans (`spans[0].len == 0` thanks to `copyKeptScale`), and `cancelPrefillSplit` cleans up cleanly.
+    try engine.startPrefillSplit(2);
+    try testing.expect(engine.prefill_prep != null);
+    {
+        const st = engine.prefill_prep.?.staged orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 2), st.sets);
+        try testing.expectEqual(@as(usize, 0), st.begun[0]);
+        try testing.expectEqual(quant.component_count, st.begun[1]);
+        try testing.expectEqual(@as(usize, 0), st.spans[0].items.len);
+        try testing.expect(engine.prefill_prep.?.ragged == &gl2.union_ragged);
+    }
+    engine.cancelPrefillSplit();
+    for (engine.layers[2].slabs) |op| try testing.expect(op.slab.?.stateOf() != .filling);
+    for (engine.grouped_union) |op| try testing.expect(op.slab.?.stateOf() != .filling);
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 2b. Full async `startPrefillSplit` + `finishPrefillSplitOn` verifies exact expert bytes landed in `grouped_union`.
+    try engine.startPrefillSplit(2);
+    {
+        var prep = try engine.finishPrefillSplitOn(&.{ 0, 1, 2, 3 }, s);
+        defer prep.deinit();
+        try testing.expect(prep.ragged == &gl2.union_ragged);
+        try testing.expectEqual(@as(usize, 4), prep.remapped.len);
+        for ([_]u16{ 0, 1, 2, 3 }, prep.remapped) |expert, slot| {
+            const g = gl2.groups.groupOf(expert);
+            const pos_g = slot - gl2.union_base[g];
+            for (0..quant.component_count) |comp_i| {
+                const span = engine.store.spanAt(2, expert, comp_i);
+                const want = source_file[@intCast(span.offset)..][0..@intCast(span.len)];
+                try testing.expectEqualSlices(u8, want, gl2.unionRegion(&engine.grouped_union[comp_i], g, comp_i, pos_g)[0..want.len]);
+            }
+        }
+    }
+    engine.drainPendingReaders();
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 2c. Range-marked `prepareHostStagedRanged` on borrowed layer stages per rate group with 0 scale spans & clean end.
+    {
+        var prep = try engine.prepareHostStagedRanged(2, &sparse);
+        defer prep.deinit();
+        const st = prep.staged orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(@as(usize, 2), st.sets);
+        try testing.expectEqual(@as(usize, 0), st.begun[0]);
+        try testing.expectEqual(quant.component_count, st.begun[1]);
+        try testing.expectEqual(@as(usize, 0), st.spans[0].items.len);
+        try testing.expect(prep.ragged == &gl2.union_ragged);
+        try engine.stageScales(&prep);
+        for (0..st.groups) |g| try engine.stageGroup(&prep, g);
+        try engine.stageEnd(&prep);
+    }
+    engine.drainPendingReaders();
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+
+    // 2d. `SlabLeased` mid-acquisition on `grouped_union[3]` leaves 0 slabs wedged in `.filling` and 0 leaked marks.
+    const blocker_slab = engine.grouped_union[3].slab.?;
+    _ = try blocker_slab.tryBeginFill();
+    _ = try blocker_slab.publish();
+    const blocker_lease = try blocker_slab.lease();
+    try testing.expectError(error.SlabLeased, engine.prepareHostStagedRanged(2, &sparse));
+    for (engine.layers[2].slabs) |op| try testing.expect(op.slab.?.stateOf() != .filling);
+    for (engine.grouped_union) |op| try testing.expect(op.slab.?.stateOf() != .filling);
+    try testing.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try blocker_slab.release(blocker_lease);
+    try blocker_slab.retire();
+}
