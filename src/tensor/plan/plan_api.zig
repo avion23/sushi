@@ -426,6 +426,8 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         fail_install: bool = false,
         fail_unalias: bool = false,
         install_zero: bool = false,
+        acquire_calls: u32 = 0,
+        release_calls: u32 = 0,
         release_layers_calls: u32 = 0,
         unalias_to_owned_calls: u32 = 0,
 
@@ -446,11 +448,13 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
             return 1;
         }
         pub fn acquireAliasLease(self: *@This()) !void {
+            self.acquire_calls += 1;
             if (MockCore.tail_leased) return;
             self.borrowed = true;
             MockCore.tail_leased = true;
         }
         pub fn releaseAliasLease(self: *@This()) !void {
+            self.release_calls += 1;
             // Mirror real core.arenaReturnLease: must not be called while arena execution is still active!
             if (MockPlan.session.mode == .narrow or MockPlan.session.mode == .wide)
                 return MockCore.refusing("lease returned inside execution", error.TensorUnsupported);
@@ -668,6 +672,72 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     }
     MockCore.suspended = false;
     try host.releaseAliasLease();
+
+    // 9f. beginWideBandWith(..., .unaliased): skips acquireAliasLease/releaseAliasLease completely and enforces Layout.keep ceiling.
+    {
+        const unaliased_cap = host.unaliasedScratchBytes();
+        try t.expectEqual(std.mem.alignBackward(u64, MockCore.last_layout.?.keep.?, 256), unaliased_cap);
+        try t.expect(unaliased_cap < MockCore.last_layout.?.g);
+        const acq0 = eng.acquire_calls;
+        const rel0 = eng.release_calls;
+        try t.expect(!MockCore.tail_leased);
+        try t.expect(!eng.borrowed);
+
+        // Happy path inside unaliased prefix: zero acquire/release calls, tail stays unleased.
+        {
+            var w = try host.beginWideBandWith(region.wide_band_limit, .unaliased);
+            defer w.deinit();
+            try MockCore.wideAllocCheck(unaliased_cap);
+            try t.expectError(error.PlanNeedsLease, MockCore.wideAllocCheck(unaliased_cap + 256));
+            try w.finish();
+        }
+        try t.expectEqual(acq0, eng.acquire_calls);
+        try t.expectEqual(rel0, eng.release_calls);
+        try t.expect(!MockCore.tail_leased);
+        try t.expect(!eng.borrowed);
+
+        // Abort (deinit without finish) and PlanEscape (endWide failure) also skip releaseAliasLease when unleased.
+        {
+            var w = try host.beginWideBandWith(region.wide_band_limit, .unaliased);
+            defer w.deinit();
+        }
+        try t.expectEqual(acq0, eng.acquire_calls);
+        try t.expectEqual(rel0, eng.release_calls);
+        MockCore.fail_end_wide = true;
+        {
+            var w = try host.beginWideBandWith(region.wide_band_limit, .unaliased);
+            defer w.deinit();
+            try t.expectError(error.PlanEscape, w.finish());
+        }
+        MockCore.fail_end_wide = false;
+        try t.expectEqual(acq0, eng.acquire_calls);
+        try t.expectEqual(rel0, eng.release_calls);
+
+        // If a prior wide chunk already holds the tail lease, .unaliased keeps it on finish() and still unwinds on abort.
+        {
+            var w0 = try host.beginWide();
+            defer w0.deinit();
+            try w0.finish();
+        }
+        try t.expect(MockCore.tail_leased);
+        const acq1 = eng.acquire_calls;
+        const rel1 = eng.release_calls;
+        {
+            var w1 = try host.beginWideBandWith(region.wide_band_limit, .unaliased);
+            defer w1.deinit();
+            try w1.finish();
+        }
+        try t.expectEqual(acq1, eng.acquire_calls);
+        try t.expectEqual(rel1, eng.release_calls);
+        try t.expect(MockCore.tail_leased);
+        {
+            var w2 = try host.beginWideBandWith(region.wide_band_limit, .unaliased);
+            defer w2.deinit();
+        }
+        try t.expectEqual(acq1, eng.acquire_calls);
+        try t.expectEqual(rel1 + 1, eng.release_calls);
+        try t.expect(!MockCore.tail_leased);
+    }
 
     // 10. deinit() unaliases, destroys narrow arena, and releases wide arena refcount (and is idempotent).
     host.deinit();

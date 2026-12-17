@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("../mlx.zig");
 const mlx_pages = @import("../mlx_pages.zig");
 const core = @import("../tensor/core.zig");
+const pool_class = @import("../tensor/pool_class.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
@@ -20,6 +21,7 @@ const dsv41_forward = @import("dsv41_forward.zig");
 const dsv41_kernels = @import("dsv41_kernels.zig");
 const mla = @import("dsv41_mla.zig");
 const store_mod = @import("dsv41_store.zig");
+const wide_bytes = @import("dsv41_wide_bytes.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const expert_stream = @import("../expert_stream.zig");
@@ -1677,6 +1679,44 @@ pub fn wide(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.Vision
     return wideAhead(m, ids, want, vision, &.{});
 }
 
+/// Conservative scratch ceiling (bytes) required for a wide forward of `rows` rows under `p`.
+/// Returns `null` when no guaranteed upper bound exists (e.g. `rows > p.region_rows`, `has_vision` without a
+/// cached `wide_cache` entry, or missing `wide_arms`), so callers conservatively acquire the tail alias lease.
+pub fn wideScratchUpperBound(m: *const Model, p: *const Plans, rows: usize, want: ?Want, has_vision: bool) ?u64 {
+    if (rows == 0 or (p.region_rows > 0 and rows > p.region_rows)) return null;
+    if (p.region_rows == 0 and rows > exl3.kernels.DECODE_ROWS_MAX) return null;
+    if (p.wide_cache.get(rows)) |cached| {
+        return plan.region.withWideHeadroom(cached, p.alignment).scratch;
+    }
+    if (has_vision or m.cfg.wide_arms == null) return null;
+    if (want == .all and m.ced_split != null and rows > m.cfg.window) return null;
+    const raw = wide_bytes.bytes(&m.cfg, rows, p.reach);
+    const head_bytes: u64 = if (want) |w| blk: {
+        const head_rows: u64 = if (w == .all) rows else 1;
+        break :blk pool_class.poolBytes(@intCast(head_rows * m.cfg.dim * 2)) +|
+            pool_class.poolBytes(@intCast(head_rows * m.cfg.hc_mult * m.cfg.dim * 2)) +|
+            2 *| pool_class.poolBytes(@intCast(head_rows * m.cfg.vocab * 4));
+    } else 0;
+    const dspark_bytes: u64 = if (m.dspark != null)
+        2 *| @as(u64, m.cfg.dspark.n_targets) *| pool_class.poolBytes(@intCast(@as(u64, rows) * m.cfg.dim * 2))
+    else
+        0;
+    const guard_bytes: u64 = p.guard *| @as(u64, m.cfg.layers) *| 64;
+    return plan.region.withWideHeadroom(.{
+        .scratch = raw +| head_bytes +| dspark_bytes +| guard_bytes,
+        .host = 0,
+    }, p.alignment).scratch;
+}
+
+/// Selects `.unaliased` when the shared wide arena has a tail alias (`Layout.keep != null`), no lease is currently
+/// held, and `wideScratchUpperBound` fits strictly inside `p.host.unaliasedScratchBytes()`.
+pub fn wideLeaseFor(m: *const Model, p: *const Plans, rows: usize, want: ?Want, has_vision: bool) arena_host.WideLease {
+    const l = core.arenaLayout() orelse return .lease;
+    if (l.keep == null or p.host.leaseHeld()) return .lease;
+    const need = wideScratchUpperBound(m, p, rows, want, has_vision) orelse return .lease;
+    return if (need <= p.host.unaliasedScratchBytes()) .unaliased else .lease;
+}
+
 /// Executes a wide prefill chunk inside the measured wide region on the shared arena, chaining `ahead` rows.
 pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionRows, ahead: []const u32) !mlx.mlx_array {
     const armed = m.arm(.prefill);
@@ -1687,7 +1727,8 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     const region = try ForwardRegion.begin(m, forwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_weights.SPAN, vision, ahead);
-    var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
+    const lease = wideLeaseFor(m, p, ids.len, want, vision != null);
+    var wide_guard = try p.host.beginWideBandWith(plan.region.wide_band_limit, lease);
     defer wide_guard.deinit();
     const logits = blk: {
         const scope = try GemmScope.begin();
@@ -1732,7 +1773,8 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
     const region = try ForwardRegion.begin(m, forwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.extendState(m, ids, dsv41_weights.SPAN, vision, ahead);
-    var wide_guard = try p.host.beginWideBand(plan.region.wide_band_limit);
+    const lease = wideLeaseFor(m, p, ids.len, null, vision != null);
+    var wide_guard = try p.host.beginWideBandWith(plan.region.wide_band_limit, lease);
     defer wide_guard.deinit();
     {
         const scope = try GemmScope.begin();
@@ -3583,4 +3625,46 @@ test "dsv41_plan moeI8Bm32WarmEdges covers both grid_yx arms of bm32_bn64 (#1104
     // Below bm32_bn64 or on Class.d (M5 Ultra skips bm32_bn64): no extra probes.
     try t.expectEqual([2]usize{ 0, 0 }, moeI8Bm32WarmEdges(1024, 384, 6, .c));
     try t.expectEqual([2]usize{ 0, 0 }, moeI8Bm32WarmEdges(2048, 384, 6, .d));
+}
+
+test "dsv41_plan wideLeaseFor uses .unaliased for small wide prompts fitting Layout.keep and falls back to .lease past it" {
+    const t = std.testing;
+    var c = try cfg_mod.releaseStqForTest();
+    c.wide_arms = .of(true, true);
+    var m: Model = undefined;
+    m.cfg = c;
+    m.dspark = null;
+    m.ced_split = c.cedSplit();
+
+    var p: Plans = .{
+        .gpa = t.allocator,
+        .reach = 32768,
+        .region_rows = 4096,
+        .alignment = plan.region.default_alignment,
+        .guard = 0,
+    };
+    defer p.deinit();
+
+    // Verify exact upper bound at p31 (rows = 31 < DENSE_I8_FAST_MIN_ROWS = 32) fits inside the 48 GiB
+    // narrow-headroom Layout.keep (63,351 KB = 64,871,424 B).
+    const need31 = wideScratchUpperBound(&m, &p, 31, .last, false) orelse return error.TestUnexpectedResult;
+    const keep_48g: u64 = 63351 << 10;
+    try t.expect(need31 <= keep_48g);
+
+    // Mount a host-backed mapped arena with Layout.keep = keep_48g and verify wideLeaseFor selects .unaliased.
+    const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const keep_aligned = std.mem.alignForward(u64, keep_48g, page);
+    try core.arenaFor(.{ .g = keep_aligned + page, .h = page, .keep = keep_aligned });
+    defer core.arenaRelease() catch {};
+
+    try t.expectEqual(arena_host.WideLease.unaliased, wideLeaseFor(&m, &p, 31, .last, false));
+    try t.expectEqual(arena_host.WideLease.unaliased, wideLeaseFor(&m, &p, 31, null, false));
+    // Vision splices, unprobed width > region_rows, or an already-held lease conservatively pick .lease.
+    try t.expectEqual(arena_host.WideLease.lease, wideLeaseFor(&m, &p, 31, .last, true));
+    try t.expectEqual(arena_host.WideLease.lease, wideLeaseFor(&m, &p, p.region_rows + 1, .last, false));
+
+    // When Layout.keep is smaller than need31, wideLeaseFor must select .lease so wideAhead never hits PlanNeedsLease.
+    try core.arenaRelease();
+    try core.arenaFor(.{ .g = keep_aligned + page, .h = page, .keep = 4 << 20 });
+    try t.expectEqual(arena_host.WideLease.lease, wideLeaseFor(&m, &p, 31, .last, false));
 }

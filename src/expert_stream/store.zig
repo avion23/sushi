@@ -349,8 +349,8 @@ pub fn profiledAllotForVisits(
         // (`buildFullLayerResidentMaps`) on both looped and non-looped profiled loads within the same cache budget.
         full[r] = g.allBytes(geometry.hidden, geometry.intermediate);
         mean[r] = raw_full / geometry.kept();
-        // A quarter of the uniform share keeps a cold layer from thrashing on a prompt unlike the calibration routes.
-        floor[r] = @max(g.floorBytes(geometry.hidden, geometry.intermediate), uniform / 4);
+        // Half of the uniform share keeps a cold layer from thrashing on a prompt unlike the calibration routes.
+        floor[r] = @max(g.floorBytes(geometry.hidden, geometry.intermediate), uniform / 2);
         r += 1;
     }
     const counts: ?[]const []const u64 = if (profile_opt) |p| p.counts else null;
@@ -565,6 +565,66 @@ test "expert stream profiledAllotForVisits: non-loop full layer includes padByte
     defer t.allocator.free(out);
     try t.expectEqual(full_with_pad, out[0]);
     try t.expect(out[0] + out[1] <= 10 * expert_bytes);
+}
+
+test "expert stream profiledAllotForVisits: enforces uniform / 2 floor on cold layers when profile gives zero tail hits" {
+    const t = std.testing;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Layer 0 takes all calibrated hits; layer 1 has 0 hits everywhere, so without a uniform/2 floor it would collapse.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = plan_mod.cache_profile_file,
+        .data = "{\"version\":1,\"layers\":[[1000,1000,1000,1000,1000,1000,0],[0,0,0,0,0,0,0]]}",
+    });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var lg: quant.LayerGroups = .{ .count = 2, .align_bytes = 16384 };
+    lg.base[0..2].* = .{ 0, 3 };
+    lg.experts[0..2].* = .{ 3, 3 };
+    lg.n[0] = .{ 48, 48, 48 };
+    lg.n[1] = .{ 32, 32, 32 };
+
+    const geometry: Geometry = .{ .layers = 2, .experts = 6, .hidden = 1024, .intermediate = 1024, .first_moe_layer = 0 };
+    var raw_full: u64 = 0;
+    for (0..lg.count) |gi| raw_full += @as(u64, lg.keptOf(gi)) * lg.expertBytes(gi, geometry.hidden, geometry.intermediate);
+    var layer_groups = [_]quant.LayerGroups{ lg, lg };
+    const qstore: quant.QuantStore = .{
+        .allocator = t.allocator,
+        .geometry = geometry,
+        .layout = .exl3_k4,
+        .files = &.{},
+        .spans = &.{},
+        .slot_bytes = @splat(0),
+        .rows = @splat(0),
+        .cols = @splat(0),
+        .dtypes = @splat(.u16),
+        .geoms = @splat(.{ .bits = 4, .group_size = 16 }),
+        .layer_groups = &layer_groups,
+    };
+    const store: ExpertStore = .{
+        .allocator = t.allocator,
+        .geometry = geometry,
+        .files = &.{},
+        .spans = &.{},
+        .quantized = qstore,
+    };
+    const expert_bytes = raw_full / geometry.kept();
+    const uniform = 4 * expert_bytes;
+    const plan: plan_mod.CachePlan = .{
+        .slots_per_layer = 4,
+        .expert_bytes = expert_bytes,
+        .cache_bytes = 8 * expert_bytes,
+        .workspace_bytes = 0,
+        .bounce_bytes = 0,
+        .layer_bytes = uniform,
+        .prefill_peak_bytes = 0,
+    };
+    const out = (try profiledAllotForVisits(t.allocator, path, &store, geometry, plan, null)).?;
+    defer t.allocator.free(out);
+    try t.expect(out[1] >= uniform / 2);
+    try t.expect(out[0] + out[1] <= 8 * expert_bytes);
 }
 
 test "ExpertStore.maxSpanBytes uses strided on-disk file length for TP slices" {

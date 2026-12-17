@@ -1160,6 +1160,35 @@ test "arena tail lease: PlanNeedsLease, arenaTakeLease, ReadsFillingSlab, arenaR
     return error.TestUnexpectedResult;
 }
 
+test "arena_host: unaliased wide band skips tail lease and fails loud with PlanNeedsLease past unaliasedScratchBytes" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const plan_api = @import("plan/plan_api.zig");
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    try core.arenaFor(.{ .g = 2 * page, .h = page, .keep = page });
+    defer core.arenaRelease() catch {};
+
+    const tail = try core.arenaBindTail();
+    defer core.arenaUnbindTail();
+    @memset(tail, 0x5A);
+
+    const host: plan_api.arena_host.ArenaHost = .{ .has_arena = true, .keep_g = page, .alias_bytes = page };
+    try t.expectEqual(@as(u64, page), host.unaliasedScratchBytes());
+    try t.expect(!core.arenaLeaseHeld());
+
+    // Wide execution in `.unaliased` mode places scratch within `[0..keep)` without acquiring the tail lease,
+    // and fails loud (`error.PlanNeedsLease`) on any ask pushing past `unaliasedScratchBytes()` without touching tail.
+    var wg = try host.beginWideBandWith(plan_api.region.wide_band_limit, .unaliased);
+    defer wg.deinit();
+    try t.expect(!core.arenaLeaseHeld());
+
+    const head = try core.fresh(.uint8, &.{page});
+    defer core.release(head);
+    try t.expectError(error.PlanNeedsLease, core.fresh(.uint8, &.{256}));
+    try t.expect(!core.arenaLeaseHeld());
+    for (tail) |b| try t.expectEqual(@as(u8, 0x5A), b);
+}
+
 test "arena tail binding: refuses arenaDrop UAF on resize and refuses double-aliasing by a second borrower" {
     const t = std.testing;
     try mlx.requireGpu();
