@@ -741,6 +741,152 @@ test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long 
     }
 }
 
+test "dsv41 topk fold: multi-tile fold, prev null/non-null, and topk_tg width sweep" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const saved_tg = sel.topk_tg;
+    defer sel.topk_tg = saved_tg;
+
+    const L: usize = 3;
+    const tile: usize = 2048;
+    const nb: usize = 3 * tile;
+    const k: usize = 512;
+    var prng = std.Random.DefaultPrng.init(0x70f1);
+    const rnd = prng.random();
+    const h = try testing.allocator.alloc(f32, L * nb);
+    defer testing.allocator.free(h);
+    // Row 0: normal floats. Row 1: small discrete levels so ties cross every tile boundary.
+    // Row 2: constant ties with -inf holes and late large values in the last tile.
+    for (h[0..nb]) |*v| v.* = rnd.floatNorm(f32);
+    for (h[nb .. 2 * nb], 0..) |*v, i| v.* = @floatFromInt((i * 37) % 19);
+    h[nb + 50] = -std.math.inf(f32);
+    h[2 * nb - 3] = 100.0;
+    @memset(h[2 * nb ..][0..nb], 1.0);
+    @memset(h[2 * nb ..][0 .. nb / 4], -std.math.inf(f32));
+    for (h[3 * nb - 6 ..][0..6], 0..) |*v, i| v.* = 9.0 + @as(f32, @floatFromInt(i));
+
+    const want = blk: {
+        mlx.engine.enabled = false;
+        var ref_sc = Scope.plain(testing.allocator, mlx.gpuStream());
+        defer ref_sc.deinit();
+        try probeTopk(ref_sc.s);
+        const full = try ref_sc.floats(h, &.{ ci(L), ci(nb) });
+        break :blk try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndices(&ref_sc, full, k)));
+    };
+    defer testing.allocator.free(want);
+
+    for ([_]bool{ false, true }) |use_cooler| {
+        mlx.engine.enabled = use_cooler;
+        const strm = if (use_cooler) mlx.engine.stream() else mlx.gpuStream();
+        const host = mlx.engine.enter(strm);
+        defer host.end();
+        var sc = Scope.plain(testing.allocator, strm);
+        defer sc.deinit();
+        sel.topk_tg = 1024;
+        try probeTopk(strm);
+
+        var prev: ?sel.FoldOut = null;
+        defer if (prev) |p| {
+            _ = mlx.mlx_array_free(p.ids);
+            _ = mlx.mlx_array_free(p.vals);
+        };
+        const tile_buf = try testing.allocator.alloc(f32, L * tile);
+        defer testing.allocator.free(tile_buf);
+        var t0: usize = 0;
+        while (t0 < nb) : (t0 += tile) {
+            for (0..L) |r| @memcpy(tile_buf[r * tile ..][0..tile], h[r * nb + t0 ..][0..tile]);
+            const sl = try sc.floats(tile_buf, &.{ ci(L), ci(tile) });
+            const is_last = t0 + tile >= nb;
+            if (is_last) {
+                const f_ref = try sel.topkFold(strm, sl, prev, t0, k);
+                defer _ = mlx.mlx_array_free(f_ref.ids);
+                defer _ = mlx.mlx_array_free(f_ref.vals);
+                const ids_only = try sel.topkFoldIds(strm, sl, prev, t0, k);
+                defer _ = mlx.mlx_array_free(ids_only);
+                const got_ids = try sc_mod.hostI32(f_ref.ids);
+                const got_vals = try sc_mod.hostF32(f_ref.vals);
+                try testing.expectEqualSlices(i32, want, got_ids);
+                try testing.expectEqualSlices(i32, got_ids, try sc_mod.hostI32(ids_only));
+                for (0..L) |r| for (0..k) |j| {
+                    const id: usize = @intCast(got_ids[r * k + j]);
+                    try testing.expectEqual(@as(u32, @bitCast(h[r * nb + id])), @as(u32, @bitCast(got_vals[r * k + j])));
+                };
+
+                // First-tile (`prev == null`) parity for both `n_tile > k` and `n_tile <= k` with non-zero base.
+                const one_ref = try sel.topkFold(strm, sl, null, t0, k);
+                defer _ = mlx.mlx_array_free(one_ref.ids);
+                defer _ = mlx.mlx_array_free(one_ref.vals);
+                const one_ids = try sel.topkFoldIds(strm, sl, null, t0, k);
+                defer _ = mlx.mlx_array_free(one_ids);
+                try testing.expectEqualSlices(i32, try sc_mod.hostI32(one_ref.ids), try sc_mod.hostI32(one_ids));
+
+                const small = try sc.floats(tile_buf[0 .. L * 128], &.{ ci(L), 128 });
+                const small_ref = try sel.topkFold(strm, small, null, 64, k);
+                defer _ = mlx.mlx_array_free(small_ref.ids);
+                defer _ = mlx.mlx_array_free(small_ref.vals);
+                const small_ids = try sel.topkFoldIds(strm, small, null, 64, k);
+                defer _ = mlx.mlx_array_free(small_ids);
+                const sm_ids = try sc_mod.hostI32(small_ref.ids);
+                try testing.expectEqualSlices(i32, sm_ids, try sc_mod.hostI32(small_ids));
+                for (0..L) |r| for (0..128) |j| try testing.expectEqual(@as(i32, @intCast(64 + j)), sm_ids[r * 128 + j]);
+            } else {
+                const next = try sel.topkFold(strm, sl, prev, t0, k);
+                if (prev) |p| {
+                    _ = mlx.mlx_array_free(p.ids);
+                    _ = mlx.mlx_array_free(p.vals);
+                }
+                prev = next;
+            }
+        }
+    }
+
+    // Width independence across every catalogued TG rung up to the GPU's granted width.
+    {
+        mlx.engine.enabled = true;
+        const strm = mlx.engine.stream();
+        const host = mlx.engine.enter(strm);
+        defer host.end();
+        var sc = Scope.plain(testing.allocator, strm);
+        defer sc.deinit();
+        sel.topk_tg = 1024;
+        try probeTopk(strm);
+        const widest = sel.topk_tg;
+        const t0_buf = try testing.allocator.alloc(f32, L * tile);
+        defer testing.allocator.free(t0_buf);
+        const t1_buf = try testing.allocator.alloc(f32, L * tile);
+        defer testing.allocator.free(t1_buf);
+        for (0..L) |r| {
+            @memcpy(t0_buf[r * tile ..][0..tile], h[r * nb ..][0..tile]);
+            @memcpy(t1_buf[r * tile ..][0..tile], h[r * nb + tile ..][0..tile]);
+        }
+        const s0 = try sc.floats(t0_buf, &.{ ci(L), ci(tile) });
+        const s1 = try sc.floats(t1_buf, &.{ ci(L), ci(tile) });
+        const f0_base = try sel.topkFold(strm, s0, null, 0, k);
+        defer _ = mlx.mlx_array_free(f0_base.ids);
+        defer _ = mlx.mlx_array_free(f0_base.vals);
+        const f1_base = try sel.topkFold(strm, s1, f0_base, tile, k);
+        defer _ = mlx.mlx_array_free(f1_base.ids);
+        defer _ = mlx.mlx_array_free(f1_base.vals);
+        const want_2tile = try testing.allocator.dupe(i32, try sc_mod.hostI32(f1_base.ids));
+        defer testing.allocator.free(want_2tile);
+        for ([_]usize{ 32, 64, 128, 256, 512, 1024 }) |w| {
+            if (w > widest) continue;
+            sel.topk_tg = w;
+            const f0 = try sel.topkFold(strm, s0, null, 0, k);
+            defer _ = mlx.mlx_array_free(f0.ids);
+            defer _ = mlx.mlx_array_free(f0.vals);
+            const f1 = try sel.topkFold(strm, s1, f0, tile, k);
+            defer _ = mlx.mlx_array_free(f1.ids);
+            defer _ = mlx.mlx_array_free(f1.vals);
+            const f1_ids = try sel.topkFoldIds(strm, s1, f0, tile, k);
+            defer _ = mlx.mlx_array_free(f1_ids);
+            try testing.expectEqualSlices(i32, want_2tile, try sc_mod.hostI32(f1.ids));
+            try testing.expectEqualSlices(i32, want_2tile, try sc_mod.hostI32(f1_ids));
+        }
+    }
+}
+
 test "dsv41 dense f32x: the product is no further from the f64 truth than the widened f32 matmul" {
     try mlx.requireGpu();
     var sc = Scope.plain(testing.allocator, mlx.gpuStream());
@@ -2141,7 +2287,7 @@ test "dsv41 topk: the load's probe launches every top-k kernel, so one the GPU g
         mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
         mlx.engine.kernel.grant_cap_name = "";
     }
-    for ([_][]const u8{ "sushi_topk_below", "sushi_topk_chunk", "sushi_topk_merge", "sushi_topk" }) |name| {
+    for ([_][]const u8{ "sushi_topk_below", "sushi_topk_chunk", "sushi_topk_merge", "sushi_topk_fold", "sushi_topk_fold_ids", "sushi_topk" }) |name| {
         sel.topk_tg = 1024;
         mlx.engine.kernel.grant_cap = 512;
         mlx.engine.kernel.grant_cap_name = name;
@@ -3116,6 +3262,29 @@ test "dsv41 metallib: FC specs resolve valid parameters, reject OOB, and hold PS
             .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         };
         try testing.expect(!catalog.resolve("sushi_index_tile", &tile_ins, &.{.float32}, &targs, &res));
+    }
+    const fold_ins = [_]catalog.RuntimeInput{
+        .{ .name = "scores", .dtype = .float32 },
+        .{ .name = "prev_ids", .dtype = .int32 },
+        .{ .name = "prev_vals", .dtype = .float32 },
+        .{ .name = "kk", .dtype = .int32 },
+    };
+    for ([_]i32{ 32, 64, 128, 256, 512, 1024 }) |tg_ok| {
+        const targs = [_]catalog.RuntimeTarg{.{ .name = "TG", .value = .{ .int = tg_ok } }};
+        try testing.expect(catalog.resolve("sushi_topk_fold", &fold_ins, &.{ .int32, .float32 }, &targs, &res));
+        try checkPso(dev, lib, &res, 512);
+        try testing.expect(catalog.resolve("sushi_topk_fold_ids", &fold_ins, &.{.int32}, &targs, &res));
+        try checkPso(dev, lib, &res, 512);
+    }
+    for ([_]i32{ 0, 16, 48, 2048 }) |tg_bad| {
+        const targs = [_]catalog.RuntimeTarg{.{ .name = "TG", .value = .{ .int = tg_bad } }};
+        try testing.expect(!catalog.resolve("sushi_topk_fold", &fold_ins, &.{ .int32, .float32 }, &targs, &res));
+        try testing.expect(!catalog.resolve("sushi_topk_fold_ids", &fold_ins, &.{.int32}, &targs, &res));
+    }
+    {
+        const targs = [_]catalog.RuntimeTarg{.{ .name = "TG", .value = .{ .int = 512 } }};
+        try testing.expect(!catalog.resolve("sushi_topk_fold", &fold_ins, &.{.int32}, &targs, &res));
+        try testing.expect(!catalog.resolve("sushi_topk_fold_ids", &fold_ins, &.{ .int32, .float32 }, &targs, &res));
     }
     if (nax_gate.verifyQmmNaxAvailable()) {
         const mix_nax_ins = [_]catalog.RuntimeInput{

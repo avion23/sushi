@@ -120,7 +120,9 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
     index rows are made at the request's last row before its first chunk (`dsv41_model.bindRequest`; a store no request bound grows by a sixteenth, `rows_grow_div`); decode is the one-row case of the same code.
 - **Indexer top-k, streamed** (`indexStream`): a wide span (more than 16 rows) with more index keys than one tile
   (`index_stream_tile`, 32768) scores one tile of keys at a time with the matrix kernel (unpacking only that tile) and folds
-  each tile's top-k into a running top-k, so no `[rows, keys]` scores exist. The candidate source folds its block maxima
+  each tile's scores into a running top-k, so no `[rows, keys]` scores exist: on GPU `sushi_topk_fold`
+  (`sushi_topk_fold_ids` without the values on the final tile) selects over `prev_vals ++ scores` in one pass a row,
+  elsewhere a tile's top-k joins the running one and is re-selected. The candidate source folds its block maxima
   the same way into its mask, and later layers mask each tile with theirs. The picks are the whole row's, order and ties
   included: the running ids precede the tile's, so the merged row's ties go to the lower id as `sushi_topk` does. A
   tile scores the bits of the whole list's columns (`indexScoresTile` takes the tile's key offset, a multiple of the
