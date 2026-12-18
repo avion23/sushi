@@ -756,9 +756,14 @@ test "dsv41 topk fold: multi-tile fold, prev null/non-null, and topk_tg width sw
     const rnd = prng.random();
     const h = try testing.allocator.alloc(f32, L * nb);
     defer testing.allocator.free(h);
-    // Row 0: normal floats. Row 1: small discrete levels so ties cross every tile boundary.
+    // Row 0: normal floats with distinct NaN payloads across tiles and -0.0/+0.0 ties.
+    // Row 1: small discrete levels so ties cross every tile boundary.
     // Row 2: constant ties with -inf holes and late large values in the last tile.
     for (h[0..nb]) |*v| v.* = rnd.floatNorm(f32);
+    h[17] = @bitCast(@as(u32, 0x7fc0_1234));
+    h[2 * tile + 9] = @bitCast(@as(u32, 0x7fc0_5678));
+    h[33] = -0.0;
+    h[tile + 33] = 0.0;
     for (h[nb .. 2 * nb], 0..) |*v, i| v.* = @floatFromInt((i * 37) % 19);
     h[nb + 50] = -std.math.inf(f32);
     h[2 * nb - 3] = 100.0;
@@ -775,6 +780,19 @@ test "dsv41 topk fold: multi-tile fold, prev null/non-null, and topk_tg width sw
         break :blk try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndices(&ref_sc, full, k)));
     };
     defer testing.allocator.free(want);
+
+    const want_2tile = blk: {
+        mlx.engine.enabled = false;
+        var ref_sc = Scope.plain(testing.allocator, mlx.gpuStream());
+        defer ref_sc.deinit();
+        try probeTopk(ref_sc.s);
+        const two_buf = try testing.allocator.alloc(f32, L * 2 * tile);
+        defer testing.allocator.free(two_buf);
+        for (0..L) |r| @memcpy(two_buf[r * 2 * tile ..][0 .. 2 * tile], h[r * nb ..][0 .. 2 * tile]);
+        const two = try ref_sc.floats(two_buf, &.{ ci(L), ci(2 * tile) });
+        break :blk try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndices(&ref_sc, two, k)));
+    };
+    defer testing.allocator.free(want_2tile);
 
     for ([_]bool{ false, true }) |use_cooler| {
         mlx.engine.enabled = use_cooler;
@@ -813,13 +831,29 @@ test "dsv41 topk fold: multi-tile fold, prev null/non-null, and topk_tg width sw
                     try testing.expectEqual(@as(u32, @bitCast(h[r * nb + id])), @as(u32, @bitCast(got_vals[r * k + j])));
                 };
 
-                // First-tile (`prev == null`) parity for both `n_tile > k` and `n_tile <= k` with non-zero base.
+                // First-tile (`prev == null`) parity against `topkIndices(sl, k) + t0` for `n_tile > k`,
+                // plus `n_tile <= k` with non-zero base and empty `k == 0` guard.
+                const one_want = try sc_mod.hostI32(try topkIndices(&sc, sl, k));
                 const one_ref = try sel.topkFold(strm, sl, null, t0, k);
                 defer _ = mlx.mlx_array_free(one_ref.ids);
                 defer _ = mlx.mlx_array_free(one_ref.vals);
                 const one_ids = try sel.topkFoldIds(strm, sl, null, t0, k);
                 defer _ = mlx.mlx_array_free(one_ids);
-                try testing.expectEqualSlices(i32, try sc_mod.hostI32(one_ref.ids), try sc_mod.hostI32(one_ids));
+                const got_one = try sc_mod.hostI32(one_ref.ids);
+                for (one_want, got_one) |w_id, g_id| try testing.expectEqual(w_id + @as(i32, @intCast(t0)), g_id);
+                try testing.expectEqualSlices(i32, got_one, try sc_mod.hostI32(one_ids));
+
+                const zero_k = try sel.topkFold(strm, sl, null, t0, 0);
+                defer _ = mlx.mlx_array_free(zero_k.ids);
+                defer _ = mlx.mlx_array_free(zero_k.vals);
+                const zero_k_ids = try sel.topkFoldIds(strm, sl, null, t0, 0);
+                defer _ = mlx.mlx_array_free(zero_k_ids);
+                try mlx.check(mlx.mlx_array_eval(zero_k.ids));
+                try mlx.check(mlx.mlx_array_eval(zero_k.vals));
+                try mlx.check(mlx.mlx_array_eval(zero_k_ids));
+                try testing.expectEqual(@as(usize, 0), mlx.mlx_array_size(zero_k.ids));
+                try testing.expectEqual(@as(usize, 0), mlx.mlx_array_size(zero_k.vals));
+                try testing.expectEqual(@as(usize, 0), mlx.mlx_array_size(zero_k_ids));
 
                 const small = try sc.floats(tile_buf[0 .. L * 128], &.{ ci(L), 128 });
                 const small_ref = try sel.topkFold(strm, small, null, 64, k);
@@ -862,14 +896,6 @@ test "dsv41 topk fold: multi-tile fold, prev null/non-null, and topk_tg width sw
         }
         const s0 = try sc.floats(t0_buf, &.{ ci(L), ci(tile) });
         const s1 = try sc.floats(t1_buf, &.{ ci(L), ci(tile) });
-        const f0_base = try sel.topkFold(strm, s0, null, 0, k);
-        defer _ = mlx.mlx_array_free(f0_base.ids);
-        defer _ = mlx.mlx_array_free(f0_base.vals);
-        const f1_base = try sel.topkFold(strm, s1, f0_base, tile, k);
-        defer _ = mlx.mlx_array_free(f1_base.ids);
-        defer _ = mlx.mlx_array_free(f1_base.vals);
-        const want_2tile = try testing.allocator.dupe(i32, try sc_mod.hostI32(f1_base.ids));
-        defer testing.allocator.free(want_2tile);
         for ([_]usize{ 32, 64, 128, 256, 512, 1024 }) |w| {
             if (w > widest) continue;
             sel.topk_tg = w;
