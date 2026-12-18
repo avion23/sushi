@@ -16,14 +16,6 @@ pub fn checkpointsRequired(_: *const @import("../model.zig").ModelConfig) bool {
 }
 pub const checkpoint_stride: usize = 4096;
 
-pub fn requestCheckpointStride() usize {
-    return checkpoint_stride;
-}
-
-pub fn requestCaptureStride() usize {
-    return checkpoint_stride;
-}
-
 pub fn requestCaptureBackoff(_: u32, _: usize, _: usize) usize {
     return 0;
 }

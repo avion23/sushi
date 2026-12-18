@@ -524,6 +524,25 @@ pub fn assertContracts() void {
                 if (!(facts.ssd_first_capable or facts.long_ctx_gated))
                     @compileError(@tagName(t) ++ " declares prefix_traits.ram_backing without ssd_first_capable or long_ctx_gated");
             }
+            if (pref.capture_request != null) {
+                if (pref.request_capture_backoff == null)
+                    @compileError(@tagName(t) ++ " declares prefix_traits.capture_request without request_capture_backoff");
+                if (pref.request_chunk_end == null)
+                    @compileError(@tagName(t) ++ " declares prefix_traits.capture_request without request_chunk_end");
+            }
+            if (pref.request_fixed_stride) {
+                if (pref.capture_request == null)
+                    @compileError(@tagName(t) ++ " declares prefix_traits.request_fixed_stride without capture_request");
+                if (pref.request_checkpoint_stride == null)
+                    @compileError(@tagName(t) ++ " declares prefix_traits.request_fixed_stride without request_checkpoint_stride");
+                if (pref.request_capture_stride == null)
+                    @compileError(@tagName(t) ++ " declares prefix_traits.request_fixed_stride without request_capture_stride");
+            } else {
+                if (pref.request_checkpoint_stride != null)
+                    @compileError(@tagName(t) ++ " declares prefix_traits.request_checkpoint_stride without request_fixed_stride");
+                if (pref.request_capture_stride != null)
+                    @compileError(@tagName(t) ++ " declares prefix_traits.request_capture_stride without request_fixed_stride");
+            }
         }
     }
 }
@@ -557,36 +576,51 @@ pub fn restorableCheckpoint(request: ?arch_state.RequestRef, pos: usize) bool {
     }
 }
 
-/// The absolute-position grid a request's prefill chunks on.
-pub fn requestCheckpointStride() usize {
-    inline for (tags) |t| {
-        if (comptime pt(t).request_checkpoint_stride) |f| return f();
+/// Whether `request`'s arch fixes its own prefill checkpoint and capture grids instead of scaling with the launch stride.
+pub fn requestUsesFixedStride(request: arch_state.RequestRef) bool {
+    switch (request.arch()) {
+        inline else => |t| return comptime pt(t).request_fixed_stride,
     }
-    @panic("no arch keeps a slot request");
+}
+
+/// The absolute-position grid a request's prefill chunks on.
+pub fn requestCheckpointStride(request: arch_state.RequestRef) usize {
+    switch (request.arch()) {
+        inline else => |t| {
+            const f = (comptime pt(t).request_checkpoint_stride) orelse @panic(@tagName(t) ++ " does not define request_checkpoint_stride");
+            return f();
+        },
+    }
 }
 
 /// The grid its checkpoints are kept on.
-pub fn requestCaptureStride() usize {
-    inline for (tags) |t| {
-        if (comptime pt(t).request_capture_stride) |f| return f();
+pub fn requestCaptureStride(request: arch_state.RequestRef) usize {
+    switch (request.arch()) {
+        inline else => |t| {
+            const f = (comptime pt(t).request_capture_stride) orelse @panic(@tagName(t) ++ " does not define request_capture_stride");
+            return f();
+        },
     }
-    @panic("no arch keeps a slot request");
 }
 
 /// Tail tokens the chunk loop holds back for the final checkpoint, for a prompt of `prompt_len` starting at `offset`.
-pub fn requestCaptureBackoff(cap: u32, offset: usize, prompt_len: usize) usize {
-    inline for (tags) |t| {
-        if (comptime pt(t).request_capture_backoff) |f| return f(cap, offset, prompt_len);
+pub fn requestCaptureBackoff(request: arch_state.RequestRef, cap: u32, offset: usize, prompt_len: usize) usize {
+    switch (request.arch()) {
+        inline else => |t| {
+            const f = (comptime pt(t).request_capture_backoff) orelse @panic(@tagName(t) ++ " does not define request_capture_backoff");
+            return f(cap, offset, prompt_len);
+        },
     }
-    @panic("no arch keeps a slot request");
 }
 
 /// The end of the next prefill chunk, which lands on every grid point.
-pub fn requestChunkEnd(pos: usize, prefix_len: usize, default_chunk: usize, grid: usize, offset: usize, adaptive_width: bool) usize {
-    inline for (tags) |t| {
-        if (comptime pt(t).request_chunk_end) |f| return f(pos, prefix_len, default_chunk, grid, offset, adaptive_width);
+pub fn requestChunkEnd(request: arch_state.RequestRef, pos: usize, prefix_len: usize, default_chunk: usize, grid: usize, offset: usize, adaptive_width: bool) usize {
+    switch (request.arch()) {
+        inline else => |t| {
+            const f = (comptime pt(t).request_chunk_end) orelse @panic(@tagName(t) ++ " does not define request_chunk_end");
+            return f(pos, prefix_len, default_chunk, grid, offset, adaptive_width);
+        },
     }
-    @panic("no arch keeps a slot request");
 }
 
 /// The stored-state layout the SSD namespace is keyed by, when the loaded arch names more than the config's own tag.
@@ -776,5 +810,38 @@ test "only an arch whose request state is a checkpoint requires checkpoints" {
         if (registry.ofModelType(r.model_type) == null and model.isServedArch(r.model_type)) continue;
         var config = model.ModelConfig{ .model_type = r.model_type };
         try std.testing.expectEqual(r.want, checkpointsRequired(&config));
+    }
+}
+
+test "request prefill grid hooks dispatch to each request's own arch" {
+    if (comptime arch_state.request_archs.len == 0) return;
+    inline for (tags) |t| {
+        if (comptime arch_state.keepsRequest(t) and pt(t).capture_request != null) {
+            var slot = arch_state.SlotRequest.of(t, try arch_state.RequestType(t).init(std.testing.allocator, 0));
+            defer slot.deinit();
+            const req = slot.ref();
+            try std.testing.expectEqual(pt(t).request_fixed_stride, requestUsesFixedStride(req));
+            if (comptime pt(t).request_fixed_stride) {
+                try std.testing.expectEqual(pt(t).request_checkpoint_stride.?(), requestCheckpointStride(req));
+                try std.testing.expectEqual(pt(t).request_capture_stride.?(), requestCaptureStride(req));
+            }
+            try std.testing.expectEqual(pt(t).request_capture_backoff.?(16, 256, 5000), requestCaptureBackoff(req, 16, 256, 5000));
+            try std.testing.expectEqual(pt(t).request_chunk_end.?(0, 2100, 2048, 4096, 0, false), requestChunkEnd(req, 0, 2100, 2048, 4096, 0, false));
+        }
+    }
+
+    if (comptime has("glm5") and has("mistral5")) {
+        const glm_tag: Tag = @field(Tag, "glm5");
+        const mis_tag: Tag = @field(Tag, "mistral5");
+        var g_slot = arch_state.SlotRequest.of(glm_tag, try arch_state.RequestType(glm_tag).init(std.testing.allocator, 0));
+        defer g_slot.deinit();
+        var m_slot = arch_state.SlotRequest.of(mis_tag, try arch_state.RequestType(mis_tag).init(std.testing.allocator, 0));
+        defer m_slot.deinit();
+        const g_req = g_slot.ref();
+        const m_req = m_slot.ref();
+        try std.testing.expect(requestUsesFixedStride(g_req));
+        try std.testing.expect(!requestUsesFixedStride(m_req));
+        try std.testing.expect(requestCaptureBackoff(g_req, 16, 256, 5000) != requestCaptureBackoff(m_req, 16, 256, 5000));
+        try std.testing.expect(requestChunkEnd(g_req, 0, 2100, 2048, 4096, 0, false) != requestChunkEnd(m_req, 0, 2100, 2048, 4096, 0, false));
     }
 }

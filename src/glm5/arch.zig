@@ -179,6 +179,7 @@ pub const prefix_traits: PrefixTypes = traits.make(
         .persist_rows = prefix.persistRows,
         .capture_request = prefix.captureRequest,
         .restorable_at = prefix.restorableAt,
+        .request_fixed_stride = true,
         .request_checkpoint_stride = prefix.requestCheckpointStride,
         .request_capture_stride = prefix.requestCaptureStride,
         .request_capture_backoff = prefix.requestCaptureBackoff,

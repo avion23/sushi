@@ -511,8 +511,8 @@ pub const PrefillJob = struct {
         const cp_stride_base: usize = @import("billing/ledger_plan.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
         const raw_ssm_cp_stride: usize = if (!want_ssm_cp)
             0
-        else if (arch_request != null)
-            prefix_arch.requestCheckpointStride()
+        else if (arch_request != null and prefix_arch.requestUsesFixedStride(arch_request.?))
+            prefix_arch.requestCheckpointStride(arch_request.?)
         else
             prefill_plan.effectiveSsmCheckpointStride(@intCast(options.ssm_checkpoint_stride), cp_stride_base);
         const arch_capture_min: usize = if (want_ssm_cp and arch_request == null and (xfm.config.static_prefill_chunk != 0 or cp_stride_base >= 2048))
@@ -525,7 +525,10 @@ pub const PrefillJob = struct {
             raw_ssm_cp_stride;
         // Where a checkpoint is captured: GLM chunks on its chunk grid but keeps points only on the wider
         // restore-point grid; CED archs lift both stride and capture grid together so interior chunks skip the decoder.
-        const cp_grid: usize = if (arch_request != null and want_ssm_cp) prefix_arch.requestCaptureStride() else ssm_cp_stride;
+        const cp_grid: usize = if (want_ssm_cp and arch_request != null and prefix_arch.requestUsesFixedStride(arch_request.?))
+            prefix_arch.requestCaptureStride(arch_request.?)
+        else
+            ssm_cp_stride;
         // Absolute KV position of `prompt_ids[0]`. Warm-path callers (the
         // scheduler after restoring a checkpoint) pass the matched prefix
         // length so the snapshots stamp positions valid in the full original
@@ -619,8 +622,8 @@ pub const PrefillJob = struct {
         const prefix_len = prompt_ids.len - 1;
         const snapshot_backoff = if (prefix_len == 0)
             0
-        else if (arch_request != null and want_state_cp)
-            prefix_arch.requestCaptureBackoff(options.ssm_checkpoint_max, ssm_cp_offset, prompt_ids.len)
+        else if (want_state_cp and arch_request != null)
+            prefix_arch.requestCaptureBackoff(arch_request.?, options.ssm_checkpoint_max, ssm_cp_offset, prompt_ids.len)
         else
             prefill_plan.snapshotBackoffOf(want_state_cp, prefix_len, ssm_cp_offset > 0, arch_config.snapshotBackoff(&xfm.config, arch_config.TokenLookup.from(Tokenizer, tok), prompt_ids) orelse prefill_plan.SSM_SNAPSHOT_BACKOFF);
         const loop_end = prefix_len - snapshot_backoff;
@@ -888,8 +891,8 @@ pub const PrefillJob = struct {
             arch_cooler.macroPrefillChunkMax(xfm, ctx, base_step)
         else
             base_step;
-        var end = if (pack_end) |pe| pe else if (self.arch_request != null)
-            prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+        var end = if (pack_end) |pe| pe else if (self.arch_request) |req|
+            prefix_arch.requestChunkEnd(req, self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
         else
             prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, self.pos, self.loop_end, step_chunk, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive);
         const is_macro_chunk = step_chunk > base_step and (end - self.pos) > base_step;
@@ -904,7 +907,10 @@ pub const PrefillJob = struct {
         if (prefix_arch.restorePointModel(xfm)) {
             const ahead_step = if (use_macro_host) step_chunk else base_step;
             const ahead_end = if (end < self.loop_end)
-                prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, ahead_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+                (if (self.arch_request) |req|
+                    prefix_arch.requestChunkEnd(req, end, self.loop_end, ahead_step, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
+                else
+                    prefill_plan.chunkEndFor(xfm.config.static_prefill_chunk != 0, end, self.loop_end, ahead_step, self.want_ssm_cp, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive))
             else
                 self.prompt_ids.len;
             ctx.ahead_ids = self.ids_i32[end..ahead_end];
@@ -2114,4 +2120,64 @@ test "prefill_job: SUSHI_VISION_CHUNKED=0 respects static_prefill_chunk and keep
     try testing.expect(!text_vc.vision_chunked);
     try testing.expectEqual(@as(usize, 4096), text_vc.default_chunk);
     try testing.expect(text_vc.adapt_chunked);
+}
+
+test "PrefillJob.init honors ssm_checkpoint_stride and prefill_chunk_max on non-fixed-stride request archs" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+
+    inline for (arch_state.request_archs) |t| {
+        const pref = comptime registry.Mod(t).prefix_traits;
+        if (comptime pref.capture_request != null and !pref.request_fixed_stride) {
+            var xfm = @import("test_support.zig").testTrunk(registry.Mod(t).model_types[0]);
+            xfm.arch = t;
+            xfm.config.vocab_size = 1024;
+            xfm.config.num_hidden_layers = 1;
+            xfm.config.max_position_embeddings = 4096;
+            xfm.config.overrides.prefill_chunk_max = 512;
+            xfm.s = s;
+            xfm.allocator = a;
+            xfm.suppress_mask = null;
+
+            var slot_kv = try KVCache.init(a, 1);
+            defer slot_kv.deinit();
+            var slot_off: usize = 0;
+            var slot_req = arch_state.SlotRequest.of(t, .{});
+            defer slot_req.deinit();
+            var ctx: ForwardCtx = .{
+                .cache = &slot_kv,
+                .moe_seq_offset = &slot_off,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+            };
+            ctx.arch_ctx = arch_state.ctxForSlot(&slot_req);
+
+            const prompt = [_]u32{ 1, 2, 3, 4 };
+            var job = try PrefillJob.init(io, a, &xfm, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{
+                .ctx = ctx,
+                .pinned_prefill_chunk = 512,
+                .ssm_checkpoint_stride = 512,
+            });
+            defer job.deinit();
+            try testing.expect(job.want_ssm_cp);
+            try testing.expectEqual(@as(usize, 512), job.ssm_cp_stride);
+            try testing.expectEqual(@as(usize, 512), job.cp_grid);
+            try testing.expectEqual(prompt.len - 1 - pref.request_capture_backoff.?(16, 0, prompt.len), job.loop_end);
+
+            var off_job = try PrefillJob.init(io, a, &xfm, &tok, &prompt, 4, .{ .temperature = 0 }, &.{}, .{
+                .ctx = ctx,
+                .pinned_prefill_chunk = 512,
+                .ssm_checkpoint_stride = 0,
+            });
+            defer off_job.deinit();
+            try testing.expect(!off_job.want_ssm_cp);
+            try testing.expectEqual(@as(usize, 0), off_job.ssm_cp_stride);
+            try testing.expectEqual(@as(usize, 0), off_job.cp_grid);
+        }
+    }
 }

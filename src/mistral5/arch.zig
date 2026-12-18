@@ -240,8 +240,6 @@ pub const prefix_traits = traits.make(PrefixTypes, .{
     .state_digest = prefix.stateDigest,
     .restore_disk = prefix.restoreDisk,
     .restore_entry = prefix.restoreEntry,
-    .request_checkpoint_stride = prefix.requestCheckpointStride,
-    .request_capture_stride = prefix.requestCaptureStride,
     .request_capture_backoff = prefix.requestCaptureBackoff,
     .request_chunk_end = prefix.requestChunkEnd,
 });

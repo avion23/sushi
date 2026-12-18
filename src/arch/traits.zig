@@ -287,6 +287,7 @@ pub fn PrefixTraits(comptime StateT: type, comptime RowsT: type, comptime CacheS
         // Slot-request prefill hooks.
         capture_request: ?*const fn (std.mem.Allocator, StateT, usize, mlx.mlx_stream) anyerror!trunk.SSMCheckpoint = null,
         restorable_at: ?*const fn (usize) bool = null,
+        request_fixed_stride: bool = false,
         request_checkpoint_stride: ?*const fn () usize = null,
         request_capture_stride: ?*const fn () usize = null,
         request_capture_backoff: ?*const fn (u32, usize, usize) usize = null,
