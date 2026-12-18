@@ -2023,7 +2023,7 @@ pub const Scheduler = struct {
         var found = false;
         for (self.flying.items) |f| {
             if (f.seq > w.seq) break;
-            if (!f.cmd.ended() or f.cmd.failed()) return false;
+            if (!f.cmd.completedCleanly()) return false;
             if (f.seq == w.seq) found = true;
         }
         return found;

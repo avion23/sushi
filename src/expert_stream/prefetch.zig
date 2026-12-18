@@ -488,19 +488,32 @@ pub const Prefetcher = struct {
     host_wait_ns: std.atomic.Value(u64) = .init(0),
     job_ns: std.atomic.Value(u64) = .init(0),
 
-    pub fn create(host: Host, serving_opts: io_mod.FillOptions, credit: PrefetchCredit, min_bytes: u64) !*Prefetcher {
-        const pf = try host.allocator.create(Prefetcher);
-        errdefer host.allocator.destroy(pf);
-        const max_span_padded = std.math.add(u64, host.store.maxSpanBytes(), @as(u64, @intCast(io_mod.pageSize()))) catch serving_opts.bounce_cap;
+    /// Derives prefetch `FillPool` dimensions within the `SERVE_FILL_WORKERS * PREFETCH_BOUNCE_CAP`
+    /// (`64 MiB`) share of `BOUNCE_BYTES`, scaling workers down when a wide single span lifts `bounce_cap`.
+    pub fn poolShape(serving_opts: io_mod.FillOptions, max_span_bytes: u64) struct { workers: usize, bounce_cap: usize, coalesce_max: u64 } {
+        const max_span_padded = std.math.add(u64, max_span_bytes, @as(u64, @intCast(io_mod.pageSize()))) catch serving_opts.bounce_cap;
         const min_bounce: usize = if (io_mod.checkedPageRoundUp(max_span_padded)) |up|
             std.math.cast(usize, up) orelse serving_opts.bounce_cap
         else |_|
             serving_opts.bounce_cap;
         const pf_bounce_cap = @min(serving_opts.bounce_cap, @max(PREFETCH_BOUNCE_CAP, min_bounce));
-        const pool = try io_mod.FillPool.create(host.allocator, .{
-            .workers = @min(serving_opts.workers, SERVE_FILL_WORKERS),
+        const pf_budget_bytes: usize = SERVE_FILL_WORKERS * PREFETCH_BOUNCE_CAP;
+        const pf_worker_cap: usize = if (pf_bounce_cap == 0) 1 else @max(1, pf_budget_bytes / pf_bounce_cap);
+        return .{
+            .workers = @min(serving_opts.workers, @min(SERVE_FILL_WORKERS, pf_worker_cap)),
             .bounce_cap = pf_bounce_cap,
             .coalesce_max = @min(@max(COALESCE_MAX, serving_opts.coalesce_max), pf_bounce_cap),
+        };
+    }
+
+    pub fn create(host: Host, serving_opts: io_mod.FillOptions, credit: PrefetchCredit, min_bytes: u64) !*Prefetcher {
+        const pf = try host.allocator.create(Prefetcher);
+        errdefer host.allocator.destroy(pf);
+        const shape = poolShape(serving_opts, host.store.maxSpanBytes());
+        const pool = try io_mod.FillPool.create(host.allocator, .{
+            .workers = shape.workers,
+            .bounce_cap = shape.bounce_cap,
+            .coalesce_max = shape.coalesce_max,
             .priority = .prefetch,
         });
         errdefer pool.destroy();

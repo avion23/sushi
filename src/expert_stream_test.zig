@@ -4122,6 +4122,17 @@ test "expert stream prefetch: 8-worker Prefetcher respects BOUNCE_BYTES, yields 
     try t.expect(pf.pool.opts.coalesce_max <= pf.pool.opts.bounce_cap);
     try t.expectEqual(@as(usize, 16), prefetch_mod.Prefetcher.parked_max);
 
+    const wide_shape = prefetch_mod.Prefetcher.poolShape(.{ .workers = 8, .bounce_cap = 16 * 1024 * 1024, .coalesce_max = 16 * 1024 * 1024 }, 15 * 1024 * 1024);
+    try t.expectEqual(@as(usize, 4), wide_shape.workers);
+    try t.expectEqual(@as(usize, 16 * 1024 * 1024), wide_shape.bounce_cap);
+    try t.expect(wide_shape.workers * wide_shape.bounce_cap <= prefetch_mod.SERVE_FILL_WORKERS * prefetch_mod.PREFETCH_BOUNCE_CAP);
+    try t.expect(8 * 16 * 1024 * 1024 + wide_shape.workers * wide_shape.bounce_cap <= plan_mod.BOUNCE_BYTES);
+
+    const normal_shape = prefetch_mod.Prefetcher.poolShape(.{ .workers = 8, .bounce_cap = 16 * 1024 * 1024, .coalesce_max = 16 * 1024 * 1024 }, 2 * 1024 * 1024);
+    try t.expectEqual(@as(usize, 8), normal_shape.workers);
+    try t.expectEqual(prefetch_mod.PREFETCH_BOUNCE_CAP, normal_shape.bounce_cap);
+    try t.expectEqual(@as(u64, prefetch_mod.PREFETCH_BOUNCE_CAP), normal_shape.coalesce_max);
+
     const gov = ssd_io_governor.global();
     gov.enterP0();
     const P0Release = struct {
