@@ -187,6 +187,9 @@ pub const fns = struct {
     pub fn rebuildDyadicState(m: *const Model, st: *State) anyerror!void {
         return dsv41_model.rebuildDyadicState(m, st);
     }
+    pub fn rebuildQjlState(m: *const Model, st: *State) anyerror!void {
+        return dsv41_model.rebuildQjlState(m, st);
+    }
     pub fn ownBegin(m: *Model) S {
         return dsv41_model.ownBegin(m);
     }

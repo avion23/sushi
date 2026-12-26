@@ -437,7 +437,7 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
 
 /// Whether layer `li` of a joined forward is statically eligible to queue its routed chain speculatively.
 fn specEligibleRows(m: *const Model, total_rows: usize, li: usize) bool {
-    if (projection.any() or m.overlay_has_proj or m.extract_tap != null or m.dyadic.enabled or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX) return false;
+    if (projection.any() or m.overlay_has_proj or m.extract_tap != null or m.dyadic.enabled or m.qjl.enabled or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX) return false;
     if (m.trace != null or m.profile != null or m.tap != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -2049,6 +2049,18 @@ pub fn beginVerifyState(m: *Model, st: *State, rows: usize) !void {
         }
         st.verify.?.dyadic_snaps = arr;
     }
+    if (m.qjl.enabled and st.layers.len != 0) {
+        const arr = try m.gpa.alloc(?@import("../qjl_fenwick.zig").SharedMlaState, st.layers.len);
+        @memset(arr, null);
+        errdefer {
+            for (arr) |*slot| if (slot.*) |*qs| qs.deinit();
+            m.gpa.free(arr);
+        }
+        for (st.layers, 0..) |*ls, li| {
+            if (ls.qjl) |*qs| arr[li] = try qs.clone(m.gpa);
+        }
+        st.verify.?.qjl_snaps = arr;
+    }
     try st.initVerifyExtra(dsv41_model.stateStream(m));
 }
 
@@ -2097,6 +2109,13 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
                     ls.dyadic = null;
                     if (ver.dyadic_snaps[li]) |*snap| {
                         ls.dyadic = try snap.clone(mdl.gpa);
+                    }
+                }
+                if (mdl.qjl.enabled and ver.qjl_snaps.len == state.layers.len) {
+                    if (ls.qjl) |*qs| qs.deinit();
+                    ls.qjl = null;
+                    if (ver.qjl_snaps[li]) |*snap| {
+                        ls.qjl = try snap.clone(mdl.gpa);
                     }
                 }
                 if (r > 1 and ver.pend_kv[li].ctx != null) {
@@ -2183,6 +2202,11 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
                     var rsc = m.scope();
                     defer rsc.deinit();
                     try mla.rebuildDyadicTree(m.gpa, &rsc, m.dyadic, ls, m.rope_yarn.freqs, m.cfg.rope_dim, r);
+                }
+                if (m.qjl.enabled and ls.comp != null) {
+                    var rsc = m.scope();
+                    defer rsc.deinit();
+                    try mla.rebuildQjlTree(m.gpa, &rsc, m.qjl, li, ls, m.rope_yarn.freqs, m.cfg.rope_dim, r);
                 }
                 if (r > 1 and v.pend_kv[li].ctx != null) {
                     const first = v.n0 - v.n0 % r;
@@ -2335,6 +2359,11 @@ pub fn finishVerify(m: *Model, accepted: usize) !void {
                 var rsc = m.scope();
                 defer rsc.deinit();
                 try mla.rebuildDyadicTree(m.gpa, &rsc, m.dyadic, ls, m.rope_yarn.freqs, m.cfg.rope_dim, r);
+            }
+            if (m.qjl.enabled and ls.comp != null) {
+                var rsc = m.scope();
+                defer rsc.deinit();
+                try mla.rebuildQjlTree(m.gpa, &rsc, m.qjl, li, ls, m.rope_yarn.freqs, m.cfg.rope_dim, r);
             }
             if (r > 1 and v.pend_kv[li].ctx != null) {
                 const first = v.n0 - v.n0 % r; // the position of row 0 of the saved open group

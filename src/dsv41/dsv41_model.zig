@@ -35,6 +35,7 @@ const mla = @import("dsv41_mla.zig");
 const moe_mod = @import("dsv41_moe.zig");
 const overlay_mod = types.overlay_mod;
 const dyadic_kv = @import("../dyadic_kv.zig");
+const qjl_fenwick = @import("../qjl_fenwick.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -276,6 +277,20 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
     if (m.dyadic.enabled) {
         log.info("[dsv41] dyadic-kv: active (block={d}, l_knee={d}, l_cap={d:.0}, gain={d:.2}, delta_max={d:.2}, digest={x:0>16})\n", .{
             m.dyadic.block_size, m.dyadic.l_knee, m.dyadic.l_cap, m.dyadic.gain, m.dyadic.delta_max, m.dyadic_digest,
+        });
+    }
+    m.qjl = qjl_fenwick.Config.fromEnvPrefix(.{
+        .enabled = "SUSHI_DSV41_QJL_FENWICK",
+        .router = "SUSHI_DSV41_QJL_ROUTER",
+        .sketch_bits = "SUSHI_DSV41_QJL_SKETCH_BITS",
+        .eta = "SUSHI_DSV41_QJL_ETA",
+        .topk_blocks = "SUSHI_DSV41_QJL_TOPK_BLOCKS",
+        .window = "SUSHI_DSV41_QJL_WINDOW",
+    });
+    m.qjl_digest = m.qjl.digest();
+    if (m.qjl.enabled) {
+        log.info("[dsv41] qjl-fenwick: active (router={s}, bits={d}, eta={d:.1}, top_p={d}, window={d}, digest={x:0>16})\n", .{
+            m.qjl.router.name(), m.qjl.sketch_bits, m.qjl.eta, m.qjl.top_p, m.qjl.window_chunks, m.qjl_digest,
         });
     }
     var overlay_opt: ?overlay_mod.Overlay = null;
@@ -1080,9 +1095,21 @@ pub fn rebuildDyadicState(m: *const Model, st: *State) !void {
     }
 }
 
+/// Rebuilds every KV-source layer's `qjl_fenwick.SharedMlaState` from its restored `ls.comp` store (`SUSHI_DSV41_QJL_FENWICK=1`).
+pub fn rebuildQjlState(m: *const Model, st: *State) !void {
+    if (!m.qjl.enabled) return;
+    var rsc = m.scope();
+    defer rsc.deinit();
+    for (st.layers, 0..) |*ls, li| {
+        const r = m.ratio(li);
+        if (r == 0 or ls.comp == null) continue;
+        try mla.rebuildQjlTree(m.gpa, &rsc, m.qjl, li, ls, m.rope_yarn.freqs, m.cfg.rope_dim, r);
+    }
+}
+
 /// Whether layer `li` of the pass is statically eligible to queue its routed chain from the stream's cache map.
 fn specEligible(m: *const Model, p: *const Pass, li: usize) bool {
-    if (p.st.ablation != null or m.overlay_has_proj or m.extract_tap != null or m.dyadic.enabled or !m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows) return false;
+    if (p.st.ablation != null or m.overlay_has_proj or m.extract_tap != null or m.dyadic.enabled or m.qjl.enabled or !m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows) return false;
     if (m.trace != null or m.profile != null or p.tail != null or p.img.ctx != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -2500,7 +2527,7 @@ pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize)
     if (!tp.on() and !forced) return null;
     const min_rows: usize = if (comptime build_options.test_seams) (types.tpMicrobatchMinRowsForTestPtr().* orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
     if (L < min_rows) return null;
-    if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null or m.overlay_has_proj or m.extract_tap != null or m.dyadic.enabled) return null;
+    if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null or m.overlay_has_proj or m.extract_tap != null or m.dyadic.enabled or m.qjl.enabled) return null;
     if (m.borrowable_pools or moe_mod.streamsExperts(&m.experts)) return null;
     const split = m.ced_split orelse return null;
     if (end_layer == 0 or end_layer != split or split > m.cfg.layers) return null;

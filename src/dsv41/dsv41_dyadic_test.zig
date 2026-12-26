@@ -206,3 +206,156 @@ test "dsv41 dyadic: R(t - delta) alignment matches pre-RoPE dot product and R(-t
     dk.rotateTailInterleaved(&u_expected, rope_off, &freqs, delta, true);
     for (u_after_epi, u_expected) |a, b| try testing.expectApproxEqAbs(b, a, 1e-5);
 }
+
+test "dsv41 dyadic: Chan-Welford avoids high-DC cancellation and matches exact RoPE tail parity" {
+    const gpa = testing.allocator;
+    const dim: usize = 8;
+    const rope_dim: usize = 4;
+    const rope_off: usize = dim - rope_dim;
+    var freqs: [2]f32 = .{ 0.05, 0.005 };
+
+    var tree = try dk.SharedKvTree.init(gpa, dim, 8);
+    defer tree.deinit();
+
+    const n_rows: usize = 20;
+    const dc: f32 = 1_000_000.0;
+    var rows = try gpa.alloc(f32, n_rows * dim);
+    defer gpa.free(rows);
+    for (0..n_rows) |r| {
+        for (0..dim) |c| {
+            // Non-RoPE channel 0 has huge DC + unit-scale oscillation.
+            const base: f32 = if (c == 0) dc else 0.0;
+            rows[r * dim + c] = base + @as(f32, @floatFromInt(r % 2)) * 2.0 - 1.0;
+        }
+        // Push exact unrotated post-RoPE vector (simulating R(-j) * rot).
+        var post: [dim]f32 = undefined;
+        @memcpy(&post, rows[r * dim ..][0..dim]);
+        dk.rotateTailInterleaved(&post, rope_off, &freqs, @floatFromInt(r), false);
+        var unrot = post;
+        dk.rotateTailInterleaved(&unrot, rope_off, &freqs, @floatFromInt(r), true);
+        try tree.pushRow(&unrot, @intCast(r), @intCast(r));
+    }
+
+    const sel = [_]i32{ 1, 9 };
+    var sel_vecs: [2 * dim]f32 = undefined;
+    for (sel, 0..) |idx, ki| {
+        var post: [dim]f32 = undefined;
+        @memcpy(&post, rows[@as(usize, @intCast(idx)) * dim ..][0..dim]);
+        dk.rotateTailInterleaved(&post, rope_off, &freqs, @floatFromInt(idx), false);
+        var unrot = post;
+        dk.rotateTailInterleaved(&unrot, rope_off, &freqs, @floatFromInt(idx), true);
+        @memcpy(sel_vecs[ki * dim ..][0..dim], &unrot);
+    }
+
+    const max_b = dk.max_tree_nodes + 1;
+    var u_bufs = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(u_bufs);
+    var d2_bufs = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(d2_bufs);
+    var var_bufs = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(var_bufs);
+    var buckets: [max_b]dk.ResidualBucket = undefined;
+    for (&buckets, 0..) |*bk, i| {
+        bk.* = .{ .u_bar = u_bufs[i * dim ..][0..dim], .d2 = d2_bufs[i * dim ..][0..dim], .var_vec = var_bufs[i * dim ..][0..dim] };
+    }
+    const nb = try tree.buildResiduals(&sel, &sel_vecs, 1, gpa, &buckets);
+    try testing.expect(nb >= 1);
+
+    // Non-RoPE channel 0 variance must remain ~1.0 (not obliterated by 1e12 DC^2).
+    var sig2: [dim]f32 = undefined;
+    for (buckets[0..nb]) |bk| {
+        dk.so2VarianceFromVarInterleaved(bk.u_bar, bk.var_vec.?, &freqs, rope_off, 1.0, &sig2);
+        try testing.expect(sig2[0] > 0.5 and sig2[0] < 1.5);
+    }
+}
+
+test "dsv41 dyadic: L=16 prefill causality bit-identical when ri >= 8 perturbed" {
+    const gpa = testing.allocator;
+    const dim: usize = 16;
+    const rope_dim: usize = 8;
+    const rope_off: usize = dim - rope_dim;
+    const pre_n: usize = 16;
+    const chunk_len: usize = 16;
+    const total_n = pre_n + chunk_len;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+    const cfg = dk.Config.init(1_048_576, 8, 0.75, 1.0, 3.0);
+
+    var freqs: [4]f32 = undefined;
+    for (&freqs, 0..) |*f, m| f.* = @floatCast(std.math.pow(f64, 160000.0, -2.0 * @as(f64, @floatFromInt(m)) / 8.0));
+
+    var tree_a = try dk.SharedKvTree.init(gpa, dim, cfg.block_size);
+    defer tree_a.deinit();
+    var tree_b = try dk.SharedKvTree.init(gpa, dim, cfg.block_size);
+    defer tree_b.deinit();
+
+    var all_a = try gpa.alloc(f32, total_n * dim);
+    defer gpa.free(all_a);
+    var all_b = try gpa.alloc(f32, total_n * dim);
+    defer gpa.free(all_b);
+    for (0..total_n) |r| {
+        for (0..dim) |c| all_a[r * dim + c] = @sin(@as(f32, @floatFromInt(r * 7 + c * 3)) * 0.13);
+    }
+    @memcpy(all_b, all_a);
+    // Heavily perturb rows ri >= 8 (positions pre_n + 8 .. pre_n + 15).
+    for (pre_n + 8..total_n) |r| {
+        for (0..dim) |c| all_b[r * dim + c] += 5.0 * @cos(@as(f32, @floatFromInt(r + c)));
+    }
+
+    for (0..pre_n) |r| {
+        try tree_a.pushRow(all_a[r * dim ..][0..dim], @intCast(r), @intCast(r));
+        try tree_b.pushRow(all_b[r * dim ..][0..dim], @intCast(r), @intCast(r));
+    }
+    try tree_a.stageChunk(all_a[pre_n * dim ..], @intCast(pre_n), @intCast(pre_n), 1);
+    try tree_b.stageChunk(all_b[pre_n * dim ..], @intCast(pre_n), @intCast(pre_n), 1);
+
+    const max_b = dk.max_tree_nodes + 2;
+    var u_bufs_a = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(u_bufs_a);
+    var d2_bufs_a = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(d2_bufs_a);
+    var var_bufs_a = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(var_bufs_a);
+    var u_bufs_b = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(u_bufs_b);
+    var d2_bufs_b = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(d2_bufs_b);
+    var var_bufs_b = try gpa.alloc(f32, max_b * dim);
+    defer gpa.free(var_bufs_b);
+
+    var bks_a: [max_b]dk.ResidualBucket = undefined;
+    var bks_b: [max_b]dk.ResidualBucket = undefined;
+    for (0..max_b) |i| {
+        bks_a[i] = .{ .u_bar = u_bufs_a[i * dim ..][0..dim], .d2 = d2_bufs_a[i * dim ..][0..dim], .var_vec = var_bufs_a[i * dim ..][0..dim] };
+        bks_b[i] = .{ .u_bar = u_bufs_b[i * dim ..][0..dim], .d2 = d2_bufs_b[i * dim ..][0..dim], .var_vec = var_bufs_b[i * dim ..][0..dim] };
+    }
+
+    var q_row: [dim]f32 = undefined;
+    for (&q_row, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i + 2)) * 0.29);
+    var ue_a: [dim]f32 = undefined;
+    var ue_b: [dim]f32 = undefined;
+    var sig2: [dim]f32 = undefined;
+    var qrot: [dim]f32 = undefined;
+    var log_a: [1]f32 = undefined;
+    var log_b: [1]f32 = undefined;
+
+    for (0..8) |ri| {
+        const causal_limit: i64 = @intCast(pre_n + ri + 1);
+        const sel = [_]i32{ 2, @intCast(pre_n + ri) };
+        var sel_a: [2 * dim]f32 = undefined;
+        var sel_b: [2 * dim]f32 = undefined;
+        for (sel, 0..) |idx, ki| {
+            @memcpy(sel_a[ki * dim ..][0..dim], all_a[@as(usize, @intCast(idx)) * dim ..][0..dim]);
+            @memcpy(sel_b[ki * dim ..][0..dim], all_b[@as(usize, @intCast(idx)) * dim ..][0..dim]);
+        }
+        const na = try tree_a.buildResidualsCausal(&sel, &sel_a, 1, causal_limit, tree_a.staged_rows[0 .. tree_a.staged_count * dim], tree_a.staged_base, gpa, &bks_a);
+        const nb = try tree_b.buildResidualsCausal(&sel, &sel_b, 1, causal_limit, tree_b.staged_rows[0 .. tree_b.staged_count * dim], tree_b.staged_base, gpa, &bks_b);
+        try testing.expectEqual(na, nb);
+        const t_pos: f32 = @floatFromInt(pre_n + ri);
+        for (0..na) |bi| {
+            dk.computeAlignedBucket(&bks_a[bi], &q_row, 1, dim, rope_off, &freqs, t_pos, scale, cfg, &ue_a, &sig2, &qrot, &log_a);
+            dk.computeAlignedBucket(&bks_b[bi], &q_row, 1, dim, rope_off, &freqs, t_pos, scale, cfg, &ue_b, &sig2, &qrot, &log_b);
+            try testing.expectEqual(@as(u32, @bitCast(log_a[0])), @as(u32, @bitCast(log_b[0])));
+            for (ue_a, ue_b) |va, vb| try testing.expectEqual(@as(u32, @bitCast(va)), @as(u32, @bitCast(vb)));
+        }
+    }
+}

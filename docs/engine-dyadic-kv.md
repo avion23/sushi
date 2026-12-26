@@ -89,7 +89,32 @@ DeepSeek-V4.1-Flash-1214 is **not** classic DeepSeek-V3 MLA:
 | `SUSHI_DSV41_DYADIC_DELTA_MAX` | `3.0` | Padé saturation ceiling `Delta_max` |
 | `SUSHI_DSV41_DYADIC_L_KNEE_FRAC` | `0.75` | Linear RoPE knee fraction of `max_position_embeddings` |
 
-## 4. Verification
+## 4. Fixes & Chan's Parallel Welford (v2)
 
-- Host unit tests (`src/dsv41/dsv41_dyadic_test.zig`): `zig build test-host -Doptimize=ReleaseSafe -Dtest-filter="dyadic"`
+- **Strict prefill causality:** `compress()` stages each chunk's finalized rows (`stageChunk`) instead of merging them into `ls.dyadic` / `ls.qjl` before the attention span loop. Both the KV source layer and consumer layers sharing that source run `buildResidualsCausal` with `causal_limit = (p0 + ri + 1) / ratio`, and the last consumer layer calls `commitStaged()` after its attention spans finish.
+- **Exact push/subtract parity:** trees receive the exact unrotated post-RoPE stored vector `R(-j * ratio) * rot` (read back from `ls.comp` when packed), matching the vectors subtracted during residual construction bit-for-bit on RoPE tail dims.
+- **Chan's parallel Welford:** `SharedKvTree` stores `(m, mean, m2)` instead of raw `(s_u, s_u2)` and performs merges and inverse downdates in `f64`, eliminating FP32 catastrophic cancellation on high-DC channels. `so2VarianceFromVarInterleaved` computes SO(2)-invariant variance directly from non-negative Dirichlet terms.
+
+## 5. QJL-Fenwick (`src/qjl_fenwick.zig`)
+
+Engine-neutral QJL-Fenwick sparse KV cache (zero arch imports):
+
+- **Step 0:** `RademacherFwht128` (deterministic SplitMix64 `eps in {-1, +1}^128` + 7-stage normalized FWHT), `LowDriftMask` (`J_sig = {m : 3 * theta_m < pi / 2}`), and `MlaSubspace` (orthonormal `V_64` via subspace iteration SVD + optional `H_512`).
+- **Step 1-2:** KIVI asymmetric 3-bit per-channel and per-token G32 packing (`h == l` guard), `QjlTile1` (18 B logical), `QjlTile2` (34 B logical, `tau_2 = 0.9816 * sqrt(L2_sq / 128)`), and `FenwickStack` (`<= 24` bit-indexed FP32 first-moment roots `(m_r, s_u)`, O(1) root lookup `31 - @clz(i ^ M)`).
+- **Step 3-4:** `QueryBitplanes` (4-bit bit-sliced `@popCount(u64)` scoring), `selectSharedAndRoundRobin` (`S_shared` + `N_g` + rotating `order_RR^t` virtual-group union dedup), and `attendFenwickMaxShifted` (`Delta_D = 0`, `eta_g in {0, 1}`, post-RoPE `R(p_bar)` aligned tail).
+
+| Env var | Default | Meaning |
+|---|---|---|
+| `SUSHI_DSV41_QJL_FENWICK` | `0` | Enable QJL-Fenwick residual attention on `deepseek_v41` |
+| `SUSHI_DSV41_QJL_ROUTER` | `dsa` | Block/row router: `dsa` or `qjl` |
+| `SUSHI_DSV41_QJL_SKETCH_BITS` | `1` | QJL sketch width: `1` or `2` |
+| `SUSHI_DSV41_QJL_ETA` | `1` | Fenwick residual weight `eta_g` (`0` or `1`) |
+| `SUSHI_DSV41_QJL_TOPK_BLOCKS` | `32` | Maximum QJL-selected block union size `P` |
+| `SUSHI_DSV41_QJL_WINDOW` | `8` | Exact local window chunks `W` |
+
+Prefix-cache namespaces append `-qjl<16-hex>` when enabled (`0` digest when off).
+
+## 6. Verification
+
+- Host unit tests (`src/dsv41/dsv41_dyadic_test.zig` & `src/qjl_fenwick.zig`): `zig build test-host -Doptimize=ReleaseSafe -Dtest-filter="dyadic"` and `-Dtest-filter="qjl"`
 - Cooler GPU differential tests (`src/dsv41/dsv41_mla.zig`): `zig build test -Doptimize=ReleaseFast -Dtest-filter="dsv41 dyadic"`

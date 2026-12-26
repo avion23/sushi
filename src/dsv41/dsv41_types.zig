@@ -33,6 +33,7 @@ const store_mod = @import("dsv41_store.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
 const engram = @import("dsv41_engram.zig");
 const dyadic_kv = @import("../dyadic_kv.zig");
+const qjl_fenwick = @import("../qjl_fenwick.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const hck = @import("../hc_kernels.zig");
 const sel = @import("../sparse_select.zig");
@@ -1428,6 +1429,7 @@ pub const AttnCtx = struct {
     sp_index: ?SpRows = null,
     kv_offload: ?*dsv41_offload.Runtime = null,
     dyadic: dyadic_kv.Config = .{},
+    qjl: qjl_fenwick.Config = .{},
 
     pub fn scope(self: AttnCtx) Scope {
         return .{ .a = self.gpa, .s = self.s, .rows = self.rows, .prefill_int8 = self.prefill_int8 };
@@ -2167,6 +2169,8 @@ pub const Model = struct {
     overlay_digest: u64 = 0,
     dyadic: dyadic_kv.Config = .{},
     dyadic_digest: u64 = 0,
+    qjl: qjl_fenwick.Config = .{},
+    qjl_digest: u64 = 0,
     extract_tap: ?*overlay_mod.ExtractTap = null,
     sync_layers: bool = false,
     pipe_depth: usize = cfg_mod.prefill_pipe_depth,
@@ -2378,6 +2382,7 @@ pub const Model = struct {
             .kv_offload = self.kv_offload,
             .sp_index = spIndexRows(),
             .dyadic = self.dyadic,
+            .qjl = self.qjl,
         };
     }
 

@@ -5,7 +5,8 @@
 //! - Step 2: self-inverse `fwht32InPlace`, affine `Q_4`/`Q_8`, interleaved tail RoPE.
 //! - Step 3: C^1 lag compression `psiLag`, `phaseWidth`, Dirichlet damping `(alpha_m, beta_m)`.
 //! - Step 4: SO(2)-invariant interleaved coordinate variance `so2VarianceInterleaved`.
-//! - Step 5: `SharedKvTree` (H_kv = 1, FP32 vector sums + i64 counts/positions, open partial leaf)
+//! - Step 5: `SharedKvTree` (H_kv = 1, Chan's parallel Welford `(m, mean, m2)` in FP32/INT64 with
+//!   f64 merge/downdate intermediates, open partial leaf, optional prefill staging)
 //!   with zero-DRAM subtraction `M_t (-) P_t` conserving 100% of unselected rows.
 //! - Step 6: Pade-saturated 2nd-order cumulant `padeDelta` and exact `R(t - delta) D(w)` alignment
 //!   for architectures that apply inverse RoPE `R(-t)` to attention output on tail RoPE dims.
@@ -264,13 +265,58 @@ pub fn so2VarianceInterleaved(
     }
 }
 
+/// Compute SO(2)-invariant per-coordinate variance directly from per-coordinate sample variance
+/// `var_vec` and sample mean `k_bar` without forming `d2 - k_bar^2` on non-RoPE dims or `w == 1`.
+/// For `w > 1` on RoPE dims, every term is provably non-negative by Dirichlet positivity.
+pub fn so2VarianceFromVarInterleaved(
+    k_bar: []const f32,
+    var_vec: []const f32,
+    freqs: []const f32,
+    rope_offset: usize,
+    w: f32,
+    out_sigma2: []f32,
+) void {
+    std.debug.assert(k_bar.len == var_vec.len and k_bar.len == out_sigma2.len);
+    std.debug.assert(rope_offset + freqs.len * 2 <= k_bar.len);
+    for (0..rope_offset) |i| {
+        out_sigma2[i] = @max(0.0, var_vec[i]);
+    }
+    for (freqs, 0..) |theta, m| {
+        const pair0 = rope_offset + 2 * m;
+        const pair1 = pair0 + 1;
+        if (w <= 1.0 or theta == 0.0) {
+            out_sigma2[pair0] = @max(0.0, var_vec[pair0]);
+            out_sigma2[pair1] = @max(0.0, var_vec[pair1]);
+            continue;
+        }
+        const damp = dirichletDamping(w, theta);
+        const a: f64 = damp.alpha;
+        const b: f64 = damp.beta;
+        const omb: f64 = 1.0 - b;
+        const v0: f64 = @max(0.0, @as(f64, var_vec[pair0]));
+        const v1: f64 = @max(0.0, @as(f64, var_vec[pair1]));
+        const k0: f64 = k_bar[pair0];
+        const k1: f64 = k_bar[pair1];
+        const k0_2 = k0 * k0;
+        const k1_2 = k1 * k1;
+        const v_avg = 0.5 * (v0 + v1);
+        const c_self = @max(0.0, 0.5 * (1.0 + b) - a * a);
+        const c_cross = @max(0.0, 0.5 * omb);
+        out_sigma2[pair0] = @floatCast(@max(0.0, omb * v_avg + b * v0 + c_self * k0_2 + c_cross * k1_2));
+        out_sigma2[pair1] = @floatCast(@max(0.0, omb * v_avg + b * v1 + c_self * k1_2 + c_cross * k0_2));
+    }
+    for (rope_offset + freqs.len * 2..k_bar.len) |i| {
+        out_sigma2[i] = @max(0.0, var_vec[i]);
+    }
+}
+
 pub fn padeDelta(v_bg: f32, gain: f32, delta_max: f32) f32 {
     if (v_bg <= 0.0 or gain <= 0.0 or delta_max <= 0.0) return 0.0;
     const raw = 0.5 * gain * v_bg;
     return raw / (1.0 + raw / delta_max);
 }
 
-// ── Step 5: Shared-KV (H_kv = 1) FP32/INT64 Dyadic Carry-Tree ────────────
+// ── Step 5: Shared-KV (H_kv = 1) Chan-Welford FP32/INT64 Dyadic Carry-Tree ─
 
 pub const ResidualBucket = struct {
     m_rem: i64 = 0,
@@ -279,7 +325,58 @@ pub const ResidualBucket = struct {
     z: i64 = 0,
     u_bar: []f32,
     d2: []f32,
+    var_vec: ?[]f32 = null,
 };
+
+fn welfordPushInPlace(m: *i64, mean: []f32, m2: []f32, x: []const f32) void {
+    const new_m = m.* + 1;
+    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(new_m));
+    if (m.* == 0) {
+        @memcpy(mean, x);
+        @memset(m2, 0.0);
+    } else {
+        for (mean, m2, x) |*mu, *mv, xv| {
+            const xf: f64 = xv;
+            const mf: f64 = mu.*;
+            const delta = xf - mf;
+            const mf_new = mf + delta * inv_n;
+            const delta2 = xf - mf_new;
+            mu.* = @floatCast(mf_new);
+            mv.* = @floatCast(@max(0.0, @as(f64, mv.*) + delta * delta2));
+        }
+    }
+    m.* = new_m;
+}
+
+fn chanMergeInto(
+    dst_m: *i64,
+    dst_mean: []f32,
+    dst_m2: []f32,
+    src_m: i64,
+    src_mean: []const f32,
+    src_m2: []const f32,
+) void {
+    if (src_m == 0) return;
+    if (dst_m.* == 0) {
+        dst_m.* = src_m;
+        @memcpy(dst_mean, src_mean);
+        @memcpy(dst_m2, src_m2);
+        return;
+    }
+    const ma: f64 = @floatFromInt(dst_m.*);
+    const mb: f64 = @floatFromInt(src_m);
+    const mab = ma + mb;
+    const wb = mb / mab;
+    const coeff = (ma * mb) / mab;
+    for (dst_mean, dst_m2, src_mean, src_m2) |*mu_a, *m2_a, mu_b_f32, m2_b_f32| {
+        const ma_u: f64 = mu_a.*;
+        const mb_u: f64 = mu_b_f32;
+        const delta = mb_u - ma_u;
+        mu_a.* = @floatCast(ma_u + delta * wb);
+        m2_a.* = @floatCast(@max(0.0, @as(f64, m2_a.*) + @as(f64, m2_b_f32) + delta * delta * coeff));
+    }
+    dst_m.* += src_m;
+}
 
 pub const SharedKvTree = struct {
     pub const Node = struct {
@@ -288,8 +385,8 @@ pub const SharedKvTree = struct {
         s_p: i64,
         a: i64,
         z: i64,
-        s_u: []f32,
-        s_u2: []f32,
+        mean: []f32,
+        m2: []f32,
     };
 
     gpa: std.mem.Allocator,
@@ -302,43 +399,55 @@ pub const SharedKvTree = struct {
     open_s_p: i64 = 0,
     open_a: i64 = 0,
     open_z: i64 = 0,
-    open_s_u: []f32,
-    open_s_u2: []f32,
+    open_mean: []f32,
+    open_m2: []f32,
+    // Staged unmerged pre-RoPE rows for the active prefill chunk (keeps source and consumer layers
+    // strictly causal until the chunk's last consumer calls `commitStaged`).
+    staged_rows: []f32 = &.{},
+    staged_cap: usize = 0,
+    staged_count: usize = 0,
+    staged_base: i64 = 0,
+    staged_g0: i64 = 0,
+    staged_ratio: i64 = 1,
     total_rows: i64 = 0,
 
     pub fn init(gpa: std.mem.Allocator, dim: usize, block_size: usize) !SharedKvTree {
-        const open_su = try gpa.alloc(f32, dim);
-        errdefer gpa.free(open_su);
-        const open_su2 = try gpa.alloc(f32, dim);
-        @memset(open_su, 0.0);
-        @memset(open_su2, 0.0);
+        const open_mean = try gpa.alloc(f32, dim);
+        errdefer gpa.free(open_mean);
+        const open_m2 = try gpa.alloc(f32, dim);
+        @memset(open_mean, 0.0);
+        @memset(open_m2, 0.0);
         return .{
             .gpa = gpa,
             .dim = dim,
             .block_size = block_size,
-            .open_s_u = open_su,
-            .open_s_u2 = open_su2,
+            .open_mean = open_mean,
+            .open_m2 = open_m2,
         };
     }
 
     pub fn deinit(self: *SharedKvTree) void {
         for (self.nodes[0..self.n_nodes]) |*slot| {
             if (slot.*) |nd| {
-                self.gpa.free(nd.s_u);
-                self.gpa.free(nd.s_u2);
+                self.gpa.free(nd.mean);
+                self.gpa.free(nd.m2);
                 slot.* = null;
             }
         }
         self.n_nodes = 0;
-        self.gpa.free(self.open_s_u);
-        self.gpa.free(self.open_s_u2);
+        self.gpa.free(self.open_mean);
+        self.gpa.free(self.open_m2);
+        if (self.staged_cap > 0) self.gpa.free(self.staged_rows);
+        self.staged_rows = &.{};
+        self.staged_cap = 0;
+        self.staged_count = 0;
     }
 
     pub fn reset(self: *SharedKvTree) void {
         for (self.nodes[0..self.n_nodes]) |*slot| {
             if (slot.*) |nd| {
-                self.gpa.free(nd.s_u);
-                self.gpa.free(nd.s_u2);
+                self.gpa.free(nd.mean);
+                self.gpa.free(nd.m2);
                 slot.* = null;
             }
         }
@@ -347,36 +456,49 @@ pub const SharedKvTree = struct {
         self.open_s_p = 0;
         self.open_a = 0;
         self.open_z = 0;
-        @memset(self.open_s_u, 0.0);
-        @memset(self.open_s_u2, 0.0);
+        @memset(self.open_mean, 0.0);
+        @memset(self.open_m2, 0.0);
+        self.staged_count = 0;
+        self.staged_base = 0;
+        self.staged_g0 = 0;
+        self.staged_ratio = 1;
         self.total_rows = 0;
     }
 
     pub fn clone(self: *const SharedKvTree, gpa: std.mem.Allocator) !SharedKvTree {
         var out = try SharedKvTree.init(gpa, self.dim, self.block_size);
         errdefer out.deinit();
-        @memcpy(out.open_s_u, self.open_s_u);
-        @memcpy(out.open_s_u2, self.open_s_u2);
+        @memcpy(out.open_mean, self.open_mean);
+        @memcpy(out.open_m2, self.open_m2);
         out.open_m = self.open_m;
         out.open_s_p = self.open_s_p;
         out.open_a = self.open_a;
         out.open_z = self.open_z;
         out.total_rows = self.total_rows;
+        if (self.staged_count > 0) {
+            out.staged_rows = try gpa.alloc(f32, self.staged_count * self.dim);
+            out.staged_cap = self.staged_count;
+            out.staged_count = self.staged_count;
+            out.staged_base = self.staged_base;
+            out.staged_g0 = self.staged_g0;
+            out.staged_ratio = self.staged_ratio;
+            @memcpy(out.staged_rows, self.staged_rows[0 .. self.staged_count * self.dim]);
+        }
         for (0..self.n_nodes) |i| {
             const nd = self.nodes[i].?;
-            const su = try gpa.alloc(f32, self.dim);
-            errdefer gpa.free(su);
-            const su2 = try gpa.alloc(f32, self.dim);
-            @memcpy(su, nd.s_u);
-            @memcpy(su2, nd.s_u2);
+            const mn = try gpa.alloc(f32, self.dim);
+            errdefer gpa.free(mn);
+            const mv = try gpa.alloc(f32, self.dim);
+            @memcpy(mn, nd.mean);
+            @memcpy(mv, nd.m2);
             out.nodes[i] = .{
                 .level = nd.level,
                 .m = nd.m,
                 .s_p = nd.s_p,
                 .a = nd.a,
                 .z = nd.z,
-                .s_u = su,
-                .s_u2 = su2,
+                .mean = mn,
+                .m2 = mv,
             };
             out.n_nodes += 1;
         }
@@ -391,6 +513,42 @@ pub const SharedKvTree = struct {
         return sum;
     }
 
+    pub fn totalWithStaged(self: *const SharedKvTree) i64 {
+        return self.total_rows + @as(i64, @intCast(self.staged_count));
+    }
+
+    /// Stage pre-RoPE rows for the current chunk without merging them into the binary-carry tree yet.
+    /// Any previously staged chunk is committed first.
+    pub fn stageChunk(self: *SharedKvTree, pre_rope_rows: []const f32, base_row: i64, g0: i64, ratio: i64) !void {
+        if (self.staged_count > 0) try self.commitStaged();
+        std.debug.assert(pre_rope_rows.len % self.dim == 0);
+        const n = pre_rope_rows.len / self.dim;
+        if (n == 0) return;
+        if (n > self.staged_cap) {
+            const new_buf = try self.gpa.alloc(f32, n * self.dim);
+            if (self.staged_cap > 0) self.gpa.free(self.staged_rows);
+            self.staged_rows = new_buf;
+            self.staged_cap = n;
+        }
+        @memcpy(self.staged_rows[0 .. n * self.dim], pre_rope_rows);
+        self.staged_count = n;
+        self.staged_base = base_row;
+        self.staged_g0 = g0;
+        self.staged_ratio = ratio;
+    }
+
+    /// Commit staged chunk rows into the carry-tree in ascending row order.
+    pub fn commitStaged(self: *SharedKvTree) !void {
+        const n = self.staged_count;
+        if (n == 0) return;
+        self.staged_count = 0;
+        for (0..n) |i| {
+            const r_idx = self.staged_base + @as(i64, @intCast(i));
+            const tok_pos = (self.staged_g0 + @as(i64, @intCast(i))) * self.staged_ratio;
+            try self.pushRow(self.staged_rows[i * self.dim ..][0..self.dim], r_idx, tok_pos);
+        }
+    }
+
     pub fn pushRow(self: *SharedKvTree, u_pre_rope: []const f32, row_idx: i64, tok_pos: i64) !void {
         std.debug.assert(u_pre_rope.len == self.dim);
         if (self.open_m == 0) {
@@ -400,20 +558,16 @@ pub const SharedKvTree = struct {
             self.open_a = @min(self.open_a, row_idx);
             self.open_z = @max(self.open_z, row_idx);
         }
-        self.open_m += 1;
+        welfordPushInPlace(&self.open_m, self.open_mean, self.open_m2, u_pre_rope);
         self.open_s_p += tok_pos;
-        for (u_pre_rope, self.open_s_u, self.open_s_u2) |x, *su, *su2| {
-            su.* += x;
-            su2.* += x * x;
-        }
         self.total_rows += 1;
 
         if (@as(usize, @intCast(self.open_m)) == self.block_size) {
-            const su = try self.gpa.alloc(f32, self.dim);
-            errdefer self.gpa.free(su);
-            const su2 = try self.gpa.alloc(f32, self.dim);
-            @memcpy(su, self.open_s_u);
-            @memcpy(su2, self.open_s_u2);
+            const mn = try self.gpa.alloc(f32, self.dim);
+            errdefer self.gpa.free(mn);
+            const mv = try self.gpa.alloc(f32, self.dim);
+            @memcpy(mn, self.open_mean);
+            @memcpy(mv, self.open_m2);
             if (self.n_nodes >= max_tree_nodes) return error.DyadicTreeFull;
             self.nodes[self.n_nodes] = .{
                 .level = 0,
@@ -421,33 +575,30 @@ pub const SharedKvTree = struct {
                 .s_p = self.open_s_p,
                 .a = self.open_a,
                 .z = self.open_z,
-                .s_u = su,
-                .s_u2 = su2,
+                .mean = mn,
+                .m2 = mv,
             };
             self.n_nodes += 1;
             self.open_m = 0;
             self.open_s_p = 0;
             self.open_a = 0;
             self.open_z = 0;
-            @memset(self.open_s_u, 0.0);
-            @memset(self.open_s_u2, 0.0);
-            // Binary-carry merge while top two entries share level.
+            @memset(self.open_mean, 0.0);
+            @memset(self.open_m2, 0.0);
+            // Binary-carry merge while top two entries share level (Chan's parallel Welford merge).
             while (self.n_nodes >= 2) {
                 const top = self.nodes[self.n_nodes - 1].?;
-                const prev = self.nodes[self.n_nodes - 2].?;
+                var prev = self.nodes[self.n_nodes - 2].?;
                 if (top.level != prev.level) break;
-                var merged = prev;
-                merged.level += 1;
-                merged.m += top.m;
-                merged.s_p += top.s_p;
-                merged.a = @min(prev.a, top.a);
-                merged.z = @max(prev.z, top.z);
-                for (merged.s_u, top.s_u) |*dst, src| dst.* += src;
-                for (merged.s_u2, top.s_u2) |*dst, src| dst.* += src;
-                self.gpa.free(top.s_u);
-                self.gpa.free(top.s_u2);
+                chanMergeInto(&prev.m, prev.mean, prev.m2, top.m, top.mean, top.m2);
+                prev.level += 1;
+                prev.s_p += top.s_p;
+                prev.a = @min(prev.a, top.a);
+                prev.z = @max(prev.z, top.z);
+                self.gpa.free(top.mean);
+                self.gpa.free(top.m2);
                 self.nodes[self.n_nodes - 1] = null;
-                self.nodes[self.n_nodes - 2] = merged;
+                self.nodes[self.n_nodes - 2] = prev;
                 self.n_nodes -= 1;
             }
         }
@@ -467,14 +618,32 @@ pub const SharedKvTree = struct {
         scratch_alloc: std.mem.Allocator,
         out_buckets: []ResidualBucket,
     ) !usize {
+        return self.buildResidualsCausal(selected_indices, selected_u_pre_rope, ratio, self.total_rows, &.{}, 0, scratch_alloc, out_buckets);
+    }
+
+    /// Like `buildResiduals`, adding an intra-chunk causal prefix slice from `extra_rows` starting
+    /// at `extra_base`, keeping strictly rows `< causal_limit`.
+    pub fn buildResidualsCausal(
+        self: *const SharedKvTree,
+        selected_indices: []const i32,
+        selected_u_pre_rope: []const f32,
+        ratio: i64,
+        causal_limit: i64,
+        extra_rows: []const f32,
+        extra_base: i64,
+        scratch_alloc: std.mem.Allocator,
+        out_buckets: []ResidualBucket,
+    ) !usize {
         std.debug.assert(selected_u_pre_rope.len == selected_indices.len * self.dim);
-        // Copy and sort unique valid indices with their original positions in selected_indices.
+        std.debug.assert(extra_rows.len % self.dim == 0);
+        const extra_n: i64 = @intCast(extra_rows.len / self.dim);
         const Entry = struct { row: i32, pos: usize };
         const entries = try scratch_alloc.alloc(Entry, selected_indices.len);
         defer scratch_alloc.free(entries);
         var ne: usize = 0;
+        const upper = @min(causal_limit, self.total_rows + extra_n);
         for (selected_indices, 0..) |idx, i| {
-            if (idx < 0 or @as(i64, idx) >= self.total_rows) continue;
+            if (idx < 0 or @as(i64, idx) >= upper) continue;
             entries[ne] = .{ .row = idx, .pos = i };
             ne += 1;
         }
@@ -491,6 +660,11 @@ pub const SharedKvTree = struct {
         }
         const uniq = entries[0..nu];
 
+        const mean_f64 = try scratch_alloc.alloc(f64, self.dim);
+        defer scratch_alloc.free(mean_f64);
+        const m2_f64 = try scratch_alloc.alloc(f64, self.dim);
+        defer scratch_alloc.free(m2_f64);
+
         var out_n: usize = 0;
         const max_b = self.n_nodes + (if (self.open_m > 0) @as(usize, 1) else 0);
         for (0..max_b) |bi| {
@@ -499,37 +673,109 @@ pub const SharedKvTree = struct {
             const sp_tot: i64 = if (is_open) self.open_s_p else self.nodes[bi].?.s_p;
             const a_b: i64 = if (is_open) self.open_a else self.nodes[bi].?.a;
             const z_b: i64 = if (is_open) self.open_z else self.nodes[bi].?.z;
-            const su_tot = if (is_open) self.open_s_u else self.nodes[bi].?.s_u;
-            const su2_tot = if (is_open) self.open_s_u2 else self.nodes[bi].?.s_u2;
+            if (a_b >= causal_limit) continue;
+            const mean_tot = if (is_open) self.open_mean else self.nodes[bi].?.mean;
+            const m2_tot = if (is_open) self.open_m2 else self.nodes[bi].?.m2;
 
             var m_rem = m_tot;
             var sp_rem = sp_tot;
-            const dst = &out_buckets[out_n];
-            @memcpy(dst.u_bar, su_tot);
-            @memcpy(dst.d2, su2_tot);
+            for (0..self.dim) |c| {
+                mean_f64[c] = mean_tot[c];
+                m2_f64[c] = m2_tot[c];
+            }
 
+            // Exact inverse Welford downdate in f64 avoids high-DC catastrophic cancellation.
             for (uniq) |e| {
                 const r: i64 = e.row;
                 if (r < a_b or r > z_b) continue;
-                m_rem -= 1;
-                sp_rem -= r * ratio;
-                const row_vec = selected_u_pre_rope[e.pos * self.dim ..][0..self.dim];
-                for (dst.u_bar, dst.d2, row_vec) |*su, *su2, x| {
-                    su.* -= x;
-                    su2.* -= x * x;
+                if (m_rem <= 1) {
+                    m_rem = 0;
+                    break;
                 }
+                const new_m = m_rem - 1;
+                const inv_new: f64 = 1.0 / @as(f64, @floatFromInt(new_m));
+                const row_vec = selected_u_pre_rope[e.pos * self.dim ..][0..self.dim];
+                for (mean_f64, m2_f64, row_vec) |*mu, *mv, x| {
+                    const xf: f64 = x;
+                    const delta = xf - mu.*;
+                    const mu_new = mu.* - delta * inv_new;
+                    const delta2 = xf - mu_new;
+                    mu.* = mu_new;
+                    mv.* = @max(0.0, mv.* - delta * delta2);
+                }
+                m_rem = new_m;
+                sp_rem -= r * ratio;
             }
             if (m_rem <= 0) continue;
-            const inv: f32 = 1.0 / @as(f32, @floatFromInt(m_rem));
-            for (dst.u_bar, dst.d2) |*u, *d2v| {
-                u.* *= inv;
-                d2v.* = @max(0.0, d2v.* * inv);
+            const dst = &out_buckets[out_n];
+            const inv_m: f64 = 1.0 / @as(f64, @floatFromInt(m_rem));
+            for (0..self.dim) |c| {
+                const mu_v: f32 = @floatCast(mean_f64[c]);
+                const var_v: f32 = @floatCast(@max(0.0, m2_f64[c] * inv_m));
+                dst.u_bar[c] = mu_v;
+                if (dst.var_vec) |vv| vv[c] = var_v;
+                dst.d2[c] = @floatCast(@max(0.0, m2_f64[c] * inv_m + mean_f64[c] * mean_f64[c]));
             }
             dst.m_rem = m_rem;
             dst.p_bar = @as(f32, @floatCast(@as(f64, @floatFromInt(sp_rem)) / @as(f64, @floatFromInt(m_rem))));
             dst.a = a_b * ratio;
             dst.z = z_b * ratio;
             out_n += 1;
+        }
+
+        // Intra-chunk causal tail bucket `[extra_base, min(extra_base + extra_n, causal_limit))`.
+        if (extra_n > 0 and extra_base < causal_limit and out_n < out_buckets.len) {
+            const end_row = @min(extra_base + extra_n, causal_limit);
+            var m_rem: i64 = 0;
+            var sp_rem: i64 = 0;
+            var a_min: i64 = std.math.maxInt(i64);
+            var z_max: i64 = 0;
+            @memset(mean_f64, 0.0);
+            @memset(m2_f64, 0.0);
+
+            var ui: usize = 0;
+            while (ui < uniq.len and @as(i64, uniq[ui].row) < extra_base) : (ui += 1) {}
+            var r: i64 = extra_base;
+            while (r < end_row) : (r += 1) {
+                while (ui < uniq.len and @as(i64, uniq[ui].row) < r) : (ui += 1) {}
+                if (ui < uniq.len and @as(i64, uniq[ui].row) == r) continue;
+                const local_i: usize = @intCast(r - extra_base);
+                const x_vec = extra_rows[local_i * self.dim ..][0..self.dim];
+                if (m_rem == 0) {
+                    a_min = r;
+                    z_max = r;
+                    for (mean_f64, x_vec) |*mu, xv| mu.* = xv;
+                } else {
+                    z_max = r;
+                    const inv_n: f64 = 1.0 / @as(f64, @floatFromInt(m_rem + 1));
+                    for (mean_f64, m2_f64, x_vec) |*mu, *mv, xv| {
+                        const xf: f64 = xv;
+                        const delta = xf - mu.*;
+                        const mu_new = mu.* + delta * inv_n;
+                        const delta2 = xf - mu_new;
+                        mu.* = mu_new;
+                        mv.* = @max(0.0, mv.* + delta * delta2);
+                    }
+                }
+                m_rem += 1;
+                sp_rem += r * ratio;
+            }
+            if (m_rem > 0) {
+                const dst = &out_buckets[out_n];
+                const inv_m: f64 = 1.0 / @as(f64, @floatFromInt(m_rem));
+                for (0..self.dim) |c| {
+                    const mu_v: f32 = @floatCast(mean_f64[c]);
+                    const var_v: f32 = @floatCast(@max(0.0, m2_f64[c] * inv_m));
+                    dst.u_bar[c] = mu_v;
+                    if (dst.var_vec) |vv| vv[c] = var_v;
+                    dst.d2[c] = @floatCast(@max(0.0, m2_f64[c] * inv_m + mean_f64[c] * mean_f64[c]));
+                }
+                dst.m_rem = m_rem;
+                dst.p_bar = @as(f32, @floatCast(@as(f64, @floatFromInt(sp_rem)) / @as(f64, @floatFromInt(m_rem))));
+                dst.a = a_min * ratio;
+                dst.z = z_max * ratio;
+                out_n += 1;
+            }
         }
         return out_n;
     }
@@ -568,7 +814,11 @@ pub fn computeAlignedBucket(
     rotateTailInterleaved(u_eff_out, rope_offset, freqs, t - delta, false);
 
     // 2) SO(2)-invariant variance in the pre-RoPE-rotated frame (where q_tilde = R(delta - t) q_post).
-    so2VarianceInterleaved(bucket.u_bar, bucket.d2, freqs, rope_offset, w, sigma2_scratch);
+    if (bucket.var_vec) |vv| {
+        so2VarianceFromVarInterleaved(bucket.u_bar, vv, freqs, rope_offset, w, sigma2_scratch);
+    } else {
+        so2VarianceInterleaved(bucket.u_bar, bucket.d2, freqs, rope_offset, w, sigma2_scratch);
+    }
     const log_m: f32 = @floatCast(@log(@as(f64, @floatFromInt(bucket.m_rem))));
     const scale2 = scale * scale;
     for (0..num_heads) |h| {
