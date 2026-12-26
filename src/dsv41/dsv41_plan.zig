@@ -2428,7 +2428,7 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const armed = m.arm(.step);
     defer armed.end();
     m.defer_head = dh;
-    const region = try ForwardRegion.begin(m, if (m.overlay_has_proj or m.extract_tap != null) null else forwardPlans(m));
+    const region = try ForwardRegion.begin(m, if (m.overlay_has_proj or m.extract_tap != null or m.dyadic.enabled) null else forwardPlans(m));
     defer region.end();
     if (region.plans != null) try warmSingleAblation(m);
     var narrow: ArenaHost.NarrowGuard = if (region.plans) |plain| try plain.host.beginNarrow() else .{};
@@ -2535,7 +2535,7 @@ pub fn wideLeaseFor(m: *Model, p: *Plans, ids: []const u32, want: ?Want, has_vis
     const p0: usize = if (st_opt) |st| st.n else 0;
     if (p0 +| ids.len > p.reach) return .lease;
     const has_verify = if (st_opt) |st| st.verify != null else false;
-    const has_ablation = m.lookup_ablation != null or m.overlay_has_proj or m.extract_tap != null or
+    const has_ablation = m.lookup_ablation != null or m.overlay_has_proj or m.extract_tap != null or m.dyadic.enabled or
         (if (m.bound) |req| requestAblated(req) else false) or
         (if (st_opt) |st| (if (st.ablation) |a| a.strength != 0 else false) else false);
     if (has_verify or has_ablation) return .lease;

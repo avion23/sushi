@@ -170,6 +170,7 @@ pub const Sigs = struct {
     pub const ownedBy = fn (*const Model, *const anyopaque) anyerror!bool;
     pub const ensureState = fn (*Model) anyerror!*State;
     pub const resetState = fn (*Model) void;
+    pub const rebuildDyadicState = fn (*const Model, *State) anyerror!void;
     pub const ownBegin = fn (*Model) S;
     pub const ownEnd = fn (*Model, S) void;
     pub const setFused = fn (*Model, bool) void;
@@ -375,6 +376,9 @@ pub fn ensureState(m: *Model) anyerror!*State {
 }
 pub fn resetState(m: *Model) void {
     return call("resetState", .{m});
+}
+pub fn rebuildDyadicState(m: *const Model, st: *State) anyerror!void {
+    return call("rebuildDyadicState", .{ m, st });
 }
 pub fn ownBegin(m: *Model) S {
     return call("ownBegin", .{m});

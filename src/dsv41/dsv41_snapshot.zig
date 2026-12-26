@@ -302,6 +302,7 @@ pub fn restoreStateWithDspark(m: *Model, slots: []const Slot, saved_has_ds: bool
     }
     st.n = n;
     st.tp_sync_needed = true;
+    if (m.dyadic.enabled) try dsv41_model.rebuildDyadicState(m, st);
     if (m.hash != null) {
         try st.hist.ensureTotalCapacity(m.gpa, n);
         for (ids[0..n]) |t| st.hist.appendAssumeCapacity(m.compressedId(t));
@@ -332,6 +333,7 @@ pub fn restoreEnd(m: *Model, pos: usize, ids: []const u32, counts: []const [2]us
     };
     try store_mod.restoreEnd(st, &m.cfg, m.hash != null, Ctx{ .m = m }, Ctx.map, pos, ids, counts, dsv41_model.stateStream(m));
     st.tp_sync_needed = true;
+    if (m.dyadic.enabled) try dsv41_model.rebuildDyadicState(m, st);
 }
 
 fn appendHostBytes(gpa: std.mem.Allocator, out: *std.ArrayList(u8), arr: A, nbytes: usize) !void {
@@ -634,6 +636,7 @@ pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32)
     }
     st.n = n;
     st.tp_sync_needed = true;
+    if (m.dyadic.enabled) try dsv41_model.rebuildDyadicState(m, st);
     if (m.hash != null) st.hist.shrinkRetainingCapacity(n);
     // A buffer sized for the reply rolled back from, past what the `ids.len`-token request bills, is cut to the state's
     // own as a restore makes it, as the state's room and not a forward's.

@@ -13,6 +13,7 @@ const cfg_mod = @import("dsv41_config.zig");
 const sc_mod = @import("dsv41_scope.zig");
 const qat_mod = @import("dsv41_qat.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
+const dyadic_kv = @import("../dyadic_kv.zig");
 const exl3 = @import("sushi_trellis");
 const expectError = @import("../test_expect.zig").expectError;
 
@@ -518,6 +519,8 @@ pub const LState = struct {
     /// Fixed Cooler owner blocks `[r - 1, head_dim]` f32 for `pend_kv` / `pend_gate`.
     pend_kv_buf: ?A = null,
     pend_gate_buf: ?A = null,
+    /// Opt-in FP32/INT64 dyadic carry-tree (`SUSHI_DSV41_DYADIC_KV=1`; null when off).
+    dyadic: ?dyadic_kv.SharedKvTree = null,
 
     pub fn deinit(self: *LState) void {
         self.win.deinit();
@@ -527,6 +530,7 @@ pub const LState = struct {
         if (self.pend_gate.ctx != null) _ = mlx.mlx_array_free(self.pend_gate);
         if (self.pend_kv_buf) |b| _ = mlx.mlx_array_free(b);
         if (self.pend_gate_buf) |b| _ = mlx.mlx_array_free(b);
+        if (self.dyadic) |*dt| dt.deinit();
     }
 };
 
@@ -550,6 +554,8 @@ pub const Verify = struct {
     /// True once `finishVerifyJoined` / `commitMain` has overwritten a wrapped slot in `st.ds` (which has cap `window`
     /// with no slack), so `abortVerifyReq` must fall back to `resetState` rather than returning stale stage rows.
     ds_dirty: bool = false,
+    /// Snapshots of `LState.dyadic` at verify begin (empty when dyadic KV is disabled).
+    dyadic_snaps: []?dyadic_kv.SharedKvTree = &.{},
 };
 
 /// Pre-allocated fixed restore-point slots on `State` (`point_slots`) so live points and rollbacks copy into pre-owned
@@ -1050,6 +1056,10 @@ pub const State = struct {
         self.gpa.free(v.idx_used);
         self.gpa.free(v.pend_kv);
         self.gpa.free(v.pend_gate);
+        if (v.dyadic_snaps.len != 0) {
+            for (v.dyadic_snaps) |*slot| if (slot.*) |*dt| dt.deinit();
+            self.gpa.free(v.dyadic_snaps);
+        }
         self.verify = null;
     }
 };

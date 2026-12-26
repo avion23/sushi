@@ -54,6 +54,7 @@ pub const host_tests = .{
     @import("dsv41_moe.zig"),
     @import("dsv41_ablation_test.zig"),
     @import("dsv41_overlay.zig"),
+    @import("dsv41_dyadic_test.zig"),
     @import("dsv41_transfer_meta.zig"),
     @import("dsv41_tp_rules.zig"),
     @import("dsv41_tp_row.zig"),

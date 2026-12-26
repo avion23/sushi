@@ -104,6 +104,7 @@ doc for the area before changing it, and update it in the same landing. A doc ab
 | [docs/engine-expert-streaming.md](docs/engine-expert-streaming.md) | SSD budget ledger, per-layer SLRU, slab I/O, imatrix capture |
 | [docs/engine-mtp.md](docs/engine-mtp.md) | speculative heads (MTP, DSpark, DFly2.1), verify invariant |
 | [docs/engine-kv-cache.md](docs/engine-kv-cache.md) | kv8 default, kv-quant contract, growth, GDN step |
+| [docs/engine-dyadic-kv.md](docs/engine-dyadic-kv.md) | opt-in dyadic-compensated sparse RoPE / shared-MQA KV cache v2 (`src/dyadic_kv.zig`, `dsv41`) |
 | [docs/engine-prefix-cache.md](docs/engine-prefix-cache.md) | hot cache, hybrid restore, SSD tier, checkouts, spec state |
 | [docs/engine-trellis-experts.md](docs/engine-trellis-experts.md) | Trellis/STQ rate/codebook/window, prefill GEMM, decode chain, parity bars |
 | [docs/engine-trellis-encoder.md](docs/engine-trellis-encoder.md) | Trellis/STQ encoder core: trellis search, LDLQ, signs, shard writer |

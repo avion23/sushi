@@ -22,6 +22,7 @@ const tp = @import("../tp_types.zig");
 const w_mod = @import("dsv41_weights.zig");
 const types = @import("dsv41_types.zig");
 const dsv41_offload = @import("dsv41_offload.zig");
+const dyadic_kv = @import("../dyadic_kv.zig");
 const rep_stage = @import("../rep_stage.zig");
 
 const A = sc_mod.A;
@@ -237,9 +238,210 @@ pub fn compress(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, x: A, p0: usize
         try ls.idx_k.?.append(sc, k);
     };
     const comp_qat: kernels.RopeQat = if (ctx.cfg.comp_i8 and !ctx.cfg.comp_i8_keep_fp4_qat) .none else .fp4_e4m3;
+    if (ctx.dyadic.enabled) {
+        const q_pre = switch (comp_qat) {
+            .none => latent,
+            .fp8_ue8m0 => try qatIf(sc, ctx, latent, .fp8_ue8m0, 32),
+            .fp4_ue8m0 => try qatIf(sc, ctx, latent, .fp4_ue8m0, 32),
+            .fp4_e4m3 => try qatIf(sc, ctx, latent, .fp4_e4m3, 16),
+        };
+        const base_row: i64 = @intCast(if (ls.comp) |rc| rc.used else 0);
+        try pushDyadicRows(sc, ctx, ls, q_pre, base_row, @intCast(g0), @intCast(r));
+    }
     const rot = try ropeQ(sc, ctx, latent, rope, pos, false, comp_qat, null);
     try appendCompRow(sc, ctx, st, li, ls, rot);
     sh.clearUnpackedAll();
+}
+
+/// Push `groups` pre-RoPE quantized compressed latent rows into `ls.dyadic` (`SUSHI_DSV41_DYADIC_KV=1`).
+pub fn pushDyadicRows(sc: *Scope, ctx: AttnCtx, ls: *store_mod.LState, latent_pre_rope: A, base_row: i64, g0: i64, ratio: i64) !void {
+    if (!ctx.dyadic.enabled) return;
+    if (plan_api.current().mode == .dry or core.dryOn()) return;
+    const n = dim(latent_pre_rope, 0);
+    const d = dim(latent_pre_rope, 1);
+    if (n == 0) return;
+    if (ls.dyadic == null) {
+        ls.dyadic = try dyadic_kv.SharedKvTree.init(ctx.gpa, d, ctx.dyadic.block_size);
+    }
+    const lf = try sc.astype(latent_pre_rope, .float32);
+    try mlx.check(mlx.mlx_array_eval(lf));
+    const host = try mlx.hostResult(f32, lf, null);
+    for (0..n) |i| {
+        const r_idx = base_row + @as(i64, @intCast(i));
+        const tok_pos = (g0 + @as(i64, @intCast(i))) * ratio;
+        try ls.dyadic.?.pushRow(host[i * d ..][0..d], r_idx, tok_pos);
+    }
+}
+
+/// Rebuild a KV source layer's `SharedKvTree` from its restored post-RoPE `ls.comp` store (prefix restore).
+pub fn rebuildDyadicTree(gpa: std.mem.Allocator, sc: *Scope, cfg: dyadic_kv.Config, ls: *store_mod.LState, freqs: A, rope_dim: usize, ratio: usize) !void {
+    if (!cfg.enabled) return;
+    const comp = ls.comp orelse return;
+    if (comp.used == 0) {
+        if (ls.dyadic) |*dt| dt.reset();
+        return;
+    }
+    const hd = comp.width;
+    if (ls.dyadic) |*dt| {
+        dt.reset();
+    } else {
+        ls.dyadic = try dyadic_kv.SharedKvTree.init(gpa, hd, cfg.block_size);
+    }
+    const rows_a = try comp.rows(sc, comp.used);
+    const rf = try sc.astype(rows_a, .float32);
+    try mlx.check(mlx.mlx_array_eval(rf));
+    const host_rows = try mlx.hostResult(f32, rf, null);
+    try mlx.check(mlx.mlx_array_eval(freqs));
+    const host_freqs = try mlx.hostResult(f32, freqs, null);
+    const tmp = try gpa.alloc(f32, hd);
+    defer gpa.free(tmp);
+    const rope_off = hd - rope_dim;
+    for (0..comp.used) |j| {
+        @memcpy(tmp, host_rows[j * hd ..][0..hd]);
+        const pos: f32 = @floatFromInt(j * ratio);
+        dyadic_kv.rotateTailInterleaved(tmp, rope_off, host_freqs[0 .. rope_dim / 2], pos, true);
+        try ls.dyadic.?.pushRow(tmp, @intCast(j), @as(i64, @intCast(j * ratio)));
+    }
+}
+
+/// Opt-in FP32 single-pass attention augmenting `[window, DSA picks, sink]` with exact `M_t (-) P_t`
+/// residual dyadic buckets aligned for the `R(-t)` output epilogue (`SUSHI_DSV41_DYADIC_KV=1`).
+/// `orig_topk` holds true compressed-store row indices (`sh.topk[si]`, used for `tree.buildResiduals`
+/// and `j * ratio` unrotation). `gather_topk` indexes `comp_rows` (remapped `[0..K-1]` after unpack,
+/// or identical to `orig_topk` when `comp_rows` is the full store).
+pub fn attnCoreDyadic(
+    sc: *Scope,
+    ctx: AttnCtx,
+    tree: *const dyadic_kv.SharedKvTree,
+    sink: A,
+    q: A,
+    keys_w: A,
+    band: A,
+    comp_rows: A,
+    orig_topk: A,
+    gather_topk: A,
+    freqs: A,
+    p0: usize,
+    ratio: usize,
+    scale: f32,
+    act: mlx.mlx_dtype,
+) !A {
+    const Ls = dim(q, 0);
+    const H = dim(q, 1);
+    const hd = dim(q, 2);
+    const K = dim(orig_topk, 1);
+    const rope_dim = ctx.cfg.rope_dim;
+    const rope_off = hd - rope_dim;
+    const half = rope_dim / 2;
+
+    const qf = try sc.astype(q, .float32);
+    const kw = try sc.astype(keys_w, .float32);
+    const safe_gather = try sc.maximum(gather_topk, try sc.i(0));
+    const gf = try sc.astype(try sc.take(comp_rows, safe_gather, 0), .float32); // [Ls, K, hd]
+    const orig_i32 = try sc.astype(orig_topk, .int32);
+    try mlx.check(mlx.mlx_array_eval(qf));
+    try mlx.check(mlx.mlx_array_eval(orig_i32));
+    try mlx.check(mlx.mlx_array_eval(gf));
+    try mlx.check(mlx.mlx_array_eval(freqs));
+
+    const q_host = try mlx.hostResult(f32, qf, null);
+    const topk_host = try mlx.hostResult(i32, orig_i32, null);
+    const g_host = try mlx.hostResult(f32, gf, null);
+    const f_host = (try mlx.hostResult(f32, freqs, null))[0..half];
+
+    const max_b = dyadic_kv.max_tree_nodes + 1;
+    var u_bufs = try ctx.gpa.alloc(f32, max_b * hd);
+    defer ctx.gpa.free(u_bufs);
+    var d2_bufs = try ctx.gpa.alloc(f32, max_b * hd);
+    defer ctx.gpa.free(d2_bufs);
+    var buckets: [max_b]dyadic_kv.ResidualBucket = undefined;
+    for (&buckets, 0..) |*bk, bi| {
+        bk.* = .{ .u_bar = u_bufs[bi * hd ..][0..hd], .d2 = d2_bufs[bi * hd ..][0..hd] };
+    }
+    const sel_pre = try ctx.gpa.alloc(f32, K * hd);
+    defer ctx.gpa.free(sel_pre);
+    const u_eff_all = try ctx.gpa.alloc(f32, Ls * max_b * hd);
+    defer ctx.gpa.free(u_eff_all);
+    const b_logits_all = try ctx.gpa.alloc(f32, Ls * H * max_b);
+    defer ctx.gpa.free(b_logits_all);
+    @memset(u_eff_all, 0.0);
+    @memset(b_logits_all, -std.math.inf(f32));
+    const sig2_scr = try ctx.gpa.alloc(f32, hd);
+    defer ctx.gpa.free(sig2_scr);
+    const qrot_scr = try ctx.gpa.alloc(f32, hd);
+    defer ctx.gpa.free(qrot_scr);
+    const row_logits = try ctx.gpa.alloc(f32, H);
+    defer ctx.gpa.free(row_logits);
+
+    var max_nb: usize = 0;
+    for (0..Ls) |ri| {
+        const ids_r = topk_host[ri * K ..][0..K];
+        for (ids_r, 0..) |idx, ki| {
+            const dst = sel_pre[ki * hd ..][0..hd];
+            if (idx < 0) {
+                @memset(dst, 0.0);
+                continue;
+            }
+            @memcpy(dst, g_host[(ri * K + ki) * hd ..][0..hd]);
+            const j_pos: f32 = @floatFromInt(@as(usize, @intCast(idx)) * ratio);
+            dyadic_kv.rotateTailInterleaved(dst, rope_off, f_host, j_pos, true);
+        }
+        const nb = try tree.buildResiduals(ids_r, sel_pre, @intCast(ratio), ctx.gpa, &buckets);
+        if (nb > max_nb) max_nb = nb;
+        const q_row = q_host[ri * H * hd ..][0 .. H * hd];
+        const t_pos: f32 = @floatFromInt(p0 + ri);
+        for (0..nb) |bi| {
+            const u_dst = u_eff_all[(ri * max_b + bi) * hd ..][0..hd];
+            dyadic_kv.computeAlignedBucket(
+                &buckets[bi],
+                q_row,
+                H,
+                hd,
+                rope_off,
+                f_host,
+                t_pos,
+                scale,
+                ctx.dyadic,
+                u_dst,
+                sig2_scr,
+                qrot_scr,
+                row_logits,
+            );
+            for (0..H) |hi| {
+                b_logits_all[(ri * H + hi) * max_b + bi] = row_logits[hi];
+            }
+        }
+    }
+
+    var logits = try sc.matmul(qf, try sc.t2(kw)); // [Ls, H, Wk]
+    var mask = try sc.expand(band, 1);
+    const lc = try sc.matmul(qf, try sc.transpose(gf, &.{ 0, 2, 1 })); // [Ls, H, K]
+    logits = try sc.concat(&.{ logits, lc }, -1);
+    mask = try sc.concat(&.{ mask, try sc.expand(try sc.ge(orig_topk, try sc.i(0)), 1) }, -1);
+    logits = try sc.where(mask, try sc.mul(logits, try sc.f(scale)), try sc.f(-std.math.inf(f32)));
+
+    const wk = dim(keys_w, 0);
+    if (max_nb > 0) {
+        const b_vals_full = try sc.keep(try mlx.newData(u_eff_all.ptr, &[_]c_int{ ci(Ls), ci(max_b), ci(hd) }, .float32));
+        const b_logs_full = try sc.keep(try mlx.newData(b_logits_all.ptr, &[_]c_int{ ci(Ls), ci(H), ci(max_b) }, .float32));
+        const b_vals = if (max_nb < max_b) try sc.slice(b_vals_full, 1, 0, max_nb) else b_vals_full;
+        const b_logs = if (max_nb < max_b) try sc.slice(b_logs_full, -1, 0, max_nb) else b_logs_full;
+        logits = try sc.concat(&.{ logits, b_logs }, -1);
+        const mx = try sc.maximum(try sc.max(logits, -1, true), sink);
+        const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, mx));
+        const denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(sink, mx)));
+        var o = try sc.matmul(try sc.slice(p, -1, 0, wk), kw);
+        o = try sc.add(o, try sc.matmul(try sc.slice(p, -1, wk, wk + K), gf));
+        o = try sc.add(o, try sc.matmul(try sc.slice(p, -1, wk + K, wk + K + max_nb), b_vals));
+        return sc.astype(try sc.div(o, denom), act);
+    }
+
+    const mx = try sc.maximum(try sc.max(logits, -1, true), sink);
+    const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, mx));
+    const denom = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(sink, mx)));
+    var o = try sc.matmul(try sc.slice(p, -1, 0, wk), kw);
+    o = try sc.add(o, try sc.matmul(try sc.slice(p, -1, wk, dim(p, -1)), gf));
+    return sc.astype(try sc.div(o, denom), act);
 }
 
 /// Level one of the two-level top-k: the `kb` highest-scoring blocks of `bs` index groups per query
@@ -1135,7 +1337,7 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
     }
 
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    const one_pass = fus and L > NARROW_ROWS and mlx.mlx_array_dtype(q) == .bfloat16 and kernels.attnFusedFits(H, hd);
+    const one_pass = !ctx.dyadic.enabled and fus and L > NARROW_ROWS and mlx.mlx_array_dtype(q) == .bfloat16 and kernels.attnFusedFits(H, hd);
     // The kernel's store does attnOut's rotation, round trip and layout; the heads are no longer a tensor to trace.
     const fold = one_pass and rd > 0 and ctx.attn_epilogue and ctx.trace == null and ctx.tap == null and kernels.attnEpilogueFits(H, hd, c.o_groups);
     const n_spans = (L + span - 1) / span;
@@ -1255,7 +1457,18 @@ pub fn attention(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, p0: usiz
                 .og = c.o_groups,
                 .span = if (write_grouped) .{ .into = if (si == 0) none else heads[0], .first = a, .rows = L } else null,
             } else null;
-            const head = if (one_pass)
+            const dyadic_active = ctx.dyadic.enabled and ly.ratio > 0 and picks.any() and blk_dy: {
+                const src = c.latest(li, Config.isKvSource);
+                const comp_n = (p0 + b) / ly.ratio;
+                break :blk_dy st.layers[src].dyadic != null and comp_n > K;
+            };
+            const head = if (dyadic_active) blk_dy_run: {
+                const src = c.latest(li, Config.isKvSource);
+                const comp_rows = if (picks.comp_rows.ctx != null) picks.comp_rows else try st.layers[src].comp.?.rows(&ssc, (p0 + b) / ly.ratio);
+                const band = try windowBand(&ssc, wk, Ls, p0 + a - lo, window);
+                const orig_topk = if (sh.topk[si].ctx != null) sh.topk[si] else picks.topk;
+                break :blk_dy_run try attnCoreDyadic(&ssc, ctx, &st.layers[src].dyadic.?, ly.sink, try ssc.slice(q, 0, a, b), keys_w, band, comp_rows, orig_topk, picks.topk, rope, p0 + a, ly.ratio, scale, ctx.act);
+            } else if (one_pass)
                 try fusedHeads(&ssc, ly.sink, try ssc.slice(q, 0, a, b), keys_w, p0 + a - lo, window, picks, scale, ctx.act, epilogue, ctx.attn_nax and kernels.attnNaxFits(H, hd))
             else if (ctx.attn_f16 and fus and (ctx.act == .bfloat16 or ctx.act == .float16) and wk + K <= kernels.attn_softmax_max_cols) blk: {
                 const rep = rep_stage.enter(.attn_sparse);
@@ -1447,6 +1660,7 @@ fn fullSpanHeads(sc: *Scope, ctx: AttnCtx, st: *State, li: usize, h: A, qr: A, q
 /// Whether the decode kernel serves `L` rows of `st` at layer `li`: a decode block's heads read the ring after this step's
 /// write, which the kernel's launch makes.
 fn decodeAttnFits(sc: *const Scope, ctx: AttnCtx, st: *const State, li: usize, L: usize, window: usize) bool {
+    if (ctx.dyadic.enabled and ctx.layers[li].ratio > 0) return false;
     const c = ctx.cfg;
     return ctx.fusedOn(sc) and L <= NARROW_ROWS and c.rope_dim > 0 and kernels.attnDecodeFits(c.head_dim) and st.layers[li].win.cap >= window + L - 1;
 }
@@ -1757,6 +1971,21 @@ fn attentionRowsJoined(sc: *Scope, ctx: AttnCtx, li: usize, h: A, segs: []const 
                     k_all = try ropeQ(sc, ctx, try sc.rms(try wk.apply(sc, latent_all), iw.k_norm, c.eps), ctx.rope_yarn.freqs, pos_all, false, .fp4_ue8m0, null);
                 };
                 const comp_qat: kernels.RopeQat = if (ctx.cfg.comp_i8 and !ctx.cfg.comp_i8_keep_fp4_qat) .none else .fp4_e4m3;
+                if (ctx.dyadic.enabled) {
+                    const q_pre = switch (comp_qat) {
+                        .none => latent_all,
+                        .fp8_ue8m0 => try qatIf(sc, ctx, latent_all, .fp8_ue8m0, 32),
+                        .fp4_ue8m0 => try qatIf(sc, ctx, latent_all, .fp4_ue8m0, 32),
+                        .fp4_e4m3 => try qatIf(sc, ctx, latent_all, .fp4_e4m3, 16),
+                    };
+                    for (segs) |sg| {
+                        const r0 = sg.row;
+                        const r1 = sg.row + sg.rows;
+                        const ls = &sg.st.layers[li];
+                        const base_row: i64 = @intCast(if (ls.comp) |rc| rc.used else 0);
+                        try pushDyadicRows(sc, ctx, ls, try sc.slice(q_pre, 0, r0, r1), base_row, @intCast(sg.p0), 1);
+                    }
+                }
                 const rot_all = try ropeQ(sc, ctx, latent_all, ctx.rope_yarn.freqs, pos_all, false, comp_qat, null);
                 for (segs) |sg| {
                     const r0 = sg.row;
@@ -3709,4 +3938,187 @@ test "dsv41_mla: fillDraftPreHost and planSurvivingLanes cover one-hot init and 
     const step2 = [_]usize{1};
     try testing.expectEqual(LaneSpan{ .slice = .{ .lo = 0, .hi = 1 } }, planSurvivingLanes(&step1, &step2, &lanes));
     try testing.expectEqualSlices(i32, &.{0}, lanes[0..1]);
+}
+
+test "dsv41 dyadic: attnCoreDyadic packed FP4 matches brute-force FP32 reference" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const n_comp: usize = 80;
+    const hd: usize = 64;
+    const rd: usize = 16;
+    const rope_off: usize = hd - rd;
+    const ratio: usize = 2;
+    const H: usize = 2;
+    const wk: usize = 4;
+    const p0: usize = 160;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
+
+    var cfg: Config = std.mem.zeroes(Config);
+    cfg.head_dim = hd;
+    cfg.rope_dim = rd;
+    cfg.heads = H;
+
+    var freqs_h: [rd / 2]f32 = undefined;
+    for (&freqs_h, 0..) |*f, m| f.* = @floatCast(std.math.pow(f64, 160000.0, -2.0 * @as(f64, @floatFromInt(m)) / @as(f64, @floatFromInt(rd))));
+
+    var pre_rows = try gpa.alloc(f32, n_comp * hd);
+    defer gpa.free(pre_rows);
+    var post_rows = try gpa.alloc(f32, n_comp * hd);
+    defer gpa.free(post_rows);
+    for (0..n_comp) |j| {
+        for (0..hd) |c| {
+            pre_rows[j * hd + c] = @sin(@as(f32, @floatFromInt(j * 11 + c * 5)) * 0.09) * 0.7;
+        }
+        @memcpy(post_rows[j * hd ..][0..hd], pre_rows[j * hd ..][0..hd]);
+        dyadic_kv.rotateTailInterleaved(post_rows[j * hd ..][0..hd], rope_off, &freqs_h, @floatFromInt(j * ratio), false);
+    }
+
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope{ .a = gpa, .s = s };
+    defer sc.deinit();
+
+    // Pack post-RoPE rows through FP4, unpack back to build exact matching pre-RoPE tree.
+    const post_a = try sc.keep(try mlx.newData(post_rows.ptr, &[_]c_int{ ci(n_comp), ci(hd) }, .float32));
+    const packed_fp4 = try qat_mod.packFp4(&sc, try sc.astype(post_a, .bfloat16), .fp4_e4m3, 16);
+    var store = Rows{
+        .buf = .{ .array = sc.out(packed_fp4.codes) },
+        .sbuf = .{ .array = sc.out(packed_fp4.scales) },
+        .used = n_comp,
+        .cap = n_comp,
+        .width = hd,
+        .dtype = .bfloat16,
+        .pack = .{ .mode = .fp4_e4m3, .group = 16 },
+    };
+    defer store.deinit();
+
+    const unpacked_all_a = try sc.astype(try store.rows(&sc, n_comp), .float32);
+    try mlx.check(mlx.mlx_array_eval(unpacked_all_a));
+    const unpacked_all = try mlx.hostResult(f32, unpacked_all_a, null);
+
+    const dy_cfg = dyadic_kv.Config.init(1_048_576, 16, 0.75, 1.0, 3.0);
+    var tree = try dyadic_kv.SharedKvTree.init(gpa, hd, dy_cfg.block_size);
+    defer tree.deinit();
+    var tmp_pre: [hd]f32 = undefined;
+    for (0..n_comp) |j| {
+        @memcpy(&tmp_pre, unpacked_all[j * hd ..][0..hd]);
+        dyadic_kv.rotateTailInterleaved(&tmp_pre, rope_off, &freqs_h, @floatFromInt(j * ratio), true);
+        try tree.pushRow(&tmp_pre, @intCast(j), @as(i64, @intCast(j * ratio)));
+    }
+
+    // Non-contiguous picks: remapped gather_topk is [0, 1, 2, 3], strictly != orig_topk [5, 22, 41, 70].
+    const orig_ids = [_]i32{ 5, 22, 41, 70 };
+    const orig_topk = try sc.ints(&orig_ids, &.{ 1, 4 });
+    const picks = try packedPicksWithNc(&sc, &store, orig_topk, n_comp, false);
+
+    var q_h: [H * hd]f32 = undefined;
+    for (&q_h, 0..) |*v, i| v.* = @cos(@as(f32, @floatFromInt(i + 3)) * 0.17) * 0.5;
+    var kw_h: [wk * hd]f32 = undefined;
+    for (&kw_h, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 7)) * 0.11) * 0.4;
+    const sink_h = [_]f32{ -0.3, 0.2 };
+    const band_h = [_]bool{ true, true, true, true };
+
+    const q_a = try sc.keep(try mlx.newData(&q_h, &[_]c_int{ 1, ci(H), ci(hd) }, .float32));
+    const kw_a = try sc.keep(try mlx.newData(&kw_h, &[_]c_int{ ci(wk), ci(hd) }, .float32));
+    const sink_a = try sc.keep(try mlx.newData(&sink_h, &[_]c_int{ 1, ci(H), 1 }, .float32));
+    const band_a = try sc.keep(try mlx.newData(&band_h, &[_]c_int{ 1, ci(wk) }, .bool_));
+    const freqs_a = try sc.keep(try mlx.newData(&freqs_h, &[_]c_int{ci(rd / 2)}, .float32));
+
+    const ctx = AttnCtx{
+        .gpa = gpa,
+        .s = s,
+        .cfg = &cfg,
+        .layers = &.{},
+        .rope_plain = &.{ .freqs = freqs_a },
+        .rope_yarn = &.{ .freqs = freqs_a },
+        .act = .float32,
+        .qat_on = false,
+        .fused = false,
+        .attn_f16 = false,
+        .attn_nax = false,
+        .index_nax = false,
+        .index_nax_keys = 16384,
+        .index_stream_tile = INDEX_STREAM_TILE,
+        .attn_epilogue = false,
+        .attn_apart = false,
+        .rows = .{},
+        .prefill_int8 = false,
+        .max_joined_rows = 16,
+        .pass_fixed = null,
+        .trace = null,
+        .tap = null,
+        .profile = null,
+        .dyadic = dy_cfg,
+    };
+
+    const out_a = try attnCoreDyadic(&sc, ctx, &tree, sink_a, q_a, kw_a, band_a, picks.comp_rows, orig_topk, picks.topk, freqs_a, p0, ratio, scale, .float32);
+    try mlx.check(mlx.mlx_array_eval(out_a));
+    const out_h = try mlx.hostResult(f32, out_a, null);
+
+    // Independent brute-force FP32 reference over [window, picks, M_t^*, sink].
+    var sel_pre: [4 * hd]f32 = undefined;
+    for (orig_ids, 0..) |idx, ki| {
+        const dst = sel_pre[ki * hd ..][0..hd];
+        @memcpy(dst, unpacked_all[@as(usize, @intCast(idx)) * hd ..][0..hd]);
+        dyadic_kv.rotateTailInterleaved(dst, rope_off, &freqs_h, @floatFromInt(@as(usize, @intCast(idx)) * ratio), true);
+    }
+    const max_b = dyadic_kv.max_tree_nodes + 1;
+    var u_bufs = try gpa.alloc(f32, max_b * hd);
+    defer gpa.free(u_bufs);
+    var d2_bufs = try gpa.alloc(f32, max_b * hd);
+    defer gpa.free(d2_bufs);
+    var buckets: [max_b]dyadic_kv.ResidualBucket = undefined;
+    for (&buckets, 0..) |*bk, bi| bk.* = .{ .u_bar = u_bufs[bi * hd ..][0..hd], .d2 = d2_bufs[bi * hd ..][0..hd] };
+    const nb = try tree.buildResiduals(&orig_ids, &sel_pre, ratio, gpa, &buckets);
+
+    var u_eff: [max_b][hd]f32 = undefined;
+    var b_logs: [max_b][H]f32 = undefined;
+    var sig2_scr: [hd]f32 = undefined;
+    var qrot_scr: [hd]f32 = undefined;
+    for (0..nb) |bi| {
+        dyadic_kv.computeAlignedBucket(&buckets[bi], &q_h, H, hd, rope_off, &freqs_h, @floatFromInt(p0), scale, dy_cfg, &u_eff[bi], &sig2_scr, &qrot_scr, &b_logs[bi]);
+    }
+
+    for (0..H) |h| {
+        const qh = q_h[h * hd ..][0..hd];
+        var mx = sink_h[h];
+        var l_win: [wk]f32 = undefined;
+        var l_pk: [4]f32 = undefined;
+        for (0..wk) |j| {
+            var d: f32 = 0.0;
+            for (qh, kw_h[j * hd ..][0..hd]) |a, b| d += a * b;
+            l_win[j] = d * scale;
+            mx = @max(mx, l_win[j]);
+        }
+        for (orig_ids, 0..) |idx, j| {
+            var d: f32 = 0.0;
+            for (qh, unpacked_all[@as(usize, @intCast(idx)) * hd ..][0..hd]) |a, b| d += a * b;
+            l_pk[j] = d * scale;
+            mx = @max(mx, l_pk[j]);
+        }
+        for (0..nb) |bi| mx = @max(mx, b_logs[bi][h]);
+
+        var den = @exp(sink_h[h] - mx);
+        var acc: [hd]f32 = @splat(0.0);
+        for (0..wk) |j| {
+            const p = @exp(l_win[j] - mx);
+            den += p;
+            for (0..hd) |c| acc[c] += p * kw_h[j * hd + c];
+        }
+        for (orig_ids, 0..) |idx, j| {
+            const p = @exp(l_pk[j] - mx);
+            den += p;
+            for (0..hd) |c| acc[c] += p * unpacked_all[@as(usize, @intCast(idx)) * hd + c];
+        }
+        for (0..nb) |bi| {
+            const p = @exp(b_logs[bi][h] - mx);
+            den += p;
+            for (0..hd) |c| acc[c] += p * u_eff[bi][c];
+        }
+        for (0..hd) |c| {
+            try testing.expectApproxEqAbs(acc[c] / den, out_h[h * hd + c], 1e-3);
+        }
+    }
 }
