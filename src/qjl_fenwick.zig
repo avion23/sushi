@@ -987,6 +987,7 @@ pub const SharedMlaState = struct {
     chunk_size: usize,
     stack: FenwickStack,
     rademacher: RademacherFwht128,
+    subspace: ?MlaSubspace = null,
     // Open partial chunk (< chunk_size) so rows past the last full chunk remain conserved.
     open_m: i64 = 0,
     open_sp: i64 = 0,
@@ -1021,6 +1022,8 @@ pub const SharedMlaState = struct {
 
     pub fn deinit(self: *SharedMlaState) void {
         self.stack.deinit();
+        if (self.subspace) |*sub| sub.deinit();
+        self.subspace = null;
         self.gpa.free(self.open_u);
         if (self.staged_cap > 0) self.gpa.free(self.staged_rows);
         self.staged_rows = &.{};
@@ -1043,9 +1046,57 @@ pub const SharedMlaState = struct {
         self.total_rows = 0;
     }
 
+    pub fn ensureSubspace(self: *SharedMlaState, d_nope: usize, seed: u64) !void {
+        if (self.subspace != null or d_nope == 0) return;
+        const rank = @min(d_nope, sketch_dim / 2);
+        self.subspace = try MlaSubspace.initDeterministic(self.gpa, d_nope, rank, seed, false);
+    }
+
+    /// Project `[0..rope_off)` (NoPE) via `subspace` (`V_64`) and `[rope_off..]` (RoPE) via
+    /// `LowDriftMask` (`Pi_rot`) into a 128-dim sketch input for `RademacherFwht128`.
+    pub fn projectSketchInput(
+        self: *const SharedMlaState,
+        vec: []const f32,
+        rope_off: usize,
+        low_drift: *const LowDriftMask,
+        out: *[sketch_dim]f32,
+    ) void {
+        @memset(out, 0.0);
+        const half_s = sketch_dim / 2;
+        if (self.subspace) |*sub| {
+            std.debug.assert(sub.d_nope == rope_off and sub.rank <= half_s);
+            sub.project(vec[0..rope_off], out[0..sub.rank]);
+        } else {
+            const n = @min(rope_off, half_s);
+            @memcpy(out[0..n], vec[0..n]);
+        }
+        const rope_len = @min(vec.len - rope_off, half_s);
+        @memcpy(out[half_s .. half_s + rope_len], vec[rope_off .. rope_off + rope_len]);
+        const n_pairs = @min(low_drift.n_pairs, rope_len / 2);
+        for (0..n_pairs) |m| {
+            if (!low_drift.isLowDrift(m)) {
+                out[half_s + 2 * m] = 0.0;
+                out[half_s + 2 * m + 1] = 0.0;
+            }
+        }
+    }
+
     pub fn clone(self: *const SharedMlaState, gpa: std.mem.Allocator) !SharedMlaState {
         var st = try self.stack.clone(gpa);
         errdefer st.deinit();
+        var sub_copy: ?MlaSubspace = null;
+        errdefer if (sub_copy) |*sc| sc.deinit();
+        if (self.subspace) |*sub| {
+            const v_copy = try gpa.alloc(f32, sub.v_rows.len);
+            @memcpy(v_copy, sub.v_rows);
+            sub_copy = .{
+                .gpa = gpa,
+                .d_nope = sub.d_nope,
+                .rank = sub.rank,
+                .apply_h512 = sub.apply_h512,
+                .v_rows = v_copy,
+            };
+        }
         const open_u = try gpa.alloc(f32, self.dim);
         errdefer gpa.free(open_u);
         @memcpy(open_u, self.open_u);
@@ -1060,6 +1111,7 @@ pub const SharedMlaState = struct {
             .chunk_size = self.chunk_size,
             .stack = st,
             .rademacher = self.rademacher,
+            .subspace = sub_copy,
             .open_m = self.open_m,
             .open_sp = self.open_sp,
             .open_a = self.open_a,
@@ -1804,4 +1856,45 @@ test "qjl fenwick: config digest zero when disabled and non-zero when enabled" {
     try testing.expect(on_dsa.digest() != 0);
     try testing.expect(on_qjl.digest() != 0);
     try testing.expect(on_dsa.digest() != on_qjl.digest());
+}
+
+test "qjl fenwick: SharedMlaState subspace projection covers full NoPE dims and Pi_rot" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const hd: usize = 512;
+    const rd: usize = 64;
+    const rope_off: usize = hd - rd;
+    var qs = try SharedMlaState.init(gpa, hd, .{ .enabled = true, .router = .qjl }, 77);
+    defer qs.deinit();
+    try qs.ensureSubspace(rope_off, 77);
+
+    var cloned = try qs.clone(gpa);
+    defer cloned.deinit();
+    try testing.expect(cloned.subspace != null);
+    try testing.expectEqual(@as(usize, 64), cloned.subspace.?.rank);
+
+    var freqs: [rd / 2]f32 = undefined;
+    for (&freqs, 0..) |*f, m| f.* = if (m == 0) 1.0 else 0.01;
+    const mask = LowDriftMask.init(&freqs);
+
+    var v1: [hd]f32 = @splat(0.0);
+    var v2: [hd]f32 = @splat(0.0);
+    v1[300] = 2.0; // past index 128 in NoPE region
+    v1[rope_off] = 5.0; // fast RoPE pair 0 -> must be zeroed
+    v1[rope_off + 1] = -5.0;
+    v1[rope_off + 2] = 3.0; // slow RoPE pair 1 -> must survive
+    v2[rope_off + 2] = 3.0;
+
+    var out1: [sketch_dim]f32 = undefined;
+    var out2: [sketch_dim]f32 = undefined;
+    qs.projectSketchInput(&v1, rope_off, &mask, &out1);
+    qs.projectSketchInput(&v2, rope_off, &mask, &out2);
+
+    var nope_energy: f64 = 0.0;
+    for (0..64) |i| nope_energy += @as(f64, out1[i]) * @as(f64, out1[i]);
+    try testing.expect(nope_energy > 1e-4);
+    try testing.expectEqual(@as(f32, 0.0), out1[64]);
+    try testing.expectEqual(@as(f32, 0.0), out1[65]);
+    try testing.expectEqual(@as(f32, 3.0), out1[66]);
+    try testing.expect(out1[0] != out2[0] or out1[1] != out2[1]);
 }
