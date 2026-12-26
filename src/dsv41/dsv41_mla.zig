@@ -263,6 +263,19 @@ fn blockMax(sc: *Scope, scores: A, bs: usize) !A {
     return sc.max(try sc.reshape(padded, &.{ ci(L), ci(n_blocks), ci(bs) }), -1, false);
 }
 
+/// Block maxima of a tile starting at key offset `t0`, pinning each query's newest global block to `+inf`.
+fn blockMaxTilePin(ts: *Scope, scores: A, lens: A, t0: usize, bs: usize) !A {
+    // `lens - t0` pins the same block as the global index only where a tile splits on block edges.
+    if (mlx.streamIsGpu(ts.s) and t0 % bs == 0) {
+        const lens_tile = if (t0 == 0) lens else try ts.sub(lens, try ts.i(ci(t0)));
+        return kernels.blockMaxPin(ts, scores, lens_tile, bs);
+    }
+    const p = try blockMax(ts, scores, bs);
+    const last = try ts.op1(mlx.mlx_floor, try ts.div(try ts.astype(try ts.sub(lens, try ts.i(1)), .float32), try ts.f(@floatFromInt(bs))));
+    const bidx = try ts.astype(try ts.reshape(try ts.arange(t0 / bs, t0 / bs + dim(p, 1)), &.{ 1, ci(dim(p, 1)) }), .float32);
+    return ts.where(try ts.op2(mlx.mlx_equal, bidx, last), try ts.f(std.math.inf(f32)), p);
+}
+
 /// `candidateBlocks` as the picked block ids `[L, kb]` int32 (ascending, -1 = a block no query reaches), or none when
 /// every block is kept.
 pub fn candidateBlockIds(sc: *Scope, fused: bool, trace: ?*Trace, li: usize, scores: A, lens: A, bs: usize, kb: usize) !A {
@@ -356,18 +369,34 @@ const Running = struct {
 
     /// The running set with the top-`k` of `scores` (columns are ids `base` on) folded in, as handles outliving `ts`.
     /// The running ids all precede the tile's and both lists ascend, so a tie on the merged row goes to the lower id
-    /// as on the whole row.
-    fn folded(self: *const Running, ts: *Scope, scores: A, base: usize, k: usize) !Running {
-        const local = try kernels.topkIndices(ts, scores, @min(k, dim(scores, 1)));
-        var ids = try ts.add(local, try ts.i(ci(base)));
-        var vals = try ts.takeAlong(scores, local, -1);
-        if (self.ids.ctx != null) {
-            ids = try ts.concat(&.{ self.ids, ids }, -1);
-            vals = try ts.concat(&.{ self.vals, vals }, -1);
-            const keep = try kernels.topkIndices(ts, vals, @min(k, dim(vals, 1)));
-            ids = try ts.takeAlong(ids, keep, -1);
-            vals = try ts.takeAlong(vals, keep, -1);
+    /// as on the whole row. When `keep_vals` is false, the final `vals` handle is omitted.
+    fn folded(self: *const Running, ts: *Scope, scores: A, base: usize, k: usize, keep_vals: bool) !Running {
+        if (mlx.streamIsGpu(ts.s)) {
+            const prev: ?kernels.sel.FoldOut = if (self.ids.ctx != null) blk: {
+                std.debug.assert(self.vals.ctx != null);
+                break :blk .{ .ids = self.ids, .vals = self.vals };
+            } else null;
+            const scores_f32 = try ts.astype(scores, .float32);
+            if (!keep_vals) {
+                return .{ .ids = try kernels.sel.topkFoldIds(ts.s, scores_f32, prev, base, k), .vals = none };
+            }
+            const f = try kernels.sel.topkFold(ts.s, scores_f32, prev, base, k);
+            return .{ .ids = f.ids, .vals = f.vals };
         }
+        const local = try kernels.topkIndices(ts, scores, @min(k, dim(scores, 1)));
+        var ids = if (base == 0) local else try ts.add(local, try ts.i(ci(base)));
+        if (self.ids.ctx == null) {
+            if (!keep_vals) return .{ .ids = ts.out(ids), .vals = none };
+            const vals = try ts.takeAlong(scores, local, -1);
+            return .{ .ids = ts.out(ids), .vals = ts.out(vals) };
+        }
+        var vals = try ts.takeAlong(scores, local, -1);
+        ids = try ts.concat(&.{ self.ids, ids }, -1);
+        vals = try ts.concat(&.{ self.vals, vals }, -1);
+        const keep = try kernels.topkIndices(ts, vals, @min(k, dim(vals, 1)));
+        ids = try ts.takeAlong(ids, keep, -1);
+        if (!keep_vals) return .{ .ids = ts.out(ids), .vals = none };
+        vals = try ts.takeAlong(vals, keep, -1);
         return .{ .ids = ts.out(ids), .vals = ts.out(vals) };
     }
 };
@@ -391,6 +420,7 @@ fn indexStreamMode(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale:
     var t0: usize = 0;
     while (t0 < nb) : (t0 += tile) {
         const t1 = @min(nb, t0 + tile);
+        const is_last = t1 >= nb;
         var ts = sc.child();
         defer ts.deinit();
         var scores = if (wide_nax)
@@ -400,23 +430,34 @@ fn indexStreamMode(sc: *Scope, rows: *const Rows, nb: usize, q: A, w: A, wscale:
         var next_blocks = Running{};
         errdefer next_blocks.free();
         if (kb > 0) {
-            var piece = try blockMax(&ts, scores, bs);
-            const last = try ts.op1(mlx.mlx_floor, try ts.div(try ts.astype(try ts.sub(lens, try ts.i(1)), .float32), try ts.f(@floatFromInt(bs))));
-            const bidx = try ts.astype(try ts.reshape(try ts.arange(t0 / bs, t0 / bs + dim(piece, 1)), &.{ 1, ci(dim(piece, 1)) }), .float32);
-            piece = try ts.where(try ts.op2(mlx.mlx_equal, bidx, last), try ts.f(std.math.inf(f32)), piece);
-            next_blocks = try blocks.folded(&ts, piece, t0 / bs, kb);
+            const piece = try blockMaxTilePin(&ts, scores, lens, t0, bs);
+            next_blocks = try blocks.folded(&ts, piece, t0 / bs, kb, true);
         }
         if (mask.ctx != null) {
             var o = mlx.mlx_array_new();
             const rep = try ts.res(mlx.mlx_repeat_axis(&o, try ts.slice(mask, -1, t0 / bs, (t1 + bs - 1) / bs), ci(bs), -1, ts.s), &o);
             scores = try ts.where(try ts.slice(rep, -1, 0, t1 - t0), scores, try ts.f(-std.math.inf(f32)));
         }
-        var next = try picks.folded(&ts, scores, t0, k);
+        var next = try picks.folded(&ts, scores, t0, k, !is_last);
         errdefer next.free();
-        const done = [_]A{ next.ids, next.vals, next_blocks.ids, next_blocks.vals };
-        const ev = if (kb > 0) &done else done[0..2];
+        var done: [4]A = undefined;
+        var n_done: usize = 0;
+        done[n_done] = next.ids;
+        n_done += 1;
+        if (next.vals.ctx != null) {
+            done[n_done] = next.vals;
+            n_done += 1;
+        }
+        if (kb > 0) {
+            done[n_done] = next_blocks.ids;
+            n_done += 1;
+            if (next_blocks.vals.ctx != null) {
+                done[n_done] = next_blocks.vals;
+                n_done += 1;
+            }
+        }
         // On Cooler, submitting the pass frees the tile's pool buffers for the next tile without draining the GPU.
-        try w_mod.submitAll(ev);
+        try w_mod.submitAll(done[0..n_done]);
         picks.free();
         picks = next;
         if (kb > 0) {
@@ -476,10 +517,17 @@ fn indexStreamWindowed(
             const cols = try ts.reshape(try ts.arange(t0, t1), &.{ 1, ci(t1 - t0) });
             scores = try ts.where(try ts.ge(cols, row_lo_local), scores, try ts.f(-std.math.inf(f32)));
         }
-        var next = try picks.folded(&ts, scores, t0, k);
+        var next = try picks.folded(&ts, scores, t0, k, t1 < tail_nb);
         errdefer next.free();
-        const done = [_]A{ next.ids, next.vals };
-        try w_mod.submitAll(&done);
+        var done: [2]A = undefined;
+        var n_done: usize = 0;
+        done[n_done] = next.ids;
+        n_done += 1;
+        if (next.vals.ctx != null) {
+            done[n_done] = next.vals;
+            n_done += 1;
+        }
+        try w_mod.submitAll(done[0..n_done]);
         picks.free();
         picks = next;
     }

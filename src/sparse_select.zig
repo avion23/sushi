@@ -29,7 +29,7 @@ fn ints(vals: []const i32) !A {
 
 /// The K largest of each row of `x` [L, n] f32 (K <= n), ascending with ties to the lower index: 11+11+10-bit
 /// radix select with threadgroup candidate compaction (direct ascending emission when n <= K per
-/// proof/dsv41-route/SparseSelectSoundness.lean: full_scan; no-op when K == 0 or n <= 0). A variant defines `n`, `xr`, `ELEM(i)`, and `EMIT(p, i)`.
+/// proof/dsv41-route/SparseSelectSoundness.lean: full_scan; no-op when kk[0] <= 0 or n <= 0). A variant defines `n`, `xr`, `ELEM(i)`, and `EMIT(p, i)`.
 pub const TOPK_BODY = msl.TOPK_BODY;
 
 pub const TOPK_PRE = msl.TOPK_PRE;
@@ -44,6 +44,12 @@ pub const TOPK_BELOW_SOURCE = msl.TOPK_BELOW_SOURCE;
 
 /// The K largest of each row of `x` among its candidate indices `ids` `[L, C]` (ascending).
 pub const TOPK_MERGE_SOURCE = msl.TOPK_MERGE_SOURCE;
+
+/// Fused single-pass running top-k fold emitting `(out_ids, out_vals)`.
+pub const TOPK_FOLD_SOURCE = msl.TOPK_FOLD_SOURCE;
+
+/// Single-output variant of `TOPK_FOLD_SOURCE` emitting `out_ids` only.
+pub const TOPK_FOLD_IDS_SOURCE = msl.TOPK_FOLD_IDS_SOURCE;
 
 pub const TOPK_HEADER = msl.TOPK_HEADER;
 
@@ -198,6 +204,8 @@ var topk_def = Def{ .name = "sushi_topk", .ins = &.{ "x", "kk" }, .outs = &.{"ou
 var topk_below_def = Def{ .name = "sushi_topk_below", .ins = &.{ "x", "kk", "lens" }, .outs = &.{"out"}, .source = TOPK_BELOW_SOURCE, .header = TOPK_HEADER };
 var topk_chunk_def = Def{ .name = "sushi_topk_chunk", .ins = &.{ "x", "kk" }, .outs = &.{"out"}, .source = TOPK_CHUNK_SOURCE, .header = TOPK_HEADER };
 var topk_merge_def = Def{ .name = "sushi_topk_merge", .ins = &.{ "x", "ids", "kk" }, .outs = &.{"out"}, .source = TOPK_MERGE_SOURCE, .header = TOPK_HEADER };
+var topk_fold_def = Def{ .name = "sushi_topk_fold", .ins = &.{ "scores", "prev_ids", "prev_vals", "kk" }, .outs = &.{ "out_ids", "out_vals" }, .source = TOPK_FOLD_SOURCE, .header = TOPK_HEADER };
+var topk_fold_ids_def = Def{ .name = "sushi_topk_fold_ids", .ins = &.{ "scores", "prev_ids", "prev_vals", "kk" }, .outs = &.{"out_ids"}, .source = TOPK_FOLD_IDS_SOURCE, .header = TOPK_HEADER };
 var idx_score_def = Def{ .name = "sushi_index_scores", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_SCORE_SOURCE };
 var idx_tile_def = Def{ .name = "sushi_index_tile", .ins = &.{ "q", "keys", "w", "meta", "wsc" }, .outs = &.{"scores"}, .source = IDX_TILE_SOURCE };
 
@@ -332,10 +340,9 @@ pub inline fn shared() *SharedState {
     return state_cell.get();
 }
 
-/// Launches the top-k kernels (one threadgroup a row, chunked and merged, cut at each row's length) at `topk_tg`
-/// threads, halving it until they run: Metal grants them fewer than 1024 threads a group on some GPUs (M1, M2). Every
-/// arch whose forward launches one runs this at its load, before a plan records a launch; all four are launched, so
-/// the width is the GPU's, whichever arch loads first.
+/// Launches all six top-k kernels (single-TG, chunk/merge, length-capped, and fold) at `topk_tg` threads, halving it
+/// until Metal accepts them (M1/M2 cap below 1024). Every arch using one runs this at load before recording a plan, so
+/// the granted width is shared whichever arch loads first.
 pub fn probeTopk(s: mlx.mlx_stream) !void {
     defer mlx.setExpectedRefusal(null);
     const widest = shared().topk_tg;
@@ -360,7 +367,7 @@ fn probeTopkOnce(s: mlx.mlx_stream) !void {
     defer _ = mlx.mlx_array_free(x);
     const lens = try mlx.newData(&[_]i32{64}, &.{ 1, 1 }, .int32);
     defer _ = mlx.mlx_array_free(lens);
-    var outs: [3]A = undefined;
+    var outs: [6]A = undefined;
     var made: usize = 0;
     defer for (outs[0..made]) |o| {
         _ = mlx.mlx_array_free(o);
@@ -371,6 +378,13 @@ fn probeTopkOnce(s: mlx.mlx_stream) !void {
     made = 2;
     outs[2] = try topkIndicesBelow(s, x, 1, 4, lens);
     made = 3;
+    const fold = try topkFold(s, x, null, 0, 4);
+    outs[3] = fold.ids;
+    made = 4;
+    outs[4] = fold.vals;
+    made = 5;
+    outs[5] = try topkFoldIds(s, x, fold, 64, 4);
+    made = 6;
     const vec = mlx.mlx_vector_array_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_eval(vec));
@@ -427,6 +441,66 @@ pub fn topkIndices(s: mlx.mlx_stream, x: A, k: usize) !A {
 /// `topkIndices` for an explicit `load` (`topkSplitsWith`).
 pub fn topkIndicesWith(s: mlx.mlx_stream, x: A, k: usize, load: TopkLoad) !A {
     return topkIndicesSplit(s, x, k, topkSplitsWith(dim(x, 0), dim(x, 1), k, load));
+}
+
+/// Running top-k state `(ids, vals)` (`[L, k]` int32 and f32) carried across `topkFold` / `topkFoldIds` tiles.
+pub const FoldOut = struct { ids: A, vals: A };
+
+fn topkFoldLaunch(s: mlx.mlx_stream, def: *Def, scores: A, prev: ?FoldOut, base: usize, k: usize, out: []A, comptime with_vals: bool) !void {
+    const L = dim(scores, 0);
+    const n_tile = dim(scores, 1);
+    std.debug.assert(mlx.mlx_array_dtype(scores) == .float32);
+    const k_prev: usize = if (prev) |p| blk: {
+        const kp = dim(p.ids, 1);
+        std.debug.assert(dim(p.ids, 0) == L and dim(p.vals, 0) == L and dim(p.vals, 1) == kp);
+        std.debug.assert(mlx.mlx_array_dtype(p.ids) == .int32 and mlx.mlx_array_dtype(p.vals) == .float32);
+        break :blk kp;
+    } else 0;
+    const k_eff = @min(k, k_prev + n_tile);
+    const kk = try ints(&.{ @intCast(k_eff), @intCast(base), @intCast(k_prev) });
+    defer _ = mlx.mlx_array_free(kk);
+    const dummy_i = if (prev == null) try ints(&.{0}) else A{ .ctx = null };
+    defer if (dummy_i.ctx != null) {
+        _ = mlx.mlx_array_free(dummy_i);
+    };
+    const dummy_f = if (prev == null) try mlx.newData(&[_]f32{0}, &.{1}, .float32) else A{ .ctx = null };
+    defer if (dummy_f.ctx != null) {
+        _ = mlx.mlx_array_free(dummy_f);
+    };
+    const pi = if (prev) |p| p.ids else dummy_i;
+    const pv = if (prev) |p| p.vals else dummy_f;
+    const id_spec = OutSpec{ .shape = &.{ ci(L), ci(k_eff) }, .dt = .int32 };
+    const outs: []const OutSpec = if (with_vals)
+        &.{ id_spec, .{ .shape = &.{ ci(L), ci(k_eff) }, .dt = .float32 } }
+    else
+        &.{id_spec};
+    try launch(
+        s,
+        def,
+        &.{ scores, pi, pv, kk },
+        outs,
+        .{ shared().topk_tg, L, 1 },
+        .{ shared().topk_tg, 1, 1 },
+        &.{.{ .name = "TG", .v = ci(shared().topk_tg) }},
+        &.{},
+        out,
+    );
+}
+
+/// Fused running top-k fold: selects the `k` largest of `prev.vals ++ scores` (`prev.ids` < `base`, ascending) in one
+/// launch, returning `{ ids, vals }` (`[L, k_eff]`). When `prev` is null, passes 1-element dummies with `k_prev = 0`.
+pub fn topkFold(s: mlx.mlx_stream, scores: A, prev: ?FoldOut, base: usize, k: usize) !FoldOut {
+    var o: [2]A = undefined;
+    try topkFoldLaunch(s, &topk_fold_def, scores, prev, base, k, &o, true);
+    return .{ .ids = o[0], .vals = o[1] };
+}
+
+/// Final-tile running top-k fold when values are no longer needed: emits `out_ids` `[L, k_eff]` only, skipping
+/// `out_vals` allocation and writes.
+pub fn topkFoldIds(s: mlx.mlx_stream, scores: A, prev: ?FoldOut, base: usize, k: usize) !A {
+    var o: [1]A = undefined;
+    try topkFoldLaunch(s, &topk_fold_ids_def, scores, prev, base, k, &o, false);
+    return o[0];
 }
 
 /// `topkIndices` of `x` `[rows, n]`, which `topkSplits` leaves in one threadgroup a row, with every pick not under its

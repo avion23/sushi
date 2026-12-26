@@ -7,9 +7,10 @@ pub const TOPK_BODY =
     \\threadgroup uint _tk_raw[2048u + _TK_CAND_BIG];
     \\threadgroup atomic_uint _tk_gt[32], _tk_eq[32], _tk_cand_n;
     \\threadgroup uint _tk_sel[4], _tk_sg_tot[32];
-    \\const uint K = uint(kk[0]);
-    \\if (K == 0u || n <= 0) {
-    \\} else if (n <= int(K)) {
+    \\const int _tk_ki = kk[0];
+    \\const uint K = uint(_tk_ki);
+    \\if (_tk_ki <= 0 || n <= 0) {
+    \\} else if (n <= _tk_ki) {
     \\  for (int _tk_i = int(tid); _tk_i < n; _tk_i += TG) EMIT(uint(_tk_i), _tk_i);
     \\} else {
     \\  const int _tk_nsg = TG / 32;
@@ -395,6 +396,43 @@ pub const TOPK_MERGE_SOURCE = TOPK_PRE ++
     \\#define EMIT(p, i) out[size_t(l) * kk[0] + (p)] = ir[i]
     \\
 ++ TOPK_BODY;
+
+fn topkFoldSource(comptime emit_vals: bool) [:0]const u8 {
+    return TOPK_PRE ++
+        \\const int l = threadgroup_position_in_grid.y;
+        \\const int _fold_kp = kk[2], _fold_base = kk[1], _fold_nt = scores_shape[1];
+        \\const int n = _fold_kp + _fold_nt;
+        \\const auto xr = scores + size_t(l) * _fold_nt;
+        \\const auto pir = prev_ids + size_t(l) * _fold_kp;
+        \\const auto pvr = prev_vals + size_t(l) * _fold_kp;
+        \\const size_t _fold_ro = size_t(l) * kk[0];
+        \\#define TOPK_HAS_F4 0
+        \\#define ELEM(i) sushi_key((i) < _fold_kp ? pvr[(i)] : xr[(i) - _fold_kp])
+        \\
+    ++ (if (emit_vals)
+        \\#define EMIT(p, i) do { \
+        \\  const int _i = (i); \
+        \\  const bool _p = _i < _fold_kp; \
+        \\  out_ids[_fold_ro + (p)] = _p ? pir[_i] : (_fold_base + (_i - _fold_kp)); \
+        \\  out_vals[_fold_ro + (p)] = _p ? pvr[_i] : xr[_i - _fold_kp]; \
+        \\} while (0)
+        \\
+    else
+        \\#define EMIT(p, i) do { \
+        \\  const int _i = (i); \
+        \\  out_ids[_fold_ro + (p)] = (_i < _fold_kp) ? pir[_i] : (_fold_base + (_i - _fold_kp)); \
+        \\} while (0)
+        \\
+    ) ++ TOPK_BODY;
+}
+
+/// Fused single-pass running top-k fold: selects the K largest of `prev_vals ++ scores` per row in ascending true-id
+/// order (`prev_ids` precede `base` and both lists ascend, preserving lower-id ties), emitting `out_ids` `[L, K]`
+/// int32 and `out_vals` `[L, K]` f32 (`kk = {K, base, k_prev}`).
+pub const TOPK_FOLD_SOURCE = topkFoldSource(true);
+
+/// Single-output variant of `TOPK_FOLD_SOURCE` when values are no longer needed: emits `out_ids` `[L, K]` int32 only.
+pub const TOPK_FOLD_IDS_SOURCE = topkFoldSource(false);
 pub const TOPK_HEADER = metal_keys.HEADER ++
     \\inline uint sushi_key(float f) { return sushi_float_key_nan_high(f); }
     \\inline float4 sushi_load_f4(const device float* p, int i) { return reinterpret_cast<const device float4*>(p)[i]; }
