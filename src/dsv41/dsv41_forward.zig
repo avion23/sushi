@@ -437,7 +437,7 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li: 
 
 /// Whether layer `li` of a joined forward is statically eligible to queue its routed chain speculatively.
 fn specEligibleRows(m: *const Model, total_rows: usize, li: usize) bool {
-    if (projection.any() or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX) return false;
+    if (projection.any() or m.overlay_has_proj or m.extract_tap != null or !m.route_spec or m.sync_layers or total_rows > exl3.kernels.DECODE_ROWS_MAX) return false;
     if (m.trace != null or m.profile != null or m.tap != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,

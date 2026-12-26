@@ -37,6 +37,7 @@ const hck = @import("../hc_kernels.zig");
 const sel = @import("../sparse_select.zig");
 pub const loop_mod = @import("dsv41_loop.zig");
 pub const lora_mod = @import("dsv41_lora.zig");
+pub const overlay_mod = @import("dsv41_overlay.zig");
 pub const offload_max_kv_sources = dsv41_offload.max_kv_sources;
 
 const A = sc_mod.A;
@@ -477,6 +478,12 @@ pub const Layer = struct {
     in_shared: ?exl3.linear.Shared = null,
     lora: ?*const LayerLora = null,
     folded_active: bool = false,
+    overlay_ffn_dirs: [overlay_mod.max_rank]A = @splat(none),
+    overlay_ffn_strengths: [overlay_mod.max_rank]f32 = @splat(0),
+    overlay_ffn_rank: u8 = 0,
+    overlay_attn_dirs: [overlay_mod.max_rank]A = @splat(none),
+    overlay_attn_strengths: [overlay_mod.max_rank]f32 = @splat(0),
+    overlay_attn_rank: u8 = 0,
 };
 
 pub const TrunkSlice = struct {
@@ -1281,6 +1288,7 @@ pub const LoadCtx = struct {
     engram_policy: ?engram_store.HostPolicy = null,
     engram_host_bytes: ?*u64 = null,
     dspark: *?DsparkW,
+    overlay: ?*const overlay_mod.Overlay = null,
 
     pub fn engramPolicy(self: *const LoadCtx) engram_store.HostPolicy {
         return self.engram_policy orelse .{
@@ -2153,6 +2161,9 @@ pub const Model = struct {
     index_stream_tile: usize = INDEX_STREAM_TILE,
     pack_kv: bool = true,
     route_stats: ?*RouteStats = null,
+    overlay_has_proj: bool = false,
+    overlay_digest: u64 = 0,
+    extract_tap: ?*overlay_mod.ExtractTap = null,
     sync_layers: bool = false,
     pipe_depth: usize = cfg_mod.prefill_pipe_depth,
     pipe: Inflight = .{},

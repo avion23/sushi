@@ -26,6 +26,7 @@ const expert_bias_math = @import("../expert_bias/math.zig");
 const store_mod = @import("dsv41_store.zig");
 const loop_ops = @import("../tensor/loop_ops.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const overlay_mod = types.overlay_mod;
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -1077,6 +1078,41 @@ pub fn applyNonBosLayer(lc: *LoadCtx, ly: *Layer, ids: []const u16) !void {
     if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl_non_bos = try maskNonBos(lc, ly.gate_bias_vl, ids);
 }
 
+fn applyOverlayBias(lc: *LoadCtx, bias: A, ov: *const overlay_mod.Overlay, li: usize) !A {
+    const values = try lc.gpa.dupe(f32, try sc_mod.hostF32(bias));
+    defer lc.gpa.free(values);
+    if (values.len != lc.cfg.experts) return error.Dsv41WeightLayout;
+    ov.applyGateBias(li, values);
+    const host = mlx.engine.enter(lc.s);
+    defer host.end();
+    const out = try lc.own(try mlx.newData(values.ptr, &.{ 1, ci(values.len) }, .float32));
+    try lc.stageEval(out);
+    return out;
+}
+
+fn loadOverlayDirs(lc: *LoadCtx, src: ?[]const f32, rank: u8, dim_n: usize, out_dirs: *[overlay_mod.max_rank]A) !void {
+    if (rank == 0) return;
+    const flat = src orelse return error.Dsv41WeightLayout;
+    const host = mlx.engine.enter(lc.s);
+    defer host.end();
+    for (0..rank) |k| {
+        const row = flat[k * dim_n ..][0..dim_n];
+        const arr = try lc.own(try mlx.newData(row.ptr, &.{ci(dim_n)}, .float32));
+        try lc.stageEval(arr);
+        out_dirs[k] = arr;
+    }
+}
+
+fn biasAnchorFromHost(gpa: std.mem.Allocator, values: []const f32) !f32 {
+    var scratch_stack: [1024]f32 = undefined;
+    const scratch = if (values.len <= scratch_stack.len)
+        scratch_stack[0..values.len]
+    else
+        try gpa.alloc(f32, values.len);
+    defer if (values.len > scratch_stack.len) gpa.free(scratch);
+    return expert_bias_math.biasAnchorQ05(values, scratch);
+}
+
 fn maskNonBos(lc: *LoadCtx, bias: A, ids: []const u16) !A {
     const values = try lc.gpa.dupe(f32, try sc_mod.hostF32(bias));
     defer lc.gpa.free(values);
@@ -1149,6 +1185,26 @@ pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: u
     const vl_key = try lkey(&vl_name, pfx, id, "ffn.gate.bias_vl");
     if (!stage and w.get(vl_key) != null)
         ly.gate_bias_vl = try lc.ownReshape(try loadDense(lc, w, vl_key, .float32), &.{ 1, ci(experts) });
+    var pre_overlay_bias: ?[]f32 = null;
+    defer if (pre_overlay_bias) |v| lc.gpa.free(v);
+    if (!stage) {
+        if (lc.overlay) |ov| {
+            // Preserve the pre-overlay router distribution for `biasAnchorQ05` so finite `police_pen`
+            // or `gate_bias_delta` never skews `expert_cache_bias` scoring on healthy experts.
+            // Vision `gate_bias_vl` is intentionally left untouched (distinct distribution).
+            pre_overlay_bias = try lc.gpa.dupe(f32, try sc_mod.hostF32(ly.gate_bias));
+            ly.gate_bias = try applyOverlayBias(lc, ly.gate_bias, ov, li);
+            if (li < ov.layers.len) {
+                const lo = &ov.layers[li];
+                ly.overlay_ffn_rank = lo.ffn_rank;
+                ly.overlay_ffn_strengths = lo.ffn_strengths;
+                try loadOverlayDirs(lc, lo.ffn_dirs, lo.ffn_rank, c.dim, &ly.overlay_ffn_dirs);
+                ly.overlay_attn_rank = lo.attn_rank;
+                ly.overlay_attn_strengths = lo.attn_strengths;
+                try loadOverlayDirs(lc, lo.attn_dirs, lo.attn_rank, c.dim, &ly.overlay_attn_dirs);
+            }
+        }
+    }
     errdefer {
         if (ly.gate_bias_host.len != 0) lc.gpa.free(ly.gate_bias_host);
         if (ly.gate_bias_non_bos_host.len != 0) lc.gpa.free(ly.gate_bias_non_bos_host);
@@ -1157,16 +1213,28 @@ pub fn loadLayer(lc: *LoadCtx, w: *model_weights.Weights, pfx: []const u8, id: u
         if (!stage) {
             ly.gate_bias = try maskDropped(lc, ly.gate_bias, d, li, experts);
             if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl = try maskDropped(lc, ly.gate_bias_vl, d, li, experts);
+            if (pre_overlay_bias) |vals| {
+                for (vals, 0..) |*v, e| {
+                    if (d.isDropped(li, e)) v.* = -std.math.inf(f32);
+                }
+            }
         }
     }
     if (!stage) {
         try cacheHostBias(lc.gpa, ly.gate_bias, &ly.gate_bias_host, &ly.gate_bias_b0);
+        if (pre_overlay_bias) |vals| ly.gate_bias_b0 = try biasAnchorFromHost(lc.gpa, vals);
     }
     if (!stage and c.non_bos_mask.has_any) {
         const ids = c.non_bos_mask.layerSlice(li);
         if (ids.len != 0) {
             ly.gate_bias_non_bos = try maskNonBos(lc, ly.gate_bias, ids);
             try cacheHostBias(lc.gpa, ly.gate_bias_non_bos, &ly.gate_bias_non_bos_host, &ly.gate_bias_non_bos_b0);
+            if (pre_overlay_bias) |vals| {
+                const nb = try lc.gpa.dupe(f32, vals);
+                defer lc.gpa.free(nb);
+                applyNonBos(nb, ids);
+                ly.gate_bias_non_bos_b0 = try biasAnchorFromHost(lc.gpa, nb);
+            }
             if (ly.gate_bias_vl.ctx != null) ly.gate_bias_vl_non_bos = try maskNonBos(lc, ly.gate_bias_vl, ids);
         }
     }
