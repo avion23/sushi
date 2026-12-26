@@ -29,6 +29,9 @@ const PrefetchCredit = prefetch_plan.PrefetchCredit;
 pub const FILL_WORKERS: usize = 4;
 /// A serving fill reads ~0.25 MB spans: an SSD reaches its rate at that size only with 8+ reads in flight.
 pub const SERVE_FILL_WORKERS: usize = 8;
+/// Per-worker bounce cap for the 8-worker prefetch pool (`8 * 8 MiB = 64 MiB` inside `BOUNCE_BYTES`),
+/// floored to `maxSpanBytes` when a pack contains a wider single span.
+pub const PREFETCH_BOUNCE_CAP: usize = 8 * 1024 * 1024;
 pub const COALESCE_MAX: u64 = 16 * 1024 * 1024;
 
 pub const probe_widths = [_]usize{ 2, 4, 8 };
@@ -312,10 +315,12 @@ pub const Prefetcher = struct {
         }
     }
 
-    pub const parked_max: usize = 4;
-    /// Soft cap for steady-state retained staging buffers (`self.staging` and `self.parked[*].buf`); buffers grown
+    pub const parked_max: usize = 16;
+    /// Soft cap for steady-state retained staging buffers (`self.staging` and each `self.parked[*].buf`); buffers grown
     /// beyond `@max(bounce_cap, staging_retain_cap)` are freed once idle so multi-row bursts never pin unbilled RAM.
     pub const staging_retain_cap: usize = 16 * 1024 * 1024;
+    /// Aggregate steady-state cap across idle `self.parked[*].buf` buffers so drained slots do not pin unbilled RAM.
+    pub const parked_retain_total_cap: usize = 32 * 1024 * 1024;
     /// Per-job staging cap for Phase 1 reads (always admits at least 1 expert; widens to `bounce_cap` for wide BF16).
     pub const staging_job_cap: usize = 24 * 1024 * 1024;
 
@@ -507,13 +512,32 @@ pub const Prefetcher = struct {
     host_wait_ns: std.atomic.Value(u64) = .init(0),
     job_ns: std.atomic.Value(u64) = .init(0),
 
+    /// Derives prefetch `FillPool` dimensions within the `SERVE_FILL_WORKERS * PREFETCH_BOUNCE_CAP`
+    /// (`64 MiB`) share of `BOUNCE_BYTES`, scaling workers down when a wide single span lifts `bounce_cap`.
+    pub fn poolShape(serving_opts: io_mod.FillOptions, max_span_bytes: u64) struct { workers: usize, bounce_cap: usize, coalesce_max: u64 } {
+        const max_span_padded = std.math.add(u64, max_span_bytes, @as(u64, @intCast(io_mod.pageSize()))) catch serving_opts.bounce_cap;
+        const min_bounce: usize = if (io_mod.checkedPageRoundUp(max_span_padded)) |up|
+            std.math.cast(usize, up) orelse serving_opts.bounce_cap
+        else |_|
+            serving_opts.bounce_cap;
+        const pf_bounce_cap = @min(serving_opts.bounce_cap, @max(PREFETCH_BOUNCE_CAP, min_bounce));
+        const pf_budget_bytes: usize = SERVE_FILL_WORKERS * PREFETCH_BOUNCE_CAP;
+        const pf_worker_cap: usize = if (pf_bounce_cap == 0) 1 else @max(1, pf_budget_bytes / pf_bounce_cap);
+        return .{
+            .workers = @min(serving_opts.workers, @min(SERVE_FILL_WORKERS, pf_worker_cap)),
+            .bounce_cap = pf_bounce_cap,
+            .coalesce_max = @min(@max(COALESCE_MAX, serving_opts.coalesce_max), pf_bounce_cap),
+        };
+    }
+
     pub fn create(host: Host, serving_opts: io_mod.FillOptions, credit: PrefetchCredit, min_bytes: u64) !*Prefetcher {
         const pf = try host.allocator.create(Prefetcher);
         errdefer host.allocator.destroy(pf);
+        const shape = poolShape(serving_opts, host.store.maxSpanBytes());
         const pool = try io_mod.FillPool.create(host.allocator, .{
-            .workers = @min(serving_opts.workers, FILL_WORKERS),
-            .bounce_cap = serving_opts.bounce_cap,
-            .coalesce_max = @max(COALESCE_MAX, serving_opts.coalesce_max),
+            .workers = shape.workers,
+            .bounce_cap = shape.bounce_cap,
+            .coalesce_max = shape.coalesce_max,
             .priority = .prefetch,
         });
         errdefer pool.destroy();
@@ -692,6 +716,23 @@ pub const Prefetcher = struct {
         }
     }
 
+    fn retainedParkedBytes(self: *const Prefetcher) usize {
+        var total: usize = 0;
+        for (&self.parked) |*slot| {
+            if (!slot.valid) total += slot.buf.len;
+        }
+        return total;
+    }
+
+    fn trimIdleParkedBuf(self: *Prefetcher, buf: *[]align(io_mod.align_bytes) u8) void {
+        if (buf.*.len == 0) return;
+        const cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
+        if (buf.*.len > cap or self.retainedParkedBytes() > parked_retain_total_cap) {
+            self.host.allocator.free(buf.*);
+            buf.* = &.{};
+        }
+    }
+
     fn copyMatchingStaged(
         slot: *const ParkedSlot,
         occurrences: []const u16,
@@ -716,7 +757,7 @@ pub const Prefetcher = struct {
             if (slot.valid and slot.layer == layer) {
                 slot.valid = false;
                 slot.want_len = 0;
-                self.trimIdleBuf(&slot.buf);
+                self.trimIdleParkedBuf(&slot.buf);
                 _ = self.live.fetchSub(1, .release);
                 if (count_stale) _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
                 dropped = true;
@@ -791,7 +832,7 @@ pub const Prefetcher = struct {
                 _ = self.live.fetchSub(1, .release);
                 _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
             }
-            self.trimIdleBuf(&slot.buf);
+            self.trimIdleParkedBuf(&slot.buf);
         }
         self.mu.unlock(io);
     }
@@ -1026,7 +1067,7 @@ pub const Prefetcher = struct {
 
                 self.mu.lockUncancelable(io);
                 const retain_cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
-                if (!self.parked[pi].valid and self.parked[pi].buf.len == 0 and taken_buf.len <= retain_cap) {
+                if (!self.parked[pi].valid and self.parked[pi].buf.len == 0 and taken_buf.len <= retain_cap and self.retainedParkedBytes() + taken_buf.len <= parked_retain_total_cap) {
                     self.parked[pi].buf = taken_buf;
                 } else {
                     self.host.allocator.free(taken_buf);
@@ -1075,7 +1116,7 @@ pub const Prefetcher = struct {
 
                 self.mu.lockUncancelable(io);
                 const retain_cap = @max(self.pool.opts.bounce_cap, staging_retain_cap);
-                if (!self.parked[pi].valid and self.parked[pi].buf.len == 0 and taken_buf.len <= retain_cap) {
+                if (!self.parked[pi].valid and self.parked[pi].buf.len == 0 and taken_buf.len <= retain_cap and self.retainedParkedBytes() + taken_buf.len <= parked_retain_total_cap) {
                     self.parked[pi].buf = taken_buf;
                 } else {
                     self.host.allocator.free(taken_buf);
@@ -1133,7 +1174,7 @@ pub const Prefetcher = struct {
                 _ = self.live.fetchSub(1, .release);
                 _ = self.jobs_stale_dropped.fetchAdd(1, .monotonic);
             }
-            self.trimIdleBuf(&slot.buf);
+            self.trimIdleParkedBuf(&slot.buf);
         }
         while (self.len != 0 or self.reading_layer >= 0 or self.committing_layer >= 0) self.cv.wait(io, &self.mu) catch {};
         self.mu.unlock(io);

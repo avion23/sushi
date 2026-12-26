@@ -851,6 +851,8 @@ pub const Unresolved = struct {
     pred_layer: usize = 0,
     pred_bos: BosKind = .all,
     pred_visit: usize = 0,
+    /// True once `pred` has been dispatched or skipped as overtaken.
+    pred_issued: bool = false,
     early_submitted: bool = false,
     kept: exl3.rate_groups.Kept = .{},
 
@@ -1723,6 +1725,11 @@ pub fn SpecRing(comptime Entry: type) type {
         pub fn backConst(self: *const Self) ?*const Entry {
             if (self.len == 0) return null;
             return &self.entries[(self.head + self.len - 1) % cap];
+        }
+
+        pub fn at(self: *Self, idx: usize) *Entry {
+            std.debug.assert(idx < self.len);
+            return &self.entries[(self.head + idx) % cap];
         }
 
         pub fn atConst(self: *const Self, idx: usize) *const Entry {
