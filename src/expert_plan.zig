@@ -50,8 +50,8 @@ pub fn fillPeakBytes(expert_bytes: u64, union_size: u16, slots_per_layer: u16, b
     return workspace +| layer +| workspace +| @min(workspace, batch_bytes);
 }
 
-/// The fill pools' bounce buffers: the serving pool's `SERVE_FILL_WORKERS` (8) and the prefetch pool's `FILL_WORKERS` (4),
-/// each at `bounce_size`.
+/// The fill pools' bounce buffers: serving `SERVE_FILL_WORKERS` (8) at `16 MiB` and prefetch
+/// `SERVE_FILL_WORKERS` (8) at `PREFETCH_BOUNCE_CAP` (`8 MiB`), totaling `192 MiB`.
 pub const BOUNCE_BYTES: u64 = 12 * 16 * 1024 * 1024;
 
 pub fn expertBytes(gate_up_rows: u32, hidden: u32, intermediate: u32) !u64 {

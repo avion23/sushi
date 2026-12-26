@@ -1285,6 +1285,14 @@ pub fn recordHostSyncedRdma(src: *const core.Tensor, dst: *core.Tensor, rdma_seq
     if (enabled) core.recordHostSyncedRdma(src, dst, rdma_seq);
 }
 
+/// Non-blocking check: true iff `a` is an engine tensor whose last writer GPU pass and RDMA transfer have finished.
+pub fn isWritten(a: A) bool {
+    if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_isWritten", @TypeOf(isWritten), .{a});
+    if (!enabled) return false;
+    const t = core.ready(a) catch return false;
+    return core.isWritten(t);
+}
+
 /// Waits only until the submitted pass that last wrote `a` completes, leaving later submitted passes running.
 pub fn waitWritten(a: A) core.Error!void {
     if (comptime split.call_cooler_extern) return cooler_call.callTyped("route_waitWritten", @TypeOf(waitWritten), .{a});

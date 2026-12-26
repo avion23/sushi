@@ -44,7 +44,8 @@ const ForwardCtx = trunk_mod.ForwardCtx;
 const Trunk = trunk_mod.Trunk;
 
 /// Layers ahead of a layer whose picks its router input predicts.
-const prefetch_lead_rows: u8 = 3;
+/// Sized past `SpecGate.max_spec_depth` (`4`) so `u.pred_visit > latest_visit` allows dispatch at `D = 3..4`.
+const prefetch_lead_rows: u8 = 6;
 
 /// Builds the `--loop` visit-to-physical-layer schedule ahead of expert engine initialization so streamed loads can
 /// weight per-layer expert cache allotment by visit count (`depth >= 2` promotes core layers toward 100% residency).

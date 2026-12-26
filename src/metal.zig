@@ -1801,6 +1801,12 @@ const M4State = struct {
         noteError(null, text);
     }
 
+    fn feedbackCompletedCleanly(self: *const M4State, ev_val: u64) bool {
+        if (ev_val == 0) return false;
+        const entry = self.fb_ring[@intCast(ev_val & fb_ring_mask)].load(.acquire);
+        return (entry >> 1) == ev_val and (entry & 1) == 0;
+    }
+
     fn feedbackHadError(self: *M4State, ev_val: u64) bool {
         if (ev_val == 0) return false;
         const entry = self.fb_ring[@intCast(ev_val & fb_ring_mask)].load(.acquire);
@@ -4427,6 +4433,26 @@ pub const Committed = struct {
             }
         }
         return false;
+    }
+
+    /// Non-blocking, side-effect-free check: true iff the command buffer completed without error
+    /// (and, when Metal 4 feedback is attached, feedback has arrived without error or timeout).
+    /// Unlike `failed()`, never blocks waiting for feedback or mutates `fb_state` / `lastError`.
+    pub fn completedCleanly(c: Committed) bool {
+        if (comptime split.call_cooler_extern) return cooler_call.callTyped("metal_Committed_completedCleanly", @TypeOf(completedCleanly), .{c});
+        if (c.m4) |slot| {
+            if (slot.timed_out) return false;
+            if (slot.state.done_event.signaledValue() < slot.ev_val) return false;
+            return switch (slot.fb_state) {
+                .none => true,
+                .armed => |box| box.ready.load(.acquire) and !box.had_error,
+                .err_fb => slot.state.feedbackCompletedCleanly(slot.ev_val),
+                .latched_err => false,
+            };
+        }
+        if (c.cmd == null) return false;
+        const completed = 4;
+        return send(usize, c.cmd, "status", .{}) == completed;
     }
 
     /// Whether the command buffer failed; Metal's text is then in `lastError`.

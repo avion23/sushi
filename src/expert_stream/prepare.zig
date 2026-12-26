@@ -26,6 +26,7 @@ const SlabOperand = slabs_mod.SlabOperand;
 const HeldLease = slabs_mod.HeldLease;
 const ScaleRead = slabs_mod.ScaleRead;
 const GroupedLayer = slabs_mod.GroupedLayer;
+const LayerState = slabs_mod.LayerState;
 const FusedViews = slabs_mod.FusedViews;
 const HELD_MAX = slabs_mod.HELD_MAX;
 const Staged = txn_mod.Staged;
@@ -402,8 +403,27 @@ pub fn PrepareFor(comptime Deps: type) type {
             }
         }
 
+        fn noOverlapWork(_: void) void {}
+
         fn runFill(self: *Engine, layer_index: u16, spans: []const io_mod.FillSpan, meta: FillTraceMeta) !void {
-            if (spans.len == 0) return;
+            return runFillOverlapped(self, layer_index, spans, meta, null, {}, noOverlapWork);
+        }
+
+        /// Submits `FillPool` reads first, runs infallible disjoint host work `work_fn(work_ctx)`
+        /// while workers are in kernel `pread`, and always joins the pool before returning.
+        fn runFillOverlapped(
+            self: *Engine,
+            layer_index: u16,
+            spans: []const io_mod.FillSpan,
+            meta: FillTraceMeta,
+            io_txn: ?*FillTxn,
+            work_ctx: anytype,
+            comptime work_fn: fn (@TypeOf(work_ctx)) void,
+        ) !void {
+            if (spans.len == 0) {
+                work_fn(work_ctx);
+                return;
+            }
             const pool = self.io_pool orelse return error.MissingFillPool;
             var plan = try io_mod.FillPlan.init(self.allocator, spans, pool.opts.coalesce_max, pool.opts.workers, false);
             plan.layer = @intCast(layer_index);
@@ -419,8 +439,10 @@ pub fn PrepareFor(comptime Deps: type) type {
             };
             if (can_yield) {
                 if (ensurePrefillTask(self)) |task| {
+                    if (io_txn) |t| t.markIoStarted();
                     if (task.trySubmitIfIdle(plan)) {
                         plan_owned = false;
+                        work_fn(work_ctx);
                         const res = waitPrefillTaskWithYield(self, task, layer_index);
                         self.fill_ns_total += res.elapsed_ns;
                         self.layers[layer_index].stats.fill_ns += res.elapsed_ns;
@@ -432,14 +454,20 @@ pub fn PrepareFor(comptime Deps: type) type {
                     }
                 } else |_| {}
             }
+            if (io_txn) |t| t.markIoStarted();
             var clock = Clock.init();
-            try pool.submit(self.fds, &plan);
+            var submit_err: ?anyerror = null;
+            pool.submit(self.fds, &plan) catch |e| {
+                submit_err = e;
+            };
+            work_fn(work_ctx);
             const outcome = pool.join();
             const elapsed = clock.lap();
             self.fill_ns_total += elapsed;
             self.layers[layer_index].stats.fill_ns += elapsed;
             self.layers[layer_index].stats.fill_wait_ns += elapsed;
             timeline.recordSlabWaitEx(@intCast(layer_index), elapsed, bytes, meta.hits, meta.misses, meta.overlap_mode);
+            if (submit_err) |e| return e;
             try outcome;
             self.fill_bytes_total += bytes;
         }
@@ -592,20 +620,16 @@ pub fn PrepareFor(comptime Deps: type) type {
                 const read_set_idx = try txn.beginSlabs(read_set, .all);
                 const cache_set_idx: ?usize = if (use_union) try txn.beginSlabs(layer.slabs, .all) else null;
 
-                var copy_clock = Clock.init();
+                // Collect SSD spans (trellis `ci % 3 == 0` plus unkept scales) first so host `copyKeptScale`
+                // and union HIT copies run concurrently on disjoint slab regions while `FillPool` is in `pread`.
                 for (resolutions[0..count], 0..) |resolution, g| {
                     for (resolution.bindings, 0..) |binding, position| {
-                        if (binding.hit and use_union) {
-                            const slot = binding.slot orelse return error.ExpertBindingMissing;
-                            for (0..n) |ci| {
-                                const dst = gl.unionRegion(&read_set[ci], g, ci, position);
-                                @memcpy(dst, gl.cacheRegion(&layer.slabs[ci], g, ci, slot));
-                                self.copy_bytes_total += dst.len;
-                            }
+                        if (binding.hit) {
+                            if (use_union and binding.slot == null) return error.ExpertBindingMissing;
                             continue;
                         }
-                        if (binding.hit) continue;
                         const global = gl.groups.base[g] + binding.expert;
+                        const has_kept = if (self.kept) |*k| k.at(layer_index, global).* != null else false;
                         var read: ScaleRead = .{ .expert = global };
                         for (0..n) |ci| {
                             const source = self.store.spanAt(layer_index, global, ci);
@@ -614,7 +638,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                             else
                                 gl.cacheRegion(&layer.slabs[ci], g, ci, binding.slot orelse return error.ExpertBindingMissing);
                             if (ci % 3 != 0) {
-                                if (Deps.copyKeptScale(self, &txn, !use_union, layer_index, global, ci, dst[0..source.len])) continue;
+                                if (has_kept) continue;
                                 read.dst[ci] = dst[0..source.len];
                             }
                             try self.fill_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
@@ -622,15 +646,72 @@ pub fn PrepareFor(comptime Deps: type) type {
                         if (self.kept != null and read.dst[1].len > 0) try self.fill_scratch.scale_reads.append(self.allocator, read);
                     }
                 }
-                const copied = copy_clock.lap();
-                layer.stats.copy_ns += copied;
-                self.copy_ns_total += copied;
-                if (!use_union and self.fill_scratch.spans.items.len > 0) txn.markIoStarted();
-                try runFill(self, layer_index, self.fill_scratch.spans.items, .{ .hits = total_hits, .misses = misses, .overlap_mode = overlap_mode });
+                const CopyWork = struct {
+                    eng: *Engine,
+                    txn: *FillTxn,
+                    layer: *LayerState,
+                    layer_index: u16,
+                    gl: *GroupedLayer,
+                    read_set: []SlabOperand,
+                    resolutions: []const GroupResolution,
+                    use_union: bool,
+
+                    fn run(ctx: @This()) void {
+                        var copy_clock = Clock.init();
+                        for (ctx.resolutions, 0..) |resolution, g| {
+                            for (resolution.bindings, 0..) |binding, position| {
+                                if (binding.hit and ctx.use_union) {
+                                    const slot = binding.slot.?;
+                                    for (0..n) |ci| {
+                                        const dst = ctx.gl.unionRegion(&ctx.read_set[ci], g, ci, position);
+                                        @memcpy(dst, ctx.gl.cacheRegion(&ctx.layer.slabs[ci], g, ci, slot));
+                                        ctx.eng.copy_bytes_total += dst.len;
+                                    }
+                                    continue;
+                                }
+                                if (binding.hit) continue;
+                                const global = ctx.gl.groups.base[g] + binding.expert;
+                                const has_kept = if (ctx.eng.kept) |*k| k.at(ctx.layer_index, global).* != null else false;
+                                if (!has_kept) continue;
+                                for (0..n) |ci| {
+                                    if (ci % 3 == 0) continue;
+                                    const source = ctx.eng.store.spanAt(ctx.layer_index, global, ci);
+                                    const dst = if (ctx.use_union)
+                                        ctx.gl.unionRegion(&ctx.read_set[ci], g, ci, position)
+                                    else
+                                        ctx.gl.cacheRegion(&ctx.layer.slabs[ci], g, ci, binding.slot.?);
+                                    const copied_kept = Deps.copyKeptScale(ctx.eng, ctx.txn, !ctx.use_union, ctx.layer_index, global, ci, dst[0..source.len]);
+                                    std.debug.assert(copied_kept);
+                                }
+                            }
+                        }
+                        const copied = copy_clock.lap();
+                        ctx.layer.stats.copy_ns += copied;
+                        ctx.eng.copy_ns_total += copied;
+                    }
+                };
+                try runFillOverlapped(
+                    self,
+                    layer_index,
+                    self.fill_scratch.spans.items,
+                    .{ .hits = total_hits, .misses = misses, .overlap_mode = overlap_mode },
+                    if (!use_union) &txn else null,
+                    CopyWork{
+                        .eng = self,
+                        .txn = &txn,
+                        .layer = layer,
+                        .layer_index = layer_index,
+                        .gl = gl,
+                        .read_set = read_set,
+                        .resolutions = resolutions[0..count],
+                        .use_union = use_union,
+                    },
+                    CopyWork.run,
+                );
                 try Deps.keepRead(self, layer_index, self.fill_scratch.scale_reads.items);
 
                 if (use_union) {
-                    _ = copy_clock.lap();
+                    var copy_clock = Clock.init();
                     defer {
                         const back = copy_clock.lap();
                         layer.stats.copy_ns += back;
