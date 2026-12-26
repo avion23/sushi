@@ -812,9 +812,13 @@ pub fn diskLayoutKeyWithLoop(allocator: std.mem.Allocator, config: *const @impor
         const qat_suffix: []const u8 = if (m.cfg.comp_i8_keep_fp4_qat) "-qat" else "";
         break :blk try std.fmt.allocPrint(allocator, "{s}-i8gs{d}{s}", .{ base_key, m.cfg.comp_i8_group, qat_suffix });
     } else base_key;
-    if (m.token_map.len == 0) return key;
-    defer allocator.free(key);
-    return try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
+    const key_with_map = if (m.token_map.len == 0) key else blk: {
+        defer allocator.free(key);
+        break :blk try std.fmt.allocPrint(allocator, "{s}-map{x:0>16}", .{ key, std.hash.XxHash64.hash(0, std.mem.sliceAsBytes(m.token_map)) });
+    };
+    if (m.overlay_digest == 0) return key_with_map;
+    defer allocator.free(key_with_map);
+    return try std.fmt.allocPrint(allocator, "{s}-ov{x:0>16}", .{ key_with_map, m.overlay_digest });
 }
 
 /// The SSD namespace of one boot: `namespaceTag` plus what changes the numbers a stored state was computed

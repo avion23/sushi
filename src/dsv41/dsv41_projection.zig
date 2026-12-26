@@ -58,7 +58,7 @@ pub fn dirCacheCountForTest(side: u1) usize {
 
 var abl_proj_ready_cache: [3]std.atomic.Value(u8) = @splat(.init(0));
 
-fn ablProjReady(dt: mlx.mlx_dtype) bool {
+pub fn ablProjReady(dt: mlx.mlx_dtype) bool {
     const slot: struct { idx: usize, odt: catalog.Dtype } = switch (dt) {
         .bfloat16 => .{ .idx = 0, .odt = .bfloat16 },
         .float16 => .{ .idx = 1, .odt = .float16 },

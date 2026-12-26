@@ -33,6 +33,7 @@ const tp = @import("../tp_types.zig");
 const w_mod = @import("dsv41_weights.zig");
 const mla = @import("dsv41_mla.zig");
 const moe_mod = @import("dsv41_moe.zig");
+const overlay_mod = types.overlay_mod;
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -97,6 +98,10 @@ pub fn deinitModel(self: *Model) void {
         if (stats.visits != 0) stats.report();
         self.gpa.free(stats.counts);
         self.gpa.destroy(stats);
+    }
+    if (self.extract_tap) |et| {
+        et.deinit();
+        self.extract_tap = null;
     }
     if (self.profile) |pf| self.gpa.destroy(pf);
     if (self.dec_state) |*st| st.deinit();
@@ -204,6 +209,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         m.route_stats = try gpa.create(RouteStats);
         m.route_stats.?.* = .{ .counts = counts };
     }
+    m.extract_tap = try overlay_mod.ExtractTap.initFromEnv(gpa, cfg.layers, cfg.dim, cfg.experts);
     var batch: InitBatch = .{};
     m.init_batch = &batch;
     defer {
@@ -258,6 +264,20 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
         null;
     defer if (engram_preload) |ep| ep.deinit();
 
+    var overlay_opt: ?overlay_mod.Overlay = null;
+    defer if (overlay_opt) |*ov| ov.deinit();
+    if (overlay_mod.configFromEnv()) |ov_cfg| {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        overlay_opt = try overlay_mod.Overlay.load(gpa, io, ov_cfg, c.layers, c.dim, c.experts);
+        const ov = &overlay_opt.?;
+        lc.overlay = ov;
+        m.overlay_has_proj = ov.has_proj;
+        m.overlay_digest = ov.digest;
+        log.info("[dsv41-overlay] loaded {s} gate_scale={d:.2} proj_scale={d:.2} police_k={d} police_pen={d:.2} has_proj={} digest={x:0>16}\n", .{
+            ov_cfg.path, ov_cfg.gate_scale, ov_cfg.proj_scale, ov_cfg.police_k, ov_cfg.police_pen, ov.has_proj, ov.digest,
+        });
+    }
+    defer lc.overlay = null;
     m.layers = try gpa.alloc(Layer, c.layers);
     @memset(m.layers, std.mem.zeroes(Layer));
     var auto_1214_fingerprint = false;
@@ -415,11 +435,46 @@ pub fn blockInto(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre:
 
 const projection = @import("dsv41_projection.zig");
 
+fn overlayProject(sc: *Scope, y: A, dirs: []const A, strengths: []const f32) !A {
+    var cur = y;
+    const dt = mlx.mlx_array_dtype(y);
+    const use_gpu_kernel = mlx.streamIsGpu(sc.s) and
+        (dt == .bfloat16 or dt == .float16 or dt == .float32) and
+        (!mlx.engine.isStream(sc.s) or projection.ablProjReady(dt));
+    for (dirs, strengths) |dir, strength| {
+        if (use_gpu_kernel) {
+            cur = try kernels.ablProject(sc, cur, dir, strength);
+        } else {
+            const x = try sc.astype(cur, .float32);
+            const dot = try sc.matmul(x, try sc.expand(dir, 1));
+            const delta = try sc.mul(try sc.mul(dot, try sc.f(strength)), dir);
+            cur = try sc.astype(try sc.sub(x, delta), dt);
+        }
+    }
+    return cur;
+}
+
+fn captureExtractHidden(sc: *Scope, m: *const Model, st: *const State, li: usize, rows: usize, eff_y: A) !void {
+    const et = m.extract_tap orelse return;
+    if (li >= m.cfg.layers or st.verify != null or plan_api.current().mode == .dry) return;
+    if (et.pass_hidden.len != 0 and rows > 0 and mlx.mlx_array_ndim(eff_y) == 2 and dim(eff_y, 1) == m.cfg.dim) {
+        var esc = sc.child();
+        defer esc.deinit();
+        const last_row = try esc.astype(try esc.slice(eff_y, 0, rows - 1, rows), .float32);
+        try mlx.check(mlx.mlx_array_eval(last_row));
+        const vals = try mlx.hostResult(f32, last_row, null);
+        et.recordHiddenLast(li, vals);
+    }
+    et.endLayer(li);
+}
+
 pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool, dst_x: ?A) !BlockOut {
     const c = &m.cfg;
     const active = st.ablation;
     const project = active != null or projection.any();
     const ly = &m.layers[li];
+    const project_attn = project or (ly.overlay_attn_rank > 0);
+    const project_ffn = project or (ly.overlay_ffn_rank > 0);
     var pa = try w_mod.hcPre(sc, c, m.fused, m.hc_mix_nax, x, in_ex, cpre, &ly.hc_attn, ly.attn_norm);
     const x_attn = pa.x1;
     const h = pa.h;
@@ -446,7 +501,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         // The attention's rotation splits this stage's mixes beside itself, so the FFN stage reads the split.
         // When `project` is active, disallow folding hcExpand into wo_b so `o_sum` stays `[L, dim]` for residual projection.
         var rode: ?qat_mod.Split = null;
-        const ride: ?RideSplit = if (pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded, .allow_expand = !project } else null;
+        const ride: ?RideSplit = if (pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded, .allow_expand = !project_attn } else null;
         const o = if (ds) |d|
             try mla.dsparkAttention(&asc, actx, li, h, d, p0, ride)
         else if (segs.len > 0)
@@ -455,7 +510,11 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
             try mla.attention(&asc, actx, st, li, h, p0, sh, span, ride);
         const o_sum = try tp.sum(&asc, o);
         if (rode) |r| pa.mix.sp = .{ .pre = try sc.keep(asc.out(r.pre)), .post = try sc.keep(asc.out(r.post)), .comb = try sc.keep(asc.out(r.comb)) };
-        break :blk try sc.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
+        var out_a = if (project) try projection.write(&asc, o_sum, active) else o_sum;
+        if (ly.overlay_attn_rank > 0) {
+            out_a = try overlayProject(&asc, out_a, ly.overlay_attn_dirs[0..ly.overlay_attn_rank], ly.overlay_attn_strengths[0..ly.overlay_attn_rank]);
+        }
+        break :blk try sc.keep(asc.out(out_a));
     };
     if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
     if (w_mod.shared().width_probe) |t| try t.put("attn_{d}", .{li}, a);
@@ -486,7 +545,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         try tapInput(m, li, .ffn_in, h2_p);
         if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
         if (w_mod.shared().width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
-        if (!project and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, sh.bos, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
+        if (!project_ffn and m.extract_tap == null and sh.img.ctx == null) if (try moe_mod.ffnDecode(sc, mctx, li, h2_p, x1_p, sh.bos, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
         const r_p = try moe_mod.router(sc, mctx, li, h2_p, sh.img, sh.bos, &mix, sh.spec_on);
         const sf_p = try mix.splitOnce(sc, c);
         break :blk .{ .x1 = x1_p, .h2 = h2_p, .r = r_p, .sf = sf_p };
@@ -501,8 +560,20 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
         if (li < c.layers and rows >= 4 and rows <= 32 and plan_api.current().mode != .dry)
             try stats.record(rows, r.idx);
     }
+    if (m.extract_tap) |et| {
+        if (li < c.layers and st.verify == null and plan_api.current().mode != .dry) {
+            et.beginPass(li, rows);
+            et.recordLayerRows(li, rows);
+            try mlx.check(mlx.mlx_array_eval(r.idx));
+            switch (mlx.mlx_array_dtype(r.idx)) {
+                .int32 => et.recordRoutes(li, @ptrCast(try mlx.hostResult(i32, r.idx, null))),
+                .uint32 => et.recordRoutes(li, try mlx.hostResult(u32, r.idx, null)),
+                else => {},
+            }
+        }
+    }
     const sf = ffn_in.sf;
-    const folded = !project and moe_mod.foldsExpand(mctx, sh, li, x1);
+    const folded = !project_ffn and m.extract_tap == null and moe_mod.foldsExpand(mctx, sh, li, x1);
     moe_mod.shared().expands_folded += @intFromBool(folded);
     const y = blk: {
         var fsc = sc.child();
@@ -520,15 +591,20 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
     }
     if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
     if (w_mod.shared().width_probe) |t| try t.put("ffn_{d}", .{li}, y);
-    if (project) {
+    if (project_ffn) {
         var sub = sc.child();
         defer sub.deinit();
-        const yp = try projection.write(&sub, y, active);
+        var yp = if (project) try projection.write(&sub, y, active) else y;
+        if (ly.overlay_ffn_rank > 0) {
+            yp = try overlayProject(&sub, yp, ly.overlay_ffn_dirs[0..ly.overlay_ffn_rank], ly.overlay_ffn_strengths[0..ly.overlay_ffn_rank]);
+        }
+        try captureExtractHidden(&sub, m, st, li, rows, yp);
         if (try w_mod.hcExpandIntoFixed(&sub, m.fused, dst_x, x1, yp, sf.post, sf.comb)) |fx| {
             return .{ .x = fx, .pre = sc.out(sf.pre) };
         }
         return .{ .x = sub.out(try w_mod.hcExpand(&sub, m.fused, x1, yp, sf.post, sf.comb)), .pre = sc.out(sf.pre) };
     }
+    try captureExtractHidden(sc, m, st, li, rows, y);
     if (defer_expand and !folded) {
         return .{
             .x = sc.out(x1),
@@ -979,7 +1055,7 @@ pub fn beginSegment(m: *Model, st: *State, ids: []const u32, p0: usize, span: us
 
 /// Whether layer `li` of the pass is statically eligible to queue its routed chain from the stream's cache map.
 fn specEligible(m: *const Model, p: *const Pass, li: usize) bool {
-    if (p.st.ablation != null or !m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows) return false;
+    if (p.st.ablation != null or m.overlay_has_proj or m.extract_tap != null or !m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows) return false;
     if (m.trace != null or m.profile != null or p.tail != null or p.img.ctx != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -2397,7 +2473,7 @@ pub fn microbatchSplit(m: *const Model, L: usize, span: usize, end_layer: usize)
     if (!tp.on() and !forced) return null;
     const min_rows: usize = if (comptime build_options.test_seams) (types.tpMicrobatchMinRowsForTestPtr().* orelse tp_microbatch_min_rows) else tp_microbatch_min_rows;
     if (L < min_rows) return null;
-    if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null) return null;
+    if (m.loop != null or m.tap != null or m.trace != null or w_mod.shared().width_probe != null or prof(m, L) != null or m.overlay_has_proj or m.extract_tap != null) return null;
     if (m.borrowable_pools or moe_mod.streamsExperts(&m.experts)) return null;
     const split = m.ced_split orelse return null;
     if (end_layer == 0 or end_layer != split or split > m.cfg.layers) return null;
@@ -4794,7 +4870,7 @@ pub fn cedTail(m: *const Model, st: *const State, L: usize, want: Want) ?usize {
 }
 
 pub fn cedRows(m: *const Model, st: *const State, L: usize, want: Want) ?usize {
-    if (m.ced_split == null or want != .last or st.verify != null) return null;
+    if (m.ced_split == null or want != .last or st.verify != null or m.extract_tap != null) return null;
     const w: usize = m.cfg.window;
     return if (L > w) w else null;
 }

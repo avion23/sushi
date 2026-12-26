@@ -593,7 +593,7 @@ fn staticEligibleFor(m: *const Model, eng: *const expert_stream.Engine, allow_wa
             if (tl < split or tl >= m.cfg.layers) return false;
         }
     }
-    if (tp.on() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or types.weightsShared().width_probe != null or m.profile != null) return false;
+    if (tp.on() or m.kv_offload != null or m.loop != null or m.tap != null or m.trace != null or types.weightsShared().width_probe != null or m.profile != null or m.overlay_has_proj or m.extract_tap != null) return false;
     if (m.experts != .hook or eng.plan.resident or eng.grouped_union.len != expert_stream.quant.component_count) return false;
     if (eng.geometry.drop != null or (!allow_warm_cache_only and eng.warm_cache_only)) return false;
     if (m.cfg.expert_dec == null or projection.projectionHasSpans()) return false;

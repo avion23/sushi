@@ -2410,7 +2410,7 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
     const armed = m.arm(.step);
     defer armed.end();
     m.defer_head = dh;
-    const region = try ForwardRegion.begin(m, m.plans);
+    const region = try ForwardRegion.begin(m, if (m.overlay_has_proj or m.extract_tap != null) null else forwardPlans(m));
     defer region.end();
     if (region.plans != null) try warmSingleAblation(m);
     var narrow: ArenaHost.NarrowGuard = if (region.plans) |plain| try plain.host.beginNarrow() else .{};
@@ -2517,7 +2517,7 @@ pub fn wideLeaseFor(m: *Model, p: *Plans, ids: []const u32, want: ?Want, has_vis
     const p0: usize = if (st_opt) |st| st.n else 0;
     if (p0 +| ids.len > p.reach) return .lease;
     const has_verify = if (st_opt) |st| st.verify != null else false;
-    const has_ablation = m.lookup_ablation != null or
+    const has_ablation = m.lookup_ablation != null or m.overlay_has_proj or m.extract_tap != null or
         (if (m.bound) |req| requestAblated(req) else false) or
         (if (st_opt) |st| (if (st.ablation) |a| a.strength != 0 else false) else false);
     if (has_verify or has_ablation) return .lease;
@@ -2681,7 +2681,7 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
 }
 
 pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_forward.Draft {
-    const region = try ForwardRegion.begin(m, m.plans);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.draftMeasured(m, t1, heads_wanted, limit, meter);
     try warmSingleAblation(m);
@@ -2704,7 +2704,7 @@ pub fn runDraftSampled(
     draft_sample: dsv41_forward.DraftSample,
     meter: ?*@import("../round_meter.zig").RoundMeter,
 ) !dsv41_forward.Draft {
-    const region = try ForwardRegion.begin(m, m.plans);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.draftMeasuredSampled(m, t1, limit, draft_sample, meter);
     try warmSingleAblation(m);
@@ -2796,7 +2796,7 @@ fn groupHeld(m: *const Model, p: *const Plans) bool {
 
 /// A grouped tick's batch draft (`dsv41_forward.draftBatch`) as one narrow execution.
 pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out: []dsv41_forward.Draft) !void {
-    const region = try ForwardRegion.begin(m, m.plans);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.draftBatch(m, reqs, t1s, widths, .conf, out);
     var total_b: usize = 0;
@@ -2816,7 +2816,7 @@ pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const
 
 /// A grouped tick's joined finish (`dsv41_forward.finishVerifyJoined`) as one narrow execution.
 pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, accepteds: []const usize) !void {
-    const region = try ForwardRegion.begin(m, m.plans);
+    const region = try ForwardRegion.begin(m, forwardPlans(m));
     defer region.end();
     const p = region.plans orelse return dsv41_forward.finishVerifyJoined(m, reqs, accepteds);
     if (p.joined <= 1 or reqs.len == 0 or reqs.len > store_mod.max_joined_slots or reqs.len > store_mod.joinedSlotsCap() or reqs.len > p.joined) return error.Dsv41RowsWidth;
