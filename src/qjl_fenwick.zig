@@ -1304,6 +1304,372 @@ pub const SharedMlaState = struct {
         }
         return out_n;
     }
+
+    /// Reusable per-chunk scratch for causal Fenwick residual construction across many prefill rows.
+    /// Eliminates per-row heap allocations, duplicate sorting, full-root copies, redundant root
+    /// division/RoPE rotations for untouched roots, and O(L^2) intra-chunk tail rebuilds.
+    pub const CausalResidualScratch = struct {
+        gpa: std.mem.Allocator,
+        dim: usize,
+        chunk_size: usize,
+        sink_tokens: usize,
+        n_chunks: usize,
+        open_m_init: i64,
+        open_sp_init: i64,
+        open_a: i64,
+        open_z: i64,
+        extra_base: i64,
+        extra_n: i64,
+        seen_gen: []u32,
+        gen: u32 = 0,
+        // Per-root scratch and cached unsubtracted post-RoPE values.
+        base_active: [max_roots]bool = @splat(false),
+        base_m: [max_roots]i64 = @splat(0),
+        base_sp: [max_roots]i64 = @splat(0),
+        base_a: [max_roots]i64 = @splat(0),
+        base_z: [max_roots]i64 = @splat(0),
+        base_u_post: []f32, // [max_roots * dim]
+        work_u: []f64, // [max_roots * dim]
+        work_m: [max_roots]i64 = @splat(0),
+        work_sp: [max_roots]i64 = @splat(0),
+        dirty_root: [max_roots]bool = @splat(false),
+        dirty_list: [max_roots]u8 = undefined,
+        dirty_count: usize = 0,
+        // Open partial chunk scratch and cached unsubtracted post-RoPE vector.
+        open_base_u_post: []f32, // [dim]
+        open_work_u: []f64, // [dim]
+        open_work_m: i64 = 0,
+        open_work_sp: i64 = 0,
+        open_dirty: bool = false,
+        // Incremental intra-chunk causal tail prefix sum.
+        tail_prefix_u: []f64, // [dim]
+        tail_work_u: []f64, // [dim]
+        tail_prefix_m: i64 = 0,
+        tail_prefix_sp: i64 = 0,
+        tail_prefix_a: i64 = std.math.maxInt(i64),
+        tail_prefix_z: i64 = 0,
+        tail_end_row: i64 = 0,
+        tail_work_m: i64 = 0,
+        tail_work_sp: i64 = 0,
+        tail_dirty: bool = false,
+        // Reusable scratch for dividing dirty roots before forward RoPE.
+        tmp_u_bar: []f32, // [dim]
+
+        pub fn init(
+            gpa: std.mem.Allocator,
+            qstate: *const SharedMlaState,
+            max_causal_end: usize,
+            extra_rows: []const f32,
+            extra_base: i64,
+            freqs: []const f32,
+            rope_off: usize,
+        ) !CausalResidualScratch {
+            const d = qstate.dim;
+            const seen_gen = try gpa.alloc(u32, @max(@as(usize, 1), max_causal_end));
+            errdefer gpa.free(seen_gen);
+            @memset(seen_gen, 0);
+
+            const base_u_post = try gpa.alloc(f32, max_roots * d);
+            errdefer gpa.free(base_u_post);
+            const work_u = try gpa.alloc(f64, max_roots * d);
+            errdefer gpa.free(work_u);
+            const open_base_u_post = try gpa.alloc(f32, d);
+            errdefer gpa.free(open_base_u_post);
+            const open_work_u = try gpa.alloc(f64, d);
+            errdefer gpa.free(open_work_u);
+            const tail_prefix_u = try gpa.alloc(f64, d);
+            errdefer gpa.free(tail_prefix_u);
+            @memset(tail_prefix_u, 0.0);
+            const tail_work_u = try gpa.alloc(f64, d);
+            errdefer gpa.free(tail_work_u);
+            const tmp_u_bar = try gpa.alloc(f32, d);
+            errdefer gpa.free(tmp_u_bar);
+
+            var self = CausalResidualScratch{
+                .gpa = gpa,
+                .dim = d,
+                .chunk_size = qstate.chunk_size,
+                .sink_tokens = qstate.sink_tokens,
+                .n_chunks = qstate.stack.n_chunks,
+                .open_m_init = qstate.open_m,
+                .open_sp_init = qstate.open_sp,
+                .open_a = qstate.open_a,
+                .open_z = qstate.open_z,
+                .extra_base = extra_base,
+                .extra_n = @intCast(extra_rows.len / d),
+                .seen_gen = seen_gen,
+                .base_u_post = base_u_post,
+                .work_u = work_u,
+                .open_base_u_post = open_base_u_post,
+                .open_work_u = open_work_u,
+                .tail_prefix_u = tail_prefix_u,
+                .tail_work_u = tail_work_u,
+                .tmp_u_bar = tmp_u_bar,
+                .tail_end_row = @max(extra_base, @as(i64, @intCast(qstate.sink_tokens))),
+            };
+
+            // Precompute immutable unsubtracted post-RoPE vectors for active roots and open chunk.
+            for (0..max_roots) |b| {
+                if (qstate.stack.roots[b]) |rt| {
+                    self.base_active[b] = true;
+                    self.base_m[b] = rt.m_r;
+                    self.base_sp[b] = rt.s_p;
+                    self.base_a[b] = rt.a;
+                    self.base_z[b] = rt.z;
+                    if (rt.m_r > 0) {
+                        const inv: f64 = 1.0 / @as(f64, @floatFromInt(rt.m_r));
+                        const dst = self.base_u_post[b * d ..][0..d];
+                        for (dst, rt.s_u) |*o, s| o.* = @floatCast(@as(f64, s) * inv);
+                        const p_bar: f32 = @floatCast(@as(f64, @floatFromInt(rt.s_p)) * inv);
+                        dyadic.rotateTailInterleaved(dst, rope_off, freqs, p_bar, false);
+                    }
+                }
+            }
+            if (qstate.open_m > 0) {
+                const inv: f64 = 1.0 / @as(f64, @floatFromInt(qstate.open_m));
+                for (self.open_base_u_post, qstate.open_u) |*o, s| o.* = @floatCast(@as(f64, s) * inv);
+                const p_bar: f32 = @floatCast(@as(f64, @floatFromInt(qstate.open_sp)) * inv);
+                dyadic.rotateTailInterleaved(self.open_base_u_post, rope_off, freqs, p_bar, false);
+            }
+            return self;
+        }
+
+        pub fn deinit(self: *CausalResidualScratch) void {
+            self.gpa.free(self.seen_gen);
+            self.gpa.free(self.base_u_post);
+            self.gpa.free(self.work_u);
+            self.gpa.free(self.open_base_u_post);
+            self.gpa.free(self.open_work_u);
+            self.gpa.free(self.tail_prefix_u);
+            self.gpa.free(self.tail_work_u);
+            self.gpa.free(self.tmp_u_bar);
+        }
+
+        inline fn addF32IntoF64(dst: []f64, src: []const f32) void {
+            const V = @Vector(4, f64);
+            const Vf = @Vector(4, f32);
+            var i: usize = 0;
+            while (i + 4 <= dst.len) : (i += 4) {
+                const d_v: V = dst[i..][0..4].*;
+                const s_v: Vf = src[i..][0..4].*;
+                dst[i..][0..4].* = d_v + @as(V, s_v);
+            }
+            while (i < dst.len) : (i += 1) dst[i] += src[i];
+        }
+
+        inline fn subF32IntoF64(dst: []f64, src: []const f32) void {
+            const V = @Vector(4, f64);
+            const Vf = @Vector(4, f32);
+            var i: usize = 0;
+            while (i + 4 <= dst.len) : (i += 4) {
+                const d_v: V = dst[i..][0..4].*;
+                const s_v: Vf = src[i..][0..4].*;
+                dst[i..][0..4].* = d_v - @as(V, s_v);
+            }
+            while (i < dst.len) : (i += 1) dst[i] -= src[i];
+        }
+
+        inline fn copyF32IntoF64(dst: []f64, src: []const f32) void {
+            const V = @Vector(4, f64);
+            const Vf = @Vector(4, f32);
+            var i: usize = 0;
+            while (i + 4 <= dst.len) : (i += 4) {
+                const s_v: Vf = src[i..][0..4].*;
+                dst[i..][0..4].* = @as(V, s_v);
+            }
+            while (i < dst.len) : (i += 1) dst[i] = src[i];
+        }
+
+        inline fn scaleF64IntoF32(dst: []f32, src: []const f64, inv: f64) void {
+            const V = @Vector(4, f64);
+            const inv_v: V = @splat(inv);
+            var i: usize = 0;
+            while (i + 4 <= dst.len) : (i += 4) {
+                const s_v: V = src[i..][0..4].*;
+                const r_v: @Vector(4, f32) = @floatCast(s_v * inv_v);
+                dst[i..][0..4].* = r_v;
+            }
+            while (i < dst.len) : (i += 1) dst[i] = @floatCast(src[i] * inv);
+        }
+
+        /// Advance the running intra-chunk causal tail prefix sum to `min(extra_base + extra_n, causal_limit)`.
+        pub fn advanceTail(self: *CausalResidualScratch, ratio: i64, causal_limit: i64, extra_rows: []const f32) void {
+            if (self.extra_n <= 0 or self.extra_base >= causal_limit) return;
+            const end_row = @min(self.extra_base + self.extra_n, causal_limit);
+            var r = self.tail_end_row;
+            while (r < end_row) : (r += 1) {
+                const local_i: usize = @intCast(r - self.extra_base);
+                const src = extra_rows[local_i * self.dim ..][0..self.dim];
+                addF32IntoF64(self.tail_prefix_u, src);
+                const tpos = r * ratio;
+                if (self.tail_prefix_m == 0) {
+                    self.tail_prefix_a = tpos;
+                    self.tail_prefix_z = tpos;
+                } else {
+                    self.tail_prefix_z = tpos;
+                }
+                self.tail_prefix_m += 1;
+                self.tail_prefix_sp += tpos;
+            }
+            if (end_row > self.tail_end_row) self.tail_end_row = end_row;
+        }
+
+        /// Emit post-RoPE residual vectors and `log(m_rem) + log_eta` directly into GPU upload buffers.
+        /// `get_pre_rope` returns the pre-RoPE `[dim]` f32 slice for entry index `ki` (called at most
+        /// once per unique valid selected index in `[sink, upper)`).
+        pub fn emitRow(
+            self: *CausalResidualScratch,
+            qstate: *const SharedMlaState,
+            ratio: i64,
+            causal_limit: i64,
+            selected_indices: []const i32,
+            extra_rows: []const f32,
+            freqs: []const f32,
+            rope_off: usize,
+            log_eta: f32,
+            max_res: usize,
+            out_b_vals: []f32,
+            out_log_m: []f32,
+            ctx_ptr: anytype,
+            comptime get_pre_rope: fn (@TypeOf(ctx_ptr), usize, i32) []const f32,
+        ) usize {
+            const d = self.dim;
+            const M = self.n_chunks;
+            const sink_i64: i64 = @intCast(self.sink_tokens);
+            const open_start: i64 = @intCast(self.sink_tokens + M * self.chunk_size);
+            const open_end: i64 = open_start + self.open_m_init;
+            const tail_start: i64 = @max(self.extra_base, sink_i64);
+            const upper: i64 = @min(causal_limit, qstate.total_rows + self.extra_n);
+
+            // Keep the intra-chunk tail prefix sum monotonic across prefill rows.
+            self.advanceTail(ratio, causal_limit, extra_rows);
+
+            // Generation-stamp deduplication in O(K).
+            self.gen +%= 1;
+            if (self.gen == 0) {
+                @memset(self.seen_gen, 0);
+                self.gen = 1;
+            }
+            const cur_gen = self.gen;
+
+            self.dirty_count = 0;
+            self.open_dirty = false;
+            self.tail_dirty = false;
+
+            const has_open = self.open_m_init > 0 and open_start < causal_limit;
+            const has_tail = self.extra_n > 0 and self.extra_base < causal_limit and self.tail_prefix_m > 0;
+            const chunk_i64: i64 = @intCast(self.chunk_size);
+
+            for (selected_indices, 0..) |idx, ki| {
+                if (idx < 0) continue;
+                const r: i64 = idx;
+                if (r < sink_i64 or r >= upper) continue;
+                const iu: usize = @intCast(idx);
+                if (iu < self.seen_gen.len) {
+                    if (self.seen_gen[iu] == cur_gen) continue;
+                    self.seen_gen[iu] = cur_gen;
+                }
+
+                if (r < open_start) {
+                    const chunk_i: usize = @intCast(@divTrunc(r - sink_i64, chunk_i64));
+                    if (chunk_i < M) {
+                        const root_b = FenwickStack.rootBitFor(chunk_i, M);
+                        if (self.base_active[root_b]) {
+                            if (!self.dirty_root[root_b]) {
+                                self.dirty_root[root_b] = true;
+                                self.dirty_list[self.dirty_count] = @intCast(root_b);
+                                self.dirty_count += 1;
+                                self.work_m[root_b] = self.base_m[root_b];
+                                self.work_sp[root_b] = self.base_sp[root_b];
+                                copyF32IntoF64(self.work_u[root_b * d ..][0..d], qstate.stack.roots[root_b].?.s_u);
+                            }
+                            self.work_m[root_b] -= 1;
+                            self.work_sp[root_b] -= r * ratio;
+                            subF32IntoF64(self.work_u[root_b * d ..][0..d], get_pre_rope(ctx_ptr, ki, idx));
+                        }
+                    }
+                }
+                if (has_open and r >= open_start and r < open_end) {
+                    if (!self.open_dirty) {
+                        self.open_dirty = true;
+                        self.open_work_m = self.open_m_init;
+                        self.open_work_sp = self.open_sp_init;
+                        copyF32IntoF64(self.open_work_u, qstate.open_u);
+                    }
+                    self.open_work_m -= 1;
+                    self.open_work_sp -= r * ratio;
+                    subF32IntoF64(self.open_work_u, get_pre_rope(ctx_ptr, ki, idx));
+                }
+                if (has_tail and r >= tail_start and r < self.tail_end_row) {
+                    if (!self.tail_dirty) {
+                        self.tail_dirty = true;
+                        self.tail_work_m = self.tail_prefix_m;
+                        self.tail_work_sp = self.tail_prefix_sp;
+                        @memcpy(self.tail_work_u, self.tail_prefix_u);
+                    }
+                    self.tail_work_m -= 1;
+                    self.tail_work_sp -= r * ratio;
+                    subF32IntoF64(self.tail_work_u, get_pre_rope(ctx_ptr, ki, idx));
+                }
+            }
+
+            var out_bi: usize = 0;
+            for (0..max_roots) |b| {
+                if (!self.base_active[b] or out_bi >= max_res) continue;
+                const u_dst = out_b_vals[out_bi * d ..][0..d];
+                if (!self.dirty_root[b]) {
+                    const m_rem = self.base_m[b];
+                    if (m_rem <= 0) continue;
+                    @memcpy(u_dst, self.base_u_post[b * d ..][0..d]);
+                    out_log_m[out_bi] = @log(@as(f32, @floatFromInt(m_rem))) + log_eta;
+                    out_bi += 1;
+                } else {
+                    const m_rem = self.work_m[b];
+                    if (m_rem <= 0) continue;
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(m_rem));
+                    scaleF64IntoF32(u_dst, self.work_u[b * d ..][0..d], inv);
+                    const p_bar: f32 = @floatCast(@as(f64, @floatFromInt(self.work_sp[b])) * inv);
+                    dyadic.rotateTailInterleaved(u_dst, rope_off, freqs, p_bar, false);
+                    out_log_m[out_bi] = @log(@as(f32, @floatFromInt(m_rem))) + log_eta;
+                    out_bi += 1;
+                }
+            }
+
+            if (has_open and out_bi < max_res) {
+                const u_dst = out_b_vals[out_bi * d ..][0..d];
+                if (!self.open_dirty) {
+                    @memcpy(u_dst, self.open_base_u_post);
+                    out_log_m[out_bi] = @log(@as(f32, @floatFromInt(self.open_m_init))) + log_eta;
+                    out_bi += 1;
+                } else if (self.open_work_m > 0) {
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(self.open_work_m));
+                    scaleF64IntoF32(u_dst, self.open_work_u, inv);
+                    const p_bar: f32 = @floatCast(@as(f64, @floatFromInt(self.open_work_sp)) * inv);
+                    dyadic.rotateTailInterleaved(u_dst, rope_off, freqs, p_bar, false);
+                    out_log_m[out_bi] = @log(@as(f32, @floatFromInt(self.open_work_m))) + log_eta;
+                    out_bi += 1;
+                }
+            }
+
+            if (has_tail and out_bi < max_res) {
+                const m_rem = if (self.tail_dirty) self.tail_work_m else self.tail_prefix_m;
+                if (m_rem > 0) {
+                    const u_dst = out_b_vals[out_bi * d ..][0..d];
+                    const sp_rem = if (self.tail_dirty) self.tail_work_sp else self.tail_prefix_sp;
+                    const src_u = if (self.tail_dirty) self.tail_work_u else self.tail_prefix_u;
+                    const inv: f64 = 1.0 / @as(f64, @floatFromInt(m_rem));
+                    scaleF64IntoF32(u_dst, src_u, inv);
+                    const p_bar: f32 = @floatCast(@as(f64, @floatFromInt(sp_rem)) * inv);
+                    dyadic.rotateTailInterleaved(u_dst, rope_off, freqs, p_bar, false);
+                    out_log_m[out_bi] = @log(@as(f32, @floatFromInt(m_rem))) + log_eta;
+                    out_bi += 1;
+                }
+            }
+
+            for (self.dirty_list[0..self.dirty_count]) |bi| self.dirty_root[bi] = false;
+            return out_bi;
+        }
+    };
 };
 
 // ── Step 3: 4-Bit Bit-Sliced QueryBitplanes & Shared+RoundRobin Selection ─
@@ -1938,4 +2304,104 @@ test "qjl fenwick: continuous eta parses fractional values and interpolates logi
     const cm = Config{ .enabled = true, .router = .dsa, .eta = eta_mid };
     const c1 = Config{ .enabled = true, .router = .dsa, .eta = 1.0 };
     try testing.expect(c0.digest() != cm.digest() and cm.digest() != c1.digest());
+}
+
+test "qjl fenwick: CausalResidualScratch matches buildResidualsCausal across eta, duplicates, and m_rem=0" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const hd: usize = 16;
+    const rope_off: usize = 12;
+    const ratio: i64 = 4;
+    const freqs = [_]f32{ 0.1, 0.01 };
+    const cfg = Config{ .enabled = true, .chunk_size = 4, .sink_tokens = 2, .router = .dsa, .eta = 0.5 };
+    var qstate = try SharedMlaState.init(gpa, hd, cfg, 77);
+    defer qstate.deinit();
+
+    // Commit 12 finalized+open rows: sink=[0,2), finalized chunks=[2,6),[6,10), open=[10,12).
+    var all_rows: [20 * hd]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(0xC0FFEE);
+    const rand = rng.random();
+    for (&all_rows) |*x| x.* = rand.floatNorm(f32);
+
+    for (0..12) |r| {
+        try qstate.pushRow(all_rows[r * hd ..][0..hd], @intCast(r), @intCast(@as(i64, @intCast(r)) * ratio));
+    }
+    // Stage 8 extra intra-chunk causal tail rows [12, 20).
+    try qstate.stageChunk(all_rows[12 * hd ..][0 .. 8 * hd], 12, 12, ratio);
+    const extra_rows = qstate.staged_rows[0 .. qstate.staged_count * hd];
+
+    const max_res = max_roots + 2;
+    var ref_bufs: [max_res * hd]f32 = undefined;
+    var ref_res: [max_res]FenwickResidual = undefined;
+    for (&ref_res, 0..) |*rk, bi| rk.* = .{ .u_bar = ref_bufs[bi * hd ..][0..hd] };
+
+    var fast_b: [max_res * hd]f32 = undefined;
+    var fast_log_m: [max_res]f32 = undefined;
+
+    const eta_vals = [_]f32{ 0.0, 0.5, 1.0 };
+    for (eta_vals) |eta| {
+        const log_eta: f32 = if (eta > 0.0) @log(eta) else -std.math.inf(f32);
+        var scratch = try SharedMlaState.CausalResidualScratch.init(gpa, &qstate, 20, extra_rows, qstate.staged_base, &freqs, rope_off);
+        defer scratch.deinit();
+
+        const RowCtx = struct {
+            all: []const f32,
+            fn get(self: *@This(), _: usize, orig_idx: i32) []const f32 {
+                const iu: usize = @intCast(orig_idx);
+                return self.all[iu * hd ..][0..hd];
+            }
+        };
+        var rctx = RowCtx{ .all = &all_rows };
+
+        // Cases: empty, duplicate picks, draining a chunk completely (m_rem == 0), open + tail subtractions.
+        const cases = [_]struct { limit: i64, ids: []const i32 }{
+            .{ .limit = 13, .ids = &.{} },
+            .{ .limit = 14, .ids = &.{ 0, 1, 2, 2, 3, 3, 10, 10, 12, 12, 19, -1 } }, // duplicates + sink + out-of-range
+            .{ .limit = 16, .ids = &.{ 2, 3, 4, 5, 4, 5 } }, // drains chunk [2,6) -> m_rem == 0
+            .{ .limit = 18, .ids = &.{ 6, 7, 10, 11, 13, 14 } }, // drains open chunk [10,12) -> m_rem == 0
+            .{ .limit = 20, .ids = &.{ 12, 13, 14, 15, 16, 17, 18, 19 } }, // drains tail -> m_rem == 0
+            .{ .limit = 20, .ids = &.{ 5, 8, 14 } },
+        };
+
+        for (cases) |c| {
+            var sel_pre_buf: [16 * hd]f32 = undefined;
+            for (c.ids, 0..) |idx, ki| {
+                const dst = sel_pre_buf[ki * hd ..][0..hd];
+                if (idx >= 0 and idx < 20) {
+                    @memcpy(dst, all_rows[@as(usize, @intCast(idx)) * hd ..][0..hd]);
+                } else {
+                    @memset(dst, 0.0);
+                }
+            }
+
+            const nr_ref = try qstate.buildResidualsCausal(ratio, c.limit, c.ids, sel_pre_buf[0 .. c.ids.len * hd], extra_rows, qstate.staged_base, gpa, &ref_res);
+            var ref_b: [max_res * hd]f32 = @splat(0.0);
+            var ref_log_m: [max_res]f32 = @splat(-std.math.inf(f32));
+            var ref_nb: usize = 0;
+            for (ref_res[0..nr_ref]) |*rk| {
+                if (rk.m_rem <= 0) continue;
+                const dst = ref_b[ref_nb * hd ..][0..hd];
+                @memcpy(dst, rk.u_bar);
+                dyadic.rotateTailInterleaved(dst, rope_off, &freqs, rk.p_bar, false);
+                ref_log_m[ref_nb] = @log(@as(f32, @floatFromInt(rk.m_rem))) + log_eta;
+                ref_nb += 1;
+            }
+
+            @memset(&fast_b, 0.0);
+            @memset(&fast_log_m, -std.math.inf(f32));
+            const fast_nb = scratch.emitRow(&qstate, ratio, c.limit, c.ids, extra_rows, &freqs, rope_off, log_eta, max_res, &fast_b, &fast_log_m, &rctx, RowCtx.get);
+
+            try testing.expectEqual(ref_nb, fast_nb);
+            for (0..fast_nb) |bi| {
+                if (eta == 0.0) {
+                    try testing.expect(std.math.isInf(fast_log_m[bi]) and fast_log_m[bi] < 0);
+                } else {
+                    try testing.expectApproxEqAbs(ref_log_m[bi], fast_log_m[bi], 1e-6);
+                }
+                for (0..hd) |j| {
+                    try testing.expectApproxEqAbs(ref_b[bi * hd + j], fast_b[bi * hd + j], 1e-5);
+                }
+            }
+        }
+    }
 }

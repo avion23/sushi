@@ -3281,6 +3281,31 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "MODE", .kind = .fc_int },
         },
     },
+    .{
+        .name = "dsv41_qjl_fenwick_residuals",
+        .header = if (custom.is_codegen) DSV41_FC_HELPERS else "",
+        .source = if (custom.is_codegen) @embedFile("../kernels/dsv41/dsv41_qjl_fenwick_residuals.metal") else "",
+        .inputs = &.{
+            .{ .name = "comp_rows", .ty = par("T") },
+            .{ .name = "orig_topk", .ty = fix(.int32) },
+            .{ .name = "gather_topk", .ty = fix(.int32) },
+            .{ .name = "root_of", .ty = fix(.int32) },
+            .{ .name = "base_u", .ty = fix(.float32) },
+            .{ .name = "base_m", .ty = fix(.int32) },
+            .{ .name = "base_sp", .ty = fix(.int32) },
+            .{ .name = "extra_rows", .ty = fix(.float32) },
+            .{ .name = "freqs", .ty = fix(.float32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+            .{ .name = "eta_buf", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "out_b_vals", .ty = fix(.float32) },
+            .{ .name = "out_log_m", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .fc_dtype, .dtypes = &bf_f16_f32 },
+        },
+    },
 };
 
 /// Microbench-only SIMD link helpers from `src/dsv41/ubench.zig` (excluded from shipping
