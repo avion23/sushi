@@ -64,7 +64,7 @@ pub const Config = struct {
     k_shared: usize = 16,
     k_per_head: usize = 16,
     sketch_bits: u8 = 1, // 1 or 2
-    eta: f32 = 1.0, // 0.0 or 1.0
+    eta: f32 = 1.0, // [0.0, 1.0]
     router: RouterKind = .dsa,
 
     pub fn fromEnvPrefix(env: EnvNames) Config {
@@ -76,8 +76,8 @@ pub const Config = struct {
         if (envUsize(env.sketch_bits)) |b| {
             cfg.sketch_bits = if (b >= 2) 2 else 1;
         }
-        if (envF32(env.eta)) |e| {
-            cfg.eta = if (e > 0.0) 1.0 else 0.0;
+        if (envSpan(env.eta)) |raw| {
+            if (parseEta(raw)) |e| cfg.eta = e;
         }
         if (envUsize(env.topk_blocks)) |p| {
             if (p > 0) {
@@ -128,10 +128,10 @@ fn envUsize(name: [*:0]const u8) ?usize {
     return std.fmt.parseInt(usize, s, 10) catch null;
 }
 
-fn envF32(name: [*:0]const u8) ?f32 {
-    const s = envSpan(name) orelse return null;
-    const v = std.fmt.parseFloat(f32, s) catch return null;
-    return if (std.math.isFinite(v)) v else null;
+fn parseEta(raw: []const u8) ?f32 {
+    const v = std.fmt.parseFloat(f32, raw) catch return null;
+    if (!std.math.isFinite(v)) return null;
+    return std.math.clamp(v, 0.0, 1.0);
 }
 
 fn splitmix64(state: *u64) u64 {
@@ -1897,4 +1897,45 @@ test "qjl fenwick: SharedMlaState subspace projection covers full NoPE dims and 
     try testing.expectEqual(@as(f32, 0.0), out1[65]);
     try testing.expectEqual(@as(f32, 3.0), out1[66]);
     try testing.expect(out1[0] != out2[0] or out1[1] != out2[1]);
+}
+
+test "qjl fenwick: continuous eta parses fractional values and interpolates logits" {
+    const testing = std.testing;
+    try testing.expectEqual(@as(?f32, 0.0), parseEta("0.0"));
+    try testing.expectEqual(@as(?f32, 0.25), parseEta("0.25"));
+    try testing.expectEqual(@as(?f32, 1.0), parseEta("1.0"));
+    try testing.expectEqual(@as(?f32, 0.0), parseEta("-0.5"));
+    try testing.expectEqual(@as(?f32, 1.0), parseEta("2.5"));
+    try testing.expectEqual(@as(?f32, null), parseEta("nan"));
+
+    const eta_mid = parseEta("0.25").?;
+    const H: usize = 1;
+    const dim: usize = 16;
+    const rope_off: usize = 12;
+    const freqs = [_]f32{ 0.1, 0.01 };
+    var q: [H * dim]f32 = @splat(0.0);
+    q[0] = 1.0;
+    var keys: [1 * dim]f32 = @splat(0.0);
+    keys[0] = 1.0;
+    var u_bar: [dim]f32 = @splat(0.0);
+    u_bar[0] = 1.0;
+    u_bar[1] = 2.0; // orthogonal value signal carried only by the residual root
+    const res = [_]FenwickResidual{.{ .m_rem = 4, .p_bar = 2.0, .a = 0, .z = 4, .u_bar = &u_bar }};
+    var scratch: [dim]f32 = undefined;
+    var out0: [H * dim]f32 = undefined;
+    var out_mid: [H * dim]f32 = undefined;
+    var out1: [H * dim]f32 = undefined;
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(dim)));
+
+    attendFenwickMaxShifted(&q, H, dim, rope_off, &freqs, &keys, null, 1, &res, &.{0.0}, null, scale, &scratch, &out0);
+    attendFenwickMaxShifted(&q, H, dim, rope_off, &freqs, &keys, null, 1, &res, &.{eta_mid}, null, scale, &scratch, &out_mid);
+    attendFenwickMaxShifted(&q, H, dim, rope_off, &freqs, &keys, null, 1, &res, &.{1.0}, null, scale, &scratch, &out1);
+
+    try testing.expectEqual(@as(f32, 0.0), out0[1]);
+    try testing.expect(out_mid[1] > out0[1] and out_mid[1] < out1[1]);
+    // Also confirm digest separates distinct continuous eta values.
+    const c0 = Config{ .enabled = true, .router = .dsa, .eta = 0.0 };
+    const cm = Config{ .enabled = true, .router = .dsa, .eta = eta_mid };
+    const c1 = Config{ .enabled = true, .router = .dsa, .eta = 1.0 };
+    try testing.expect(c0.digest() != cm.digest() and cm.digest() != c1.digest());
 }
