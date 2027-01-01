@@ -3521,3 +3521,369 @@ test "dsv41 forward_exports: streamDestroy releases held/pinned Prepared leases 
     mock.fail = true;
     try expectError(error.Dsv41StqSpecMapNotFixed, fwd_exports.fns.fixSpec(&m));
 }
+
+test "dsv41 stq: settleOpaque and applyScored DecodeOverlap match reference bit-for-bit on overflowed rate-grouped layer (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const dir = try stqDir();
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
+    const s = mlx.gpuStream();
+    var pack: StqServed = undefined;
+    try pack.init(dir, .bfloat16, true, false, 3, s);
+    defer pack.deinit();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const h = &pack.hook;
+    const layer: usize = 3;
+    const gl = pack.engine.layers[layer].grouped.?;
+    try testing.expect(StqStream.canQueue(h, layer));
+    const k = pack.m.layers[layer].top_k;
+    const dim_h: usize = pack.m.cfg.dim;
+    const shared: w_mod.SharedOp = .{ .layer = pack.m.sharedLayer(layer, null) };
+
+    // Build a 2-row route that guarantees rate-group overflow on the 3-slot-total layer while keeping at least one HIT.
+    const rows: usize = 2;
+    const picks = try testing.allocator.alloc(i32, rows * k);
+    defer testing.allocator.free(picks);
+    var group_members: [4][16]u16 = undefined;
+    var group_lens: [4]usize = @splat(0);
+    for (0..pack.m.cfg.experts) |e| {
+        const g = gl.groups.groupOf(@intCast(e));
+        if (group_lens[g] < 16) {
+            group_members[g][group_lens[g]] = @intCast(e);
+            group_lens[g] += 1;
+        }
+    }
+    var ov_group: usize = 0;
+    for (0..gl.groups.count) |g| {
+        if (group_lens[g] > gl.slots[g]) {
+            ov_group = g;
+            break;
+        }
+    }
+    // Warm the first slot(s) of ov_group (and ensure cache is filled).
+    for (picks, 0..) |*p, i| {
+        const idx_in_g = i % @min(group_lens[ov_group], gl.slots[ov_group] + 1);
+        p.* = @intCast(group_members[ov_group][idx_in_g]);
+    }
+    try testing.expect(group_lens[ov_group] > gl.slots[ov_group]);
+
+    var prng = std.Random.DefaultPrng.init(0x0f104);
+    const rnd = prng.random();
+    const xs = try testing.allocator.alloc(f32, rows * dim_h);
+    defer testing.allocator.free(xs);
+    for (xs) |*v| v.* = (rnd.float(f32) * 2 - 1) * 3;
+    const ws = try testing.allocator.alloc(f32, rows * k);
+    defer testing.allocator.free(ws);
+    for (ws) |*v| v.* = 0.05 + rnd.float(f32) * 0.25;
+    const x = try sc.astype(try sc.floats(xs, &.{ @intCast(rows), @intCast(dim_h) }), .bfloat16);
+    const idx = try sc.ints(picks, &.{ @intCast(rows), @intCast(k) });
+    const wts = try sc.floats(ws, &.{ @intCast(rows), @intCast(k) });
+
+    // Seed cache with warm picks in ov_group plus one slot in another group so rows=2 has an unused ready slot.
+    var warm_picks_buf: [16]u16 = undefined;
+    var n_warm: usize = 0;
+    for (0..gl.groups.count) |g| {
+        if (gl.slots[g] > 0 and group_lens[g] > 0) {
+            warm_picks_buf[n_warm] = group_members[g][0];
+            n_warm += 1;
+        }
+    }
+    const warm_picks = warm_picks_buf[0..n_warm];
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_picks);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+
+    // 1. settleOpaque on overflowed layer: partial redo vs full recompute (kept = .{}).
+    var q = try StqStream.queueOpaque(h, &sc, layer, x, idx, .{ .ctx = null }, wts, shared, null);
+    defer q.kept.deinit();
+    try mlx.check(mlx.mlx_array_eval(q.out));
+    const redone0 = moe_mod.shared().spec_redone;
+    const part = (try StqStream.settleOpaque(h, &sc, layer, x, q.idx, wts, shared, q.map, q.kept)) orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(part));
+    try testing.expect(moe_mod.shared().spec_redone > redone0);
+
+    // Re-seed warm_picks before full reference settle so cache state is identical.
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_picks);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    const whole = (try StqStream.settleOpaque(h, &sc, layer, x, q.idx, wts, shared, q.map, .{})) orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(whole));
+    try expectSameBits(&sc, part, whole);
+
+    // 2. applyScored with DecodeOverlap on overflowed layer vs overlap=false reference.
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_picks);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    const copy_ov0 = pack.engine.copy_bytes_total;
+    const unions_ov0 = pack.engine.layers[layer].stats.unions;
+    pack.hook.overlap = true;
+    const got_ov = try pack.hook.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, shared);
+    try mlx.check(mlx.mlx_array_eval(got_ov));
+    const copy_ov = pack.engine.copy_bytes_total - copy_ov0;
+    try testing.expect(pack.engine.layers[layer].stats.unions > unions_ov0);
+
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_picks);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    const copy_ref0 = pack.engine.copy_bytes_total;
+    pack.hook.overlap = false;
+    const got_ref = try pack.hook.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, shared);
+    try mlx.check(mlx.mlx_array_eval(got_ref));
+    const copy_ref = pack.engine.copy_bytes_total - copy_ref0;
+    try testing.expect(copy_ov < copy_ref);
+    try expectSameBits(&sc, got_ov, got_ref);
+}
+
+test "dsv41 stq: settleOpaque recomputes evicted-and-readmitted same-slot miss instead of returning null (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const dir = try stqDir();
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
+    const s = mlx.gpuStream();
+    var pack: StqServed = undefined;
+    try pack.init(dir, .bfloat16, true, false, 3, s);
+    defer pack.deinit();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const h = &pack.hook;
+    const layer: usize = 3;
+    const gl = pack.engine.layers[layer].grouped.?;
+    try testing.expect(StqStream.canQueue(h, layer));
+    const k = pack.m.layers[layer].top_k;
+    const dim_h: usize = pack.m.cfg.dim;
+    const shared: w_mod.SharedOp = .{ .layer = pack.m.sharedLayer(layer, null) };
+
+    // Pick a group with at least 2 distinct experts and >= 1 cache slot.
+    var members: [4]u16 = undefined;
+    var n_members: usize = 0;
+    var g_pick: usize = 0;
+    for (0..gl.groups.count) |g| {
+        if (gl.slots[g] == 0) continue;
+        n_members = 0;
+        for (0..pack.m.cfg.experts) |e| {
+            if (gl.groups.groupOf(@intCast(e)) == g) {
+                members[n_members] = @intCast(e);
+                n_members += 1;
+                if (n_members == members.len) break;
+            }
+        }
+        if (n_members >= gl.slots[g] + 1) {
+            g_pick = g;
+            break;
+        }
+    }
+    try testing.expect(n_members >= gl.slots[g_pick] + 1);
+    const evict_target = members[0];
+    const evictor = members[gl.slots[g_pick]];
+
+    // Warm evict_target into g_pick (non-overflowing single-group route).
+    const warm_a = try testing.allocator.alloc(u16, k);
+    defer testing.allocator.free(warm_a);
+    for (warm_a, 0..) |*wp, i| wp.* = members[i % gl.slots[g_pick]];
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_a);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+
+    var prng = std.Random.DefaultPrng.init(0x5a3e510);
+    const rnd = prng.random();
+    const xs = try testing.allocator.alloc(f32, dim_h);
+    defer testing.allocator.free(xs);
+    for (xs) |*v| v.* = (rnd.float(f32) * 2 - 1) * 3;
+    const ws = try testing.allocator.alloc(f32, k);
+    defer testing.allocator.free(ws);
+    for (ws) |*v| v.* = 0.05 + rnd.float(f32) * 0.25;
+    const picks = try testing.allocator.alloc(i32, k);
+    defer testing.allocator.free(picks);
+    for (picks, 0..) |*p, i| p.* = @intCast(warm_a[i]);
+
+    const x = try sc.astype(try sc.floats(xs, &.{ 1, @intCast(dim_h) }), .bfloat16);
+    const idx = try sc.ints(picks, &.{ 1, @intCast(k) });
+    const wts = try sc.floats(ws, &.{ 1, @intCast(k) });
+
+    // Snapshot stale_map while evict_target sits at slot S, and build stale_local pointing at those slots.
+    const spec_a = (try pack.engine.specGrouped(@intCast(layer))) orelse return error.TestUnexpectedResult;
+    const stale_map = try testing.allocator.dupe(i32, spec_a.host);
+    defer testing.allocator.free(stale_map);
+    const old_slot = stale_map[evict_target];
+    try testing.expect(old_slot >= 0);
+    const stale_slots = try testing.allocator.alloc(i32, k);
+    defer testing.allocator.free(stale_slots);
+    for (picks, stale_slots) |e, *dst| {
+        dst.* = stale_map[@intCast(e)];
+        try testing.expect(dst.* >= 0);
+    }
+    const stale_local = try sc.ints(stale_slots, &.{ 1, @intCast(k) });
+
+    // Evict evict_target completely by loading evictor at every wraparound slot 0 (<= gl.slots[g_pick] distinct experts).
+    const warm_b = try testing.allocator.alloc(u16, k);
+    defer testing.allocator.free(warm_b);
+    for (warm_b, 0..) |*wp, i| {
+        const m = i % gl.slots[g_pick];
+        wp.* = if (m == 0) evictor else members[m];
+    }
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_b);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    try testing.expectEqual(@as(i32, -1), gl.caches[g_pick].expert_to_slot[evict_target - gl.groups.base[g_pick]]);
+
+    // Queue AFTER eviction using stale_local so q.kept.down holds evictor's (wrong) plane at slot S.
+    var q = try StqStream.queueOpaque(h, &sc, layer, x, idx, stale_local, wts, shared, null);
+    defer q.kept.deinit();
+    try mlx.check(mlx.mlx_array_eval(q.out));
+
+    // Reference: fresh non-speculative applyScored with evict_target loaded.
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_a);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    const ref = try pack.hook.applyScored(&sc, layer, x, idx, wts, .{ .ctx = null }, .{ .ctx = null }, shared);
+    try mlx.check(mlx.mlx_array_eval(ref));
+
+    // 1. kept.down.ctx != null (used_redo_prep == true): MUST NOT return null and must match ref bit-for-bit.
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_b);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    try testing.expectEqual(@as(i32, -1), gl.caches[g_pick].expert_to_slot[evict_target - gl.groups.base[g_pick]]);
+    const settled_kept = (try StqStream.settleOpaque(h, &sc, layer, x, q.idx, wts, shared, stale_map, q.kept)) orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(settled_kept));
+    try expectSameBits(&sc, settled_kept, ref);
+
+    // 2. kept = .{} (used_redo_prep == false): MUST NOT short-circuit via post-prepare specMatches/specPickHeld.
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_b);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    try testing.expectEqual(@as(i32, -1), gl.caches[g_pick].expert_to_slot[evict_target - gl.groups.base[g_pick]]);
+    const settled_full = (try StqStream.settleOpaque(h, &sc, layer, x, q.idx, wts, shared, stale_map, .{})) orelse return error.TestUnexpectedResult;
+    try mlx.check(mlx.mlx_array_eval(settled_full));
+    try expectSameBits(&sc, settled_full, ref);
+}
+
+test "dsv41 stq: moe non-speculative streamed layer runs DecodeOverlap pre-shared redo matching no-overlap bit-for-bit (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const dir = try stqDir();
+    exl3.rate_groups.preparedForcePtr().* = true;
+    defer exl3.rate_groups.preparedForcePtr().* = null;
+    const s = mlx.gpuStream();
+    var pack: StqServed = undefined;
+    try pack.init(dir, .bfloat16, true, false, 3, s);
+    defer pack.deinit();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const layer: usize = 3;
+    const gl = pack.engine.layers[layer].grouped.?;
+    const k = pack.m.layers[layer].top_k;
+    const dim_h: usize = pack.m.cfg.dim;
+
+    var group_members: [4][16]u16 = undefined;
+    var group_lens: [4]usize = @splat(0);
+    for (0..pack.m.cfg.experts) |e| {
+        const g = gl.groups.groupOf(@intCast(e));
+        if (group_lens[g] < 16) {
+            group_members[g][group_lens[g]] = @intCast(e);
+            group_lens[g] += 1;
+        }
+    }
+    var ov_group: usize = 0;
+    for (0..gl.groups.count) |g| {
+        if (group_lens[g] > gl.slots[g]) {
+            ov_group = g;
+            break;
+        }
+    }
+    try testing.expect(group_lens[ov_group] > gl.slots[ov_group]);
+
+    // Warm one slot per group so another group has an unused ready slot for rows=2 fallback_hit.
+    var warm_picks_buf: [16]u16 = undefined;
+    var n_warm: usize = 0;
+    for (0..gl.groups.count) |g| {
+        if (gl.slots[g] > 0 and group_lens[g] > 0) {
+            warm_picks_buf[n_warm] = group_members[g][0];
+            n_warm += 1;
+        }
+    }
+    const warm_picks = warm_picks_buf[0..n_warm];
+    const rows: usize = 2;
+    const picks = try testing.allocator.alloc(i32, rows * k);
+    defer testing.allocator.free(picks);
+    for (picks, 0..) |*p, i| p.* = @intCast(group_members[ov_group][i % (gl.slots[ov_group] + 1)]);
+
+    var prng = std.Random.DefaultPrng.init(0x91e54a);
+    const rnd = prng.random();
+    const xs = try testing.allocator.alloc(f32, rows * dim_h);
+    defer testing.allocator.free(xs);
+    for (xs) |*v| v.* = (rnd.float(f32) * 2 - 1) * 3;
+    const ws = try testing.allocator.alloc(f32, rows * k);
+    defer testing.allocator.free(ws);
+    for (ws) |*v| v.* = 0.05 + rnd.float(f32) * 0.25;
+    const x = try sc.astype(try sc.floats(xs, &.{ @intCast(rows), @intCast(dim_h) }), .bfloat16);
+    const idx = try sc.ints(picks, &.{ @intCast(rows), @intCast(k) });
+    const wts = try sc.floats(ws, &.{ @intCast(rows), @intCast(k) });
+    const routes: @import("dsv41_kernels.zig").Routes = .{ .idx = idx, .wts = wts, .logits = .{ .ctx = null }, .local = .{ .ctx = null } };
+
+    // Confirm stqRoutedKept + stqRoutedRedo work directly with SharedOp.array (pre_shared == true).
+    const sh_arr = try w_mod.sharedExpert(&sc, pack.m.sharedLayer(layer, null), x);
+    var kept_direct: exl3.rate_groups.Kept = .{};
+    defer kept_direct.deinit();
+    const dummy_slots = try testing.allocator.alloc(u16, rows * k);
+    defer testing.allocator.free(dummy_slots);
+    @memset(dummy_slots, 0);
+    const dummy_i32 = try testing.allocator.alloc(i32, rows * k);
+    defer testing.allocator.free(dummy_i32);
+    @memset(dummy_i32, 0);
+    const dummy_local = try sc.ints(dummy_i32, &.{ @intCast(rows), @intCast(k) });
+    _ = try moe_mod.stqRoutedKept(&sc, pack.m.cfg.expert_dec.?, @intFromFloat(pack.m.cfg.swiglu_limit), &gl.cache_ragged, x, dummy_local, wts, .{ .array = sh_arr }, &kept_direct);
+    try testing.expect(kept_direct.pre_shared);
+    const direct_redo = try moe_mod.stqRoutedRedo(&sc, pack.m.cfg.expert_dec.?, @intFromFloat(pack.m.cfg.swiglu_limit), &gl.cache_ragged, x, dummy_local, dummy_slots, wts, .{ .array = sh_arr }, kept_direct, &.{0});
+    try testing.expect(direct_redo != null);
+    try mlx.check(mlx.mlx_array_eval(direct_redo.?));
+
+    // Run through dsv41_moe.moe with sh.spec_on = false (passes SharedOp.array on non-resident layer).
+    var sh_ov: w_mod.Shared = .{ .topk = &.{}, .topk_ratio = &.{}, .cand = &.{}, .urows = &.{}, .uids = &.{}, .usrc = &.{}, .uclen = &.{}, .spec_on = false };
+    var sh_ref: w_mod.Shared = .{ .topk = &.{}, .topk_ratio = &.{}, .cand = &.{}, .urows = &.{}, .uids = &.{}, .usrc = &.{}, .uclen = &.{}, .spec_on = false };
+
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_picks);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    const copy_ov0 = pack.engine.copy_bytes_total;
+    const unions_ov0 = pack.engine.layers[layer].stats.unions;
+    pack.hook.overlap = true;
+    const got_ov = try moe_mod.moe(&sc, pack.m.moeCtx(), layer, x, &sh_ov, routes, &.{}, null);
+    try mlx.check(mlx.mlx_array_eval(got_ov));
+    const copy_ov = pack.engine.copy_bytes_total - copy_ov0;
+    try testing.expect(pack.engine.layers[layer].stats.unions > unions_ov0);
+
+    {
+        var pw = try pack.engine.prepareHost(@intCast(layer), warm_picks);
+        pw.deinit();
+    }
+    pack.engine.drainPendingReaders();
+    const copy_ref0 = pack.engine.copy_bytes_total;
+    pack.hook.overlap = false;
+    const got_ref = try moe_mod.moe(&sc, pack.m.moeCtx(), layer, x, &sh_ref, routes, &.{}, null);
+    try mlx.check(mlx.mlx_array_eval(got_ref));
+    const copy_ref = pack.engine.copy_bytes_total - copy_ref0;
+
+    // Overflowed DecodeOverlap + pre-shared redo copies only down_svh for hits (strictly less than full 9-component copy).
+    try testing.expect(copy_ov < copy_ref);
+    try expectSameBits(&sc, got_ov, got_ref);
+}

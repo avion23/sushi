@@ -31,6 +31,7 @@ const activeFillWaitHook = sut.activeFillWaitHook;
 const armFillWaitHook = sut.armFillWaitHook;
 
 const expectError = @import("test_expect.zig").expectError;
+const test_wait = @import("test_wait.zig");
 
 fn markResolvedReady(cache: *GroupCache, resolution: *const GroupResolution) void {
     for (resolution.bindings) |binding| {
@@ -1286,6 +1287,10 @@ const OneSlotPools = struct {
     eng: Engine,
 
     fn open(self: *OneSlotPools, allocator: std.mem.Allocator) !void {
+        return self.openWithWorkers(allocator, 8);
+    }
+
+    fn openWithWorkers(self: *OneSlotPools, allocator: std.mem.Allocator, io_workers: usize) !void {
         const t = std.testing;
         self.tmp = t.tmpDir(.{});
         errdefer self.tmp.cleanup();
@@ -1302,7 +1307,7 @@ const OneSlotPools = struct {
             defer resident.deinit();
             break :blk resident.plan.cache_bytes;
         };
-        self.eng = try Engine.initWithOptions(allocator, path, geometry, whole / 2, self.s, .{ .layout = .trellis_k4 });
+        self.eng = try Engine.initWithOptions(allocator, path, geometry, whole / 2, self.s, .{ .layout = .trellis_k4, .io_workers = io_workers });
         errdefer self.eng.deinit();
         for ([_]u16{ 1, 2 }) |li| {
             const gl = self.eng.layers[li].grouped.?;
@@ -3194,14 +3199,14 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     eng.drainPendingReaders();
     try t.expectEqual(base_marks, fill_marks.liveCount());
 
-    // All-hit, all-miss, and overflowing routes cleanly return null from beginDecodeOverlap.
-    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
-    try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 3 })) == null);
-    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1, 2 })) == null);
+    // All-hit and all-miss routes cleanly return null from beginDecodeOverlap (overflow routes now overlap).
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 2)) == null);
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 3 }, 2)) == null);
 
     // Partial hit+miss route with duplicate hits and misses {0 (HIT g0), 3 (MISS g1), 0 (HIT g0), 3 (MISS g1)}:
     {
-        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 3, 0, 3 })).?;
+        const unused_slot: u16 = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 3, 0, 3 }, 2)).?;
         defer ov.deinit();
 
         // CRITICAL INVARIANT: grouped_union is marked filling, while layer.slabs has ZERO fill_marks (ReadsFillingSlab-safe!).
@@ -3209,11 +3214,12 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
         for (eng.grouped_union) |op| try t.expect(snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
         for (layer.slabs) |op| try t.expect(!snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
 
-        // Both miss positions (1 and 3) use hit slot 0 in hitSlots() (never a victim slot!) and appear in missPositions().
+        // Both miss positions (1 and 3) use unused ready slot (expert 2 in g1) instead of inflating hit slot 0's multiplicity.
         try t.expectEqualSlices(u32, &.{ 1, 3 }, ov.missPositions());
-        try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[1]);
         try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[2]);
-        try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[3]);
+        try t.expectEqual(unused_slot, ov.hitSlots()[1]);
+        try t.expectEqual(unused_slot, ov.hitSlots()[3]);
+        try t.expect(ov.hitSlots()[0] != unused_slot);
 
         var prepared = try eng.finishDecodeOverlap(&ov);
         defer prepared.deinit();
@@ -3267,7 +3273,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
             _ = slab.publish() catch {};
             slab.retire() catch {};
         }
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)) == null);
     }
     try t.expectEqual(base_marks, fill_marks.liveCount());
 
@@ -3282,7 +3288,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
             uslab.release(lease) catch {};
             uslab.retire() catch {};
         }
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)) == null);
         // Non-overflowing prepareHost fallback on layer.slabs still succeeds while grouped_union is leased.
         var fb = try eng.prepareHost(1, &.{ 0, 2 });
         fb.deinit();
@@ -3299,7 +3305,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
             _ = uslab.publish() catch {};
             uslab.retire() catch {};
         }
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)) == null);
     }
     try t.expectEqual(base_marks, fill_marks.liveCount());
 
@@ -3309,7 +3315,7 @@ test "expert stream: DecodeOverlap keeps layer.slabs unmarked during async union
     var snap1 = try CacheSnapshot.take(t.allocator, &gl.caches[1]);
     defer snap1.deinit(t.allocator);
     {
-        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 2 })).?;
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 2 }, 1)).?;
         ov.deinit();
     }
     try expectCacheIs(&snap0, &gl.caches[0]);
@@ -3445,7 +3451,7 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
         try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx == null);
         try expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{0}, true));
         try expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{0}));
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 1 }, 1)) == null);
 
         _ = try eng.borrowLayer(1);
         try t.expect(eng.layers[1].grouped.?.union_ragged.meta.ctx != null);
@@ -3468,7 +3474,7 @@ test "expert stream: resident ensureUnionFrom initializes union_ragged below bor
         try expectError(error.ExpertDryNoWorkspace, eng.prepareDrySplit(1, &.{ 0, 1 }));
         try expectError(error.MissingExpertSlab, eng.prepareHost(1, &.{ 0, 1 }));
         try expectError(error.MissingExpertSlab, eng.prepareHostWide(1, &.{ 0, 1 }));
-        try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 2 })) == null);
+        try t.expect((try eng.beginDecodeOverlap(1, &.{ 1, 2 }, 1)) == null);
     }
 }
 
@@ -4424,4 +4430,455 @@ test "expert stream: BiasController mirror sync, legacy settings_api edits, reco
     }));
     // Sync mirrors back into `bias_ctrl` so `defer eng.bias_ctrl.deinit()` frees the env profile cleanly.
     eng.setBiasWarmup(false);
+}
+
+test "expert stream: prepareHostForRedo on overflowed grouped layer copies only down_svh for held hits, materializes fallback, mirrors admitted misses, and rolls back on I/O error" {
+    const t = std.testing;
+    const base_marks = fill_marks.liveCount();
+    const svh_ci = slabs_mod.down_svh_ci;
+    var fx: OneSlotPools = undefined;
+    try fx.openWithWorkers(t.allocator, 1);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer = &eng.layers[1];
+    const gl = layer.grouped.?;
+
+    // Warm experts 0 (g0, slot 0) and 2 (g1, slot 0).
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+
+    var held_map = [_]i32{ -1, -1, -1, -1 };
+    held_map[0] = @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[0])));
+    held_map[2] = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+
+    // Paint grouped_union with sentinel 0xA5 so untouched non-down_svh hit planes are proven uncopied.
+    for (eng.grouped_union) |op| @memset(op.slab.?.bytes, 0xa5);
+
+    // Measure regular prepareHost copy bytes on the same overflow route {0 (held HIT g0), 1 (declined MISS g0), 3 (admitted MISS g1)}.
+    const regular_copy_bytes = blk: {
+        const before = eng.copy_bytes_total;
+        var p = try eng.prepareHost(1, &.{ 0, 1, 3 });
+        p.deinit();
+        eng.drainPendingReaders();
+        break :blk eng.copy_bytes_total - before;
+    };
+
+    // Re-warm {0, 2} and re-paint grouped_union with sentinel 0xA5.
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    for (eng.grouped_union) |op| @memset(op.slab.?.bytes, 0xa5);
+
+    // 1. Overflowed route {0 (held HIT g0), 1 (declined MISS g0), 3 (admitted MISS g1)}:
+    var out_held = [_]bool{ false, false, false };
+    {
+        const before_copy = eng.copy_bytes_total;
+        var p = try eng.prepareHostForRedo(1, &.{ 0, 1, 3 }, &held_map, &out_held);
+        defer p.deinit();
+        const redo_copy_bytes = eng.copy_bytes_total - before_copy;
+
+        try t.expect(p.workspace);
+        try t.expectEqualSlices(bool, &.{ true, false, false }, &out_held);
+
+        // Only down_svh of held hit 0 was copied on the main thread; admitted miss 3 was mirrored by FillPool workers.
+        const svh_len = gl.pieceBytes(0, svh_ci);
+        try t.expectEqual(svh_len, redo_copy_bytes);
+        try t.expect(redo_copy_bytes < regular_copy_bytes);
+
+        const u0_pos = p.remapped[0] - gl.union_base[0];
+        const g0_slot: u16 = @intCast(gl.caches[0].expert_to_slot[0]);
+        for (0..quant.component_count) |ci| {
+            const u_slice = gl.unionRegion(&eng.grouped_union[ci], 0, ci, u0_pos);
+            if (ci == svh_ci) {
+                try t.expectEqualSlices(u8, gl.cacheRegion(&layer.slabs[ci], 0, ci, g0_slot), u_slice);
+            } else {
+                for (u_slice) |b| try t.expectEqual(@as(u8, 0xa5), b);
+            }
+        }
+
+        // Declined miss 1 landed byte-exact in grouped_union ONLY (expert 1 is NOT in g0's cache).
+        const u1_pos = p.remapped[1] - gl.union_base[0];
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 1, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.unionRegion(&eng.grouped_union[ci], 0, ci, u1_pos));
+        }
+        try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[1]);
+
+        // Admitted miss 3 landed byte-exact in BOTH grouped_union and layer.slabs via mirror_dst.
+        const u3_pos = p.remapped[2] - gl.union_base[1];
+        const g1_slot = gl.caches[1].expert_to_slot[1];
+        try t.expect(g1_slot >= 0 and gl.caches[1].ready[@intCast(g1_slot)]);
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 3, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.unionRegion(&eng.grouped_union[ci], 1, ci, u3_pos));
+            try t.expectEqualSlices(u8, want, gl.cacheRegion(&layer.slabs[ci], 1, ci, @intCast(g1_slot)));
+        }
+
+        // H2-1 / P1-3 invariant: prepareHostForRedo overflow keeps BOTH grouped_union and layer.slabs leased
+        // until prepared.deinit() + drainPendingReaders(), so materializeUnionHits writes safely.
+        for (eng.grouped_union) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        try expectError(error.SlabLeased, layer.slabs[0].slab.?.tryBeginFill());
+
+        // materializeUnionHits fills all remaining 8 components of held hit 0 for fallback.
+        try eng.materializeUnionHits(1, &.{ 0, 1, 3 }, &held_map, &p);
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 0, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.unionRegion(&eng.grouped_union[ci], 0, ci, u0_pos));
+        }
+    }
+    // Deferred GPU reader leases keep layer.slabs leased after prepared.deinit() until drainPendingReaders().
+    for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+    eng.drainPendingReaders();
+    for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    try t.expectEqual(base_marks, fill_marks.liveCount());
+
+    // 2. Non-held cache HIT (e.g. landed via background prefetch between queue and settle): all 9 components copied.
+    for (eng.grouped_union) |op| @memset(op.slab.?.bytes, 0x5a);
+    var prefetch_map = [_]i32{ -1, -1, -1, -1 }; // expert 0 is resident in g0, NOT held in prefetch_map!
+    prefetch_map[3] = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[1])));
+    {
+        var p = try eng.prepareHostForRedo(1, &.{ 0, 1, 3 }, &prefetch_map, &out_held);
+        defer p.deinit();
+        try t.expect(p.workspace);
+        try t.expectEqualSlices(bool, &.{ false, false, true }, &out_held);
+        const u0_pos = p.remapped[0] - gl.union_base[0];
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 0, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.unionRegion(&eng.grouped_union[ci], 0, ci, u0_pos));
+        }
+    }
+    eng.drainPendingReaders();
+
+    // 3. FillTxn rollback on FillPool I/O error during overflowed mirror_dst fill invalidates unready admitted slot
+    //    and leaves pre-existing hit slot untouched.
+    const sp_file = eng.store.spanAt(1, 2, 0).file;
+    const saved_fd = eng.fds[sp_file];
+    const dev_null = std.c.open("/dev/null", .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(dev_null >= 0);
+    defer _ = std.c.close(dev_null);
+    eng.fds[sp_file] = dev_null;
+    defer eng.fds[sp_file] = saved_fd;
+    try expectError(error.FillSpanPastEof, eng.prepareHostForRedo(1, &.{ 0, 1, 2 }, &held_map, &out_held));
+    try t.expectEqual(base_marks, fill_marks.liveCount());
+    // Group 0 hit 0 remains ready; group 1's unready victim slot (evicted for failed expert 2) is invalidated.
+    const g0_after = gl.caches[0].expert_to_slot[0];
+    try t.expect(g0_after >= 0 and gl.caches[0].ready[@intCast(g0_after)]);
+    try t.expectEqual(@as(i32, -1), gl.caches[1].expert_to_slot[0]);
+    try t.expectEqual(@as(i32, -1), gl.caches[1].expert_to_slot[1]);
+    try t.expect(!gl.caches[1].ready[0]);
+}
+
+test "expert stream: prepareHostForRedo on non-overflowed grouped layer marks evicted-and-readmitted same-slot miss as not held" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.openWithWorkers(t.allocator, 1);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer = &eng.layers[1];
+    const gl = layer.grouped.?;
+
+    // Warm {1, 2} so g0 slot 0 holds expert 1 (evicting expert 0), while stale_map still claims expert 0 sat in g0 slot 0.
+    {
+        var p = try eng.prepareHost(1, &.{ 1, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    var stale_map = [_]i32{ -1, -1, -1, -1 };
+    stale_map[0] = @intCast(gl.slot_base[0]);
+    stale_map[2] = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+
+    var out_held = [_]bool{ true, false };
+    var p = try eng.prepareHostForRedo(1, &.{ 0, 2 }, &stale_map, &out_held);
+    defer p.deinit();
+    try t.expect(!p.workspace);
+    // Expert 0 landed back at the exact same global slot as stale_map[0], but it was a MISS (not a pre-existing HIT).
+    try t.expectEqual(@as(u16, @intCast(stale_map[0])), p.remapped[0]);
+    try t.expectEqualSlices(bool, &.{ false, true }, &out_held);
+}
+
+test "expert stream: DecodeOverlap overflow keeps layer.slabs unmarked, admits misses, declines overflow misses, and materializes hits on fallback" {
+    const t = std.testing;
+    const base_marks = fill_marks.liveCount();
+    const svh_ci = slabs_mod.down_svh_ci;
+    var fx: OneSlotPools = undefined;
+    try fx.openWithWorkers(t.allocator, 1);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer = &eng.layers[1];
+    const gl = layer.grouped.?;
+
+    // Warm experts 0 (g0) and 2 (g1).
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    for (eng.grouped_union) |op| @memset(op.slab.?.bytes, 0xa5);
+
+    // Overflowing route {0 (HIT g0), 1 (declined MISS g0), 3 (admitted MISS g1)}:
+    {
+        const unions_before = layer.stats.unions;
+        const unused_slot: u16 = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 1, 3 }, 2)).?;
+        defer ov.deinit();
+        try t.expect(ov.overflowed);
+
+        // CRITICAL INVARIANT: grouped_union is marked filling, while layer.slabs has ZERO fill_marks!
+        const snap = fill_marks.snapshot();
+        for (eng.grouped_union) |op| try t.expect(snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
+        for (layer.slabs) |op| try t.expect(!snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
+
+        try t.expectEqualSlices(u32, &.{ 1, 2 }, ov.missPositions());
+        try t.expectEqual(unused_slot, ov.hitSlots()[1]);
+        try t.expectEqual(unused_slot, ov.hitSlots()[2]);
+        try t.expect(ov.hitSlots()[0] != unused_slot);
+
+        var prepared = try eng.finishDecodeOverlap(&ov);
+        defer prepared.deinit();
+        try t.expect(prepared.workspace);
+        try t.expectEqual(&gl.union_ragged, prepared.ragged.?);
+        try t.expectEqual(unions_before + 1, layer.stats.unions);
+        try t.expectEqual(base_marks, fill_marks.liveCount());
+
+        // Admitted miss 3 landed byte-exact in both grouped_union and layer.slabs and is marked ready.
+        const g1_slot = gl.caches[1].expert_to_slot[1];
+        try t.expect(g1_slot >= 0 and gl.caches[1].ready[@intCast(g1_slot)]);
+        const u3_pos = prepared.remapped[2] - gl.union_base[1];
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 3, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.unionRegion(&eng.grouped_union[ci], 1, ci, u3_pos));
+            try t.expectEqualSlices(u8, want, gl.cacheRegion(&layer.slabs[ci], 1, ci, @intCast(g1_slot)));
+        }
+
+        // Declined miss 1 landed byte-exact in grouped_union ONLY (not in g0's cache).
+        try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[1]);
+        const u1_pos = prepared.remapped[1] - gl.union_base[0];
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 1, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.unionRegion(&eng.grouped_union[ci], 0, ci, u1_pos));
+        }
+
+        // Held hit 0 has only down_svh copied until materializeUnionHits runs.
+        const u0_pos = prepared.remapped[0] - gl.union_base[0];
+        for (0..quant.component_count) |ci| {
+            const u_slice = gl.unionRegion(&eng.grouped_union[ci], 0, ci, u0_pos);
+            if (ci != svh_ci) {
+                for (u_slice) |b| try t.expectEqual(@as(u8, 0xa5), b);
+            }
+        }
+        ov.materializeUnionHits(eng);
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 0, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.unionRegion(&eng.grouped_union[ci], 0, ci, u0_pos));
+        }
+    }
+    eng.drainPendingReaders();
+    try t.expectEqual(base_marks, fill_marks.liveCount());
+
+    // Single-group overflow with 0 admitted misses ({0 (HIT g0), 1 (declined MISS g0)}):
+    // still overlaps with layer.slabs completely unmarked during fill, and leased after finishDecodeOverlap
+    // (H2-1 invariant) until drainPendingReaders().
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    for (eng.grouped_union) |op| @memset(op.slab.?.bytes, 0x5a);
+    {
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 1 }, 2)).?;
+        defer ov.deinit();
+        try t.expect(ov.overflowed);
+        try t.expectEqual(@as(usize, 0), ov.n_admitted);
+        const snap = fill_marks.snapshot();
+        for (layer.slabs) |op| try t.expect(!snap.meets(@intFromPtr(op.slab.?.bytes.ptr), op.slab.?.bytes.len));
+        var prepared = try eng.finishDecodeOverlap(&ov);
+        defer prepared.deinit();
+        try t.expect(prepared.workspace);
+        try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[1]);
+        // H2-1 invariant: layer.slabs stays reader-leased across finishDecodeOverlap even with 0 admitted misses.
+        for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+        try expectError(error.SlabLeased, layer.slabs[0].slab.?.tryBeginFill());
+        ov.materializeUnionHits(eng);
+        const u0_pos = prepared.remapped[0] - gl.union_base[0];
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 0, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.unionRegion(&eng.grouped_union[ci], 0, ci, u0_pos));
+        }
+    }
+    // Deferred GPU reader leases keep layer.slabs leased after prepared.deinit() until drainPendingReaders().
+    for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+    eng.drainPendingReaders();
+    for (layer.slabs) |op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+    try t.expectEqual(base_marks, fill_marks.liveCount());
+}
+
+test "expert stream: beginDecodeOverlap avoids inflating hit slot multiplicity when rows > 1" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.openWithWorkers(t.allocator, 1);
+    defer fx.close();
+    const eng = &fx.eng;
+    const gl = eng.layers[1].grouped.?;
+
+    // Warm experts 0 (g0) and 2 (g1).
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+
+    // 1. Unused ready slot exists (expert 2): rows=2 selects expert 2's slot for miss position 1.
+    const unused_slot: u16 = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+    {
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 1 }, 2)).?;
+        defer ov.deinit();
+        try t.expectEqual(unused_slot, ov.hitSlots()[1]);
+        try t.expect(ov.hitSlots()[0] != unused_slot);
+    }
+
+    // 2. Both ready cached slots (0 and 2) appear in occurrences (no unused ready slot):
+    //    rows=2 must decline (null) to avoid inflating hit multiplicity; rows=1 (dp.group==0) succeeds.
+    try t.expect((try eng.beginDecodeOverlap(1, &.{ 0, 2, 1 }, 2)) == null);
+    {
+        var ov = (try eng.beginDecodeOverlap(1, &.{ 0, 2, 1 }, 1)).?;
+        defer ov.deinit();
+        try t.expectEqual(ov.hitSlots()[0], ov.hitSlots()[2]);
+    }
+}
+
+test "expert stream: materializeUnionHits is a no-op under warm_cache_only on overflowing cold group" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.openWithWorkers(t.allocator, 1);
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer = &eng.layers[1];
+    const gl = layer.grouped.?;
+
+    // Warm experts 0 (g0) and 2 (g1).
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    var held_map = [_]i32{ -1, -1, -1, -1 };
+    held_map[0] = @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[0])));
+    held_map[2] = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+
+    eng.warm_cache_only = true;
+    defer eng.warm_cache_only = false;
+    var out_held = [_]bool{ false, false, false };
+    var p = try eng.prepareHostForRedo(1, &.{ 0, 1, 3 }, &held_map, &out_held);
+    defer p.deinit();
+    // Under warm_cache_only, prepareSlab stripped held_map so layer.slabs is not leased;
+    // even when workspace is true, materializeUnionHits must return cleanly without asserting .leased.
+    try t.expect(layer.slabs[0].slab.?.stateOf() != .leased);
+    var ws_view = p;
+    ws_view.workspace = true;
+    try eng.materializeUnionHits(1, &.{ 0, 1, 3 }, &held_map, &ws_view);
+}
+
+test "expert stream: runFillOverlapped still yields cooperative hosted decode ticks with keepScales and use_union" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.setEnabled(true);
+    defer {
+        mlx.engine.close();
+        _ = mlx.engine.setEnabled(was_enabled);
+    }
+    var fx: OneSlotPools = undefined;
+    try fx.openWithWorkers(t.allocator, 1);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.keepScales();
+    try eng.preloadKeptScales();
+
+    // Mount a tiny shared wide arena so `core.beginWide()` is suspendable during fill waits.
+    try core.arenaFor(.{ .g = 256 << 10, .h = 64 << 10, .replicas = 2, .alignment = 256 });
+    defer core.arenaRelease() catch {};
+
+    // Warm experts 0 and 2 so {0 (held HIT), 1 (declined MISS), 3 (admitted MISS)} overflows with kept-scale work.
+    {
+        var p = try eng.prepareHost(1, &.{ 0, 2 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    const gl = eng.layers[1].grouped.?;
+    var held_map = [_]i32{ -1, -1, -1, -1 };
+    held_map[0] = @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[0])));
+    held_map[2] = @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])));
+
+    const YieldCtx = struct {
+        var gate_release: std.atomic.Value(bool) = .init(false);
+        ticks: u64 = 0,
+        fn holdJob(_: *io_mod.FillPool, idx: usize) void {
+            if (idx != 0) return;
+            var waiter: test_wait.Bounded = .{ .what = "cooperative hosted decode ticks", .limit_ms = 2_000 };
+            while (!gate_release.load(.acquire)) waiter.tick() catch break;
+        }
+        fn hasReady(p: *anyopaque, _: usize) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            return self.ticks < 2;
+        }
+        fn yieldTick(p: *anyopaque, _: usize, out_ns: *u64) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            self.ticks += 1;
+            if (self.ticks >= 2) gate_release.store(true, .release);
+            out_ns.* = 1_000_000;
+            return true;
+        }
+    };
+    YieldCtx.gate_release.store(false, .release);
+    eng.io_pool.?.job_hook = YieldCtx.holdJob;
+    defer eng.io_pool.?.job_hook = null;
+
+    var ctx: YieldCtx = .{};
+    const guard = armFillWaitHook(.{
+        .ctx = &ctx,
+        .host_model = 0x3333,
+        .has_ready = YieldCtx.hasReady,
+        .yield_tick = YieldCtx.yieldTick,
+    });
+    defer guard.end();
+
+    const served_before = eng.kept.?.served;
+    const copy_ns_before = eng.copy_ns_total;
+    var out_held = [_]bool{ false, false, false };
+    eng.beginForward();
+    try core.beginWide();
+    {
+        defer core.abortWide();
+        var p = try eng.prepareHostForRedo(1, &.{ 0, 1, 3 }, &held_map, &out_held);
+        defer p.deinit();
+        try t.expect(p.workspace);
+        // Verify overlapped `work_fn` copied kept scales and worker `mirror_dst` landed admitted miss 3.
+        try t.expect(eng.kept.?.served > served_before);
+        // Overlapped copy time stays inside fill_ns_total and is not double-counted in copy_ns_total.
+        try t.expectEqual(copy_ns_before, eng.copy_ns_total);
+        const g1_slot = gl.caches[1].expert_to_slot[1];
+        try t.expect(g1_slot >= 0 and gl.caches[1].ready[@intCast(g1_slot)]);
+        for (0..quant.component_count) |ci| {
+            const sp = eng.store.spanAt(1, 3, ci);
+            const want = fx.source_file[@intCast(sp.offset)..][0..@intCast(sp.len)];
+            try t.expectEqualSlices(u8, want, gl.cacheRegion(&eng.layers[1].slabs[ci], 1, ci, @intCast(g1_slot)));
+        }
+    }
+    eng.finishForward(1);
+
+    try t.expectEqual(@as(u64, 2), ctx.ticks);
+    try t.expect(eng.hosted_ticks_total.load(.acquire) >= 2);
 }

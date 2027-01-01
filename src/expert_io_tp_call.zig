@@ -165,6 +165,7 @@ pub const Sigs = struct {
     pub const es_preparedDeinitImmediate = fn (*anyopaque) void;
     pub const es_preparedFreeRemapped = fn (*anyopaque) void;
     pub const es_decodeOverlapDeinit = fn (*anyopaque) void;
+    pub const es_decodeOverlapMaterializeUnionHits = fn (*const anyopaque, *anyopaque) void;
 
     // ── Expert Stream Engine (`expert_stream.Engine`) ──────────────────────
     pub const es_initWithOptions = fn (std.mem.Allocator, []const u8, expert_geometry.Geometry, u64, Stream, *const anyopaque, *anyopaque) anyerror!void;
@@ -175,7 +176,7 @@ pub const Sigs = struct {
     pub const es_applyBiasAuto = fn (*anyopaque) void;
     pub const es_awaitAsyncResidentLoad = fn (*anyopaque) anyerror!void;
     pub const es_awaitAsyncWarmCache = fn (*anyopaque) anyerror!void;
-    pub const es_beginDecodeOverlap = fn (*anyopaque, u16, []const u16, *anyopaque) anyerror!bool;
+    pub const es_beginDecodeOverlap = fn (*anyopaque, u16, []const u16, usize, *anyopaque) anyerror!bool;
     pub const es_beginForward = fn (*anyopaque) void;
     pub const es_biasAutoActive = fn (*anyopaque, usize) bool;
     pub const es_biasAutoSample = fn (*anyopaque, usize, []const f32, usize) void;
@@ -227,6 +228,8 @@ pub const Sigs = struct {
     pub const es_prepareDry = fn (*anyopaque, u16, []const u16, bool, *anyopaque) anyerror!void;
     pub const es_prepareDrySplit = fn (*anyopaque, u16, []const u16, *anyopaque) anyerror!void;
     pub const es_prepareHost = fn (*anyopaque, u16, []const u16, *anyopaque) anyerror!void;
+    pub const es_prepareHostForRedo = fn (*anyopaque, u16, []const u16, []const i32, []bool, *anyopaque) anyerror!void;
+    pub const es_materializeUnionHits = fn (*anyopaque, u16, []const u16, []const i32, *const anyopaque) anyerror!void;
     pub const es_prepareHostStaged = fn (*anyopaque, u16, []const u16, *anyopaque) anyerror!void;
     pub const es_prepareHostStagedRanged = fn (*anyopaque, u16, []const u16, *anyopaque) anyerror!void;
     pub const es_prepareHostWide = fn (*anyopaque, u16, []const u16, *anyopaque) anyerror!void;

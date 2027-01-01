@@ -6612,3 +6612,70 @@ test "exl3 rate groups: weighted mixed grids size pools proportionally and retai
     try t.expectEqual(@as(c_int, 1), rg.windowGridWeighted(1024, 0, 512, 16));
     try t.expectEqual(@as(c_int, 1), rg.windowGridWeighted(0, 128, 512, 16));
 }
+
+test "exl3 rate groups: wide-SGS Class.d (5120x2304, E=384, rows 9..16, group=4, down_sgs=6) declines keep and redo cleanly" {
+    const t = std.testing;
+    const device = @import("sushi_device");
+    const prof_m5_ultra = device.Profile.from("applegpu_g17d", .{ .major = 26, .minor = 4 }, false);
+    const geo: policy.Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .model_experts = 384, .topk = 6, .tile_major = true };
+    for (9..17) |rows_u| {
+        const rows: c_int = @intCast(rows_u);
+        const dp = policy.decodePolicy(.ungated_fused, geo, rows, rows * 6, prof_m5_ultra, true, .{});
+        try t.expectEqual(@as(c_int, 4), dp.group);
+        try t.expectEqual(@as(u32, 6), dp.down_sgs);
+    }
+
+    if (!mlx.streamIsGpu(mlx.gpuStream())) return error.SkipZigTest;
+    if (!kernels.gemmNaxOn()) return error.SkipZigTest;
+    const prev_eng = mlx.engine.enabled;
+    defer mlx.engine.enabled = prev_eng;
+    mlx.engine.enabled = true;
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    defer side_cache.dropAll(1);
+    defer kernels.setDecodeParams(.mul1);
+    const prev_group = rg.group_force;
+    const prev_down_sgs = rg.down_sgs_force;
+    defer {
+        rg.group_force = prev_group;
+        rg.down_sgs_force = prev_down_sgs;
+    }
+
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 26 } };
+    const experts = [_]u32{ 2, 2 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var f = try sharedLayer(arena.allocator(), s, 5120, 2304, &rates, &experts, 6, 0xcd54);
+    defer f.deinit();
+    f.rb.model_experts = 384;
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    const rows: usize = 9;
+    const topk: usize = 6;
+    const n = rows * topk;
+    // Repeat expert 0 across >= 3 picks so the `group = 4` kernel exercises `m >= 3`.
+    var slots_buf = try arena.allocator().alloc(u32, n);
+    var host16 = try arena.allocator().alloc(u16, n);
+    for (0..n) |i| {
+        slots_buf[i] = @intCast(i % 4);
+        host16[i] = @intCast(i % 4);
+    }
+    try f.redraw(arena.allocator(), rows, 400, slots_buf, 0xcd55);
+    const xb = try rg.cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb);
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    rg.group_force = 4;
+    rg.down_sgs_force = 6;
+    const dp_live = rg.decodePolicyFor(.ungated_fused, &f.rb, @intCast(rows), @intCast(topk), device.current(), true);
+    try t.expect(dp_live.group > 2 and dp_live.down_sgs > 4);
+
+    var kept: rg.Kept = .{};
+    defer kept.deinit();
+    const out = (try rg.moeDecodeClampedSharedFusedWith(s, xb, &f.rb, f.slots, f.scores, f.topk(), .float32, se, 10, .{ .keep = &kept, .routed_nax_off = true })) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    try t.expect(kept.down.ctx == null);
+    try t.expectEqual(@as(?mlx.mlx_array, null), try rg.moeDecodeClampedSharedRedo(s, xb, &f.rb, f.slots, host16, f.scores, f.topk(), .float32, se, 10, kept, &.{0}));
+}

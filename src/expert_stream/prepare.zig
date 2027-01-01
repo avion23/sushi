@@ -208,7 +208,58 @@ pub fn PrepareFor(comptime Deps: type) type {
             if (!self.layers[layer_index].active) return error.ExpertLayerAbsent;
             self.drainPendingReaders();
             self.prefetchClaimRoute(layer_index, occurrences);
-            return prepareSlab(self, layer_index, occurrences, false);
+            return prepareSlab(self, layer_index, occurrences, false, null, null);
+        }
+
+        /// `prepareHost` for `settleOpaque` partial redo: records in `out_held` which positions were
+        /// pre-existing cache hits still residing at `held_map`'s exact slot, and on an overflowed
+        /// rate-grouped layer copies only `down_svh` for those held hits into `grouped_union` while keeping
+        /// `layer.slabs` reader-leased until `prepared.deinit()` so `materializeUnionHits` stays safe.
+        pub fn prepareHostForRedo(self: *Engine, layer_index: u16, occurrences: []const u16, held_map: []const i32, out_held: []bool) !Prepared {
+            std.debug.assert(out_held.len == occurrences.len);
+            if (layer_index >= self.layers.len) return error.ExpertLayerOutOfRange;
+            if (!self.layers[layer_index].active) return error.ExpertLayerAbsent;
+            @memset(out_held, false);
+            self.drainPendingReaders();
+            self.prefetchClaimRoute(layer_index, occurrences);
+            return prepareSlab(self, layer_index, occurrences, false, held_map, out_held);
+        }
+
+        /// Copies the remaining 8 components (all except `down_svh`) of every held hit
+        /// from `layer.slabs` into `self.grouped_union` when `stqRoutedRedo` declines on an overflowed route.
+        /// Both slab sets must remain `.leased` across this CPU write before the fallback GPU encode.
+        pub fn materializeUnionHits(self: *Engine, layer_index: u16, occurrences: []const u16, held_map: []const i32, prepared: *const Prepared) !void {
+            if (!prepared.workspace) return;
+            if (self.warm_cache_only and !self.plan.resident) return;
+            if (layer_index >= self.layers.len) return error.ExpertLayerOutOfRange;
+            const layer = &self.layers[layer_index];
+            if (!layer.active or layer.borrowed) return;
+            const gl = layer.grouped orelse return;
+            const n = quant.component_count;
+            if (self.grouped_union.len != n or layer.slabs.len != n) return error.MissingExpertSlab;
+            if (occurrences.len != prepared.remapped.len) return error.InvalidExpertGeometry;
+            for (self.grouped_union) |op| std.debug.assert(op.slab.?.stateOf() == .leased);
+            for (layer.slabs) |op| std.debug.assert(op.slab.?.stateOf() == .leased);
+            var copy_clock = Clock.init();
+            for (occurrences, prepared.remapped, 0..) |expert, union_slot, i| {
+                if (std.mem.indexOfScalar(u16, occurrences[0..i], expert) != null) continue;
+                const g = gl.groups.groupOf(expert);
+                const local = expert - gl.groups.base[g];
+                const cache = &gl.caches[g];
+                if (local >= cache.expert_to_slot.len) continue;
+                const raw = cache.expert_to_slot[local];
+                if (raw < 0 or !cache.ready[@intCast(raw)]) continue;
+                const cache_slot: u16 = @intCast(raw);
+                const cache_global: u16 = @intCast(gl.slot_base[g] + cache_slot);
+                if (!cache_mod.specPickHeld(held_map, expert, cache_global)) continue;
+                if (union_slot < gl.union_base[g]) return error.InvalidExpertGeometry;
+                const pos: u64 = @as(u64, union_slot) - gl.union_base[g];
+                if (pos >= gl.groups.keptOf(g)) return error.InvalidExpertGeometry;
+                self.copy_bytes_total += slabs_mod.copyUnionHitExceptDownSvh(gl, self.grouped_union, layer.slabs, g, cache_slot, pos);
+            }
+            const copied = copy_clock.lap();
+            layer.stats.copy_ns += copied;
+            self.copy_ns_total += copied;
         }
 
         /// `prepareHost` for a route only the per-group prefill GEMMs read (`rate_groups.moePrefill`): a rate-grouped layer
@@ -403,7 +454,21 @@ pub fn PrepareFor(comptime Deps: type) type {
         }
 
         fn runFill(self: *Engine, layer_index: u16, spans: []const io_mod.FillSpan, meta: FillTraceMeta) !void {
-            if (spans.len == 0) return;
+            return runFillOverlapped(self, layer_index, spans, meta, null, null);
+        }
+
+        fn runFillOverlapped(
+            self: *Engine,
+            layer_index: u16,
+            spans: []const io_mod.FillSpan,
+            meta: FillTraceMeta,
+            work_ctx: ?*anyopaque,
+            work_fn: ?*const fn (*anyopaque) void,
+        ) !void {
+            if (spans.len == 0) {
+                if (work_fn) |f| f(work_ctx.?);
+                return;
+            }
             const pool = self.io_pool orelse return error.MissingFillPool;
             var plan = try io_mod.FillPlan.init(self.allocator, spans, pool.opts.coalesce_max, pool.opts.workers, false);
             plan.layer = @intCast(layer_index);
@@ -421,6 +486,7 @@ pub fn PrepareFor(comptime Deps: type) type {
                 if (ensurePrefillTask(self)) |task| {
                     if (task.trySubmitIfIdle(plan)) {
                         plan_owned = false;
+                        if (work_fn) |f| f(work_ctx.?);
                         const res = waitPrefillTaskWithYield(self, task, layer_index);
                         self.fill_ns_total += res.elapsed_ns;
                         self.layers[layer_index].stats.fill_ns += res.elapsed_ns;
@@ -433,13 +499,20 @@ pub fn PrepareFor(comptime Deps: type) type {
                 } else |_| {}
             }
             var clock = Clock.init();
-            try pool.submit(self.fds, &plan);
+            var submit_err: ?anyerror = null;
+            pool.submit(self.fds, &plan) catch |e| {
+                submit_err = e;
+            };
+            if (submit_err == null) {
+                if (work_fn) |f| f(work_ctx.?);
+            }
             const outcome = pool.join();
             const elapsed = clock.lap();
             self.fill_ns_total += elapsed;
             self.layers[layer_index].stats.fill_ns += elapsed;
             self.layers[layer_index].stats.fill_wait_ns += elapsed;
             timeline.recordSlabWaitEx(@intCast(layer_index), elapsed, bytes, meta.hits, meta.misses, meta.overlap_mode);
+            if (submit_err) |e| return e;
             try outcome;
             self.fill_bytes_total += bytes;
         }
@@ -517,7 +590,7 @@ pub fn PrepareFor(comptime Deps: type) type {
         /// `prepareSlab` for a rate-grouped layer: each group resolves against its own pool, and one group overflowing
         /// its pool sends the whole layer through the union workspace. Ids in `remapped` are global slot ids of the
         /// layer's `Ragged` bank: pool g's slots, or its union positions, follow those of group g-1.
-        fn prepareGrouped(self: *Engine, layer_index: u16, gl: *GroupedLayer, occurrences: []const u16, wide: bool) !Prepared {
+        fn prepareGrouped(self: *Engine, layer_index: u16, gl: *GroupedLayer, occurrences: []const u16, wide: bool, held_map: ?[]const i32, out_held: ?[]bool) !Prepared {
             const tl_on = timeline.enabled();
             const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             const layer = &self.layers[layer_index];
@@ -592,18 +665,10 @@ pub fn PrepareFor(comptime Deps: type) type {
                 const read_set_idx = try txn.beginSlabs(read_set, .all);
                 const cache_set_idx: ?usize = if (use_union) try txn.beginSlabs(layer.slabs, .all) else null;
 
-                var copy_clock = Clock.init();
+                var any_cache_write = false;
+                var has_kept_copy = false;
                 for (resolutions[0..count], 0..) |resolution, g| {
                     for (resolution.bindings, 0..) |binding, position| {
-                        if (binding.hit and use_union) {
-                            const slot = binding.slot orelse return error.ExpertBindingMissing;
-                            for (0..n) |ci| {
-                                const dst = gl.unionRegion(&read_set[ci], g, ci, position);
-                                @memcpy(dst, gl.cacheRegion(&layer.slabs[ci], g, ci, slot));
-                                self.copy_bytes_total += dst.len;
-                            }
-                            continue;
-                        }
                         if (binding.hit) continue;
                         const global = gl.groups.base[g] + binding.expert;
                         var read: ScaleRead = .{ .expert = global };
@@ -614,42 +679,131 @@ pub fn PrepareFor(comptime Deps: type) type {
                             else
                                 gl.cacheRegion(&layer.slabs[ci], g, ci, binding.slot orelse return error.ExpertBindingMissing);
                             if (ci % 3 != 0) {
-                                if (Deps.copyKeptScale(self, &txn, !use_union, layer_index, global, ci, dst[0..source.len])) continue;
+                                if (self.kept) |*k| if (k.at(layer_index, global).* != null) {
+                                    has_kept_copy = true;
+                                    if (!use_union or binding.slot != null) any_cache_write = true;
+                                    continue;
+                                };
                                 read.dst[ci] = dst[0..source.len];
                             }
-                            try self.fill_scratch.spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
+                            var span = gl.fillSpan(source, dst, g, ci);
+                            if (use_union) {
+                                if (binding.slot) |slot| {
+                                    span.mirror_dst = gl.cacheRegion(&layer.slabs[ci], g, ci, slot).ptr;
+                                    any_cache_write = true;
+                                }
+                            } else {
+                                any_cache_write = true;
+                            }
+                            try self.fill_scratch.spans.append(self.allocator, span);
                         }
                         if (self.kept != null and read.dst[1].len > 0) try self.fill_scratch.scale_reads.append(self.allocator, read);
                     }
                 }
-                const copied = copy_clock.lap();
-                layer.stats.copy_ns += copied;
-                self.copy_ns_total += copied;
-                if (!use_union and self.fill_scratch.spans.items.len > 0) txn.markIoStarted();
-                try runFill(self, layer_index, self.fill_scratch.spans.items, .{ .hits = total_hits, .misses = misses, .overlap_mode = overlap_mode });
+                if (any_cache_write) txn.markIoStarted();
+
+                const OverlapWork = struct {
+                    eng: *Engine,
+                    txn: *FillTxn,
+                    layer_index: u16,
+                    gl: *GroupedLayer,
+                    resolutions: []const GroupResolution,
+                    read_set: []SlabOperand,
+                    use_union: bool,
+                    held_map: ?[]const i32,
+                    copied_ns: u64 = 0,
+
+                    fn run(raw: *anyopaque) void {
+                        const ctx: *@This() = @ptrCast(@alignCast(raw));
+                        const eng = ctx.eng;
+                        const layer_ = &eng.layers[ctx.layer_index];
+                        const down_svh_ci = slabs_mod.down_svh_ci;
+                        var copy_clock = Clock.init();
+                        for (ctx.resolutions, 0..) |resolution, g| {
+                            for (resolution.bindings, 0..) |binding, position| {
+                                const global = ctx.gl.groups.base[g] + binding.expert;
+                                if (binding.hit) {
+                                    if (!ctx.use_union) continue;
+                                    const slot = binding.slot orelse unreachable;
+                                    const cache_global: u16 = @intCast(ctx.gl.slot_base[g] + slot);
+                                    const is_held = if (ctx.held_map) |hm| cache_mod.specPickHeld(hm, global, cache_global) else false;
+                                    if (is_held) {
+                                        const dst = ctx.gl.unionRegion(&ctx.read_set[down_svh_ci], g, down_svh_ci, position);
+                                        @memcpy(dst, ctx.gl.cacheRegion(&layer_.slabs[down_svh_ci], g, down_svh_ci, slot));
+                                        eng.copy_bytes_total += dst.len;
+                                    } else {
+                                        for (0..n) |ci| {
+                                            const dst = ctx.gl.unionRegion(&ctx.read_set[ci], g, ci, position);
+                                            @memcpy(dst, ctx.gl.cacheRegion(&layer_.slabs[ci], g, ci, slot));
+                                            eng.copy_bytes_total += dst.len;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if (eng.kept == null) continue;
+                                for (0..n) |ci| {
+                                    if (ci % 3 == 0) continue;
+                                    const source_len: usize = @intCast(eng.store.spanAt(ctx.layer_index, global, ci).len);
+                                    const dst = if (ctx.use_union)
+                                        ctx.gl.unionRegion(&ctx.read_set[ci], g, ci, position)
+                                    else
+                                        ctx.gl.cacheRegion(&layer_.slabs[ci], g, ci, binding.slot orelse unreachable);
+                                    // `txn.markIoStarted()` already fired on the main thread before submitting `FillPool`.
+                                    if (Deps.copyKeptScale(eng, ctx.txn, false, ctx.layer_index, global, ci, dst[0..source_len])) {
+                                        if (ctx.use_union) {
+                                            if (binding.slot) |slot| {
+                                                const cache_dst = ctx.gl.cacheRegion(&layer_.slabs[ci], g, ci, slot);
+                                                @memcpy(cache_dst[0..source_len], dst[0..source_len]);
+                                                eng.copy_bytes_total += source_len;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        ctx.copied_ns = copy_clock.lap();
+                    }
+                };
+                var work = OverlapWork{
+                    .eng = self,
+                    .txn = &txn,
+                    .layer_index = layer_index,
+                    .gl = gl,
+                    .resolutions = resolutions[0..count],
+                    .read_set = read_set,
+                    .use_union = use_union,
+                    .held_map = held_map,
+                };
+                const need_work = use_union or has_kept_copy;
+                try runFillOverlapped(
+                    self,
+                    layer_index,
+                    self.fill_scratch.spans.items,
+                    .{ .hits = total_hits, .misses = misses, .overlap_mode = overlap_mode },
+                    if (need_work) @ptrCast(&work) else null,
+                    if (need_work) &OverlapWork.run else null,
+                );
+                // When spans ran, `work.copied_ns` was already elapsed inside `runFillOverlapped`'s `fill_ns`.
+                // Charge `copy_ns` only when no SSD fill ran so `hostNsOpaque` and `Breakdown.otherNs()` never double-count.
+                if (self.fill_scratch.spans.items.len == 0 and work.copied_ns > 0) {
+                    layer.stats.copy_ns += work.copied_ns;
+                    self.copy_ns_total += work.copied_ns;
+                }
                 try Deps.keepRead(self, layer_index, self.fill_scratch.scale_reads.items);
 
                 if (use_union) {
-                    _ = copy_clock.lap();
-                    defer {
-                        const back = copy_clock.lap();
-                        layer.stats.copy_ns += back;
-                        self.copy_ns_total += back;
-                    }
                     for (resolutions[0..count], 0..) |resolution, g| {
-                        for (resolution.bindings, 0..) |binding, position| {
+                        for (resolution.bindings) |binding| {
                             if (binding.hit) continue;
                             const slot = binding.slot orelse continue;
-                            txn.markIoStarted();
-                            for (0..n) |ci| {
-                                const dst = gl.cacheRegion(&layer.slabs[ci], g, ci, slot);
-                                @memcpy(dst, gl.unionRegion(&read_set[ci], g, ci, position));
-                                self.copy_bytes_total += dst.len;
-                            }
                             gl.caches[g].markReady(slot);
                         }
                     }
-                    try txn.retireSet(cache_set_idx.?);
+                    if (held_map != null) {
+                        try txn.publishAndLease(cache_set_idx.?);
+                    } else {
+                        try txn.retireSet(cache_set_idx.?);
+                    }
                 }
 
                 try txn.publishAndLease(read_set_idx);
@@ -660,12 +814,38 @@ pub fn PrepareFor(comptime Deps: type) type {
             const remapped = remapped_buf.slice;
             if (use_union) {
                 const position = self.route_scratch.position[0..self.geometry.experts];
+                const counts = self.route_scratch.counts[0..self.geometry.experts];
                 for (resolutions[0..count], 0..) |resolution, g| {
                     for (resolution.union_ids, 0..) |local, pos| {
                         position[gl.groups.base[g] + local] = @intCast(gl.union_base[g] + pos);
                     }
+                    if (held_map) |hm| {
+                        for (resolution.bindings) |binding| {
+                            const global = gl.groups.base[g] + binding.expert;
+                            if (binding.hit) {
+                                const slot = binding.slot orelse continue;
+                                const cache_global: u16 = @intCast(gl.slot_base[g] + slot);
+                                counts[global] = if (cache_mod.specPickHeld(hm, global, cache_global)) 1 else 0;
+                            } else {
+                                counts[global] = 0;
+                            }
+                        }
+                    }
                 }
-                for (occurrences, remapped) |expert, *slot| slot.* = @intCast(position[expert]);
+                for (occurrences, remapped, 0..) |expert, *slot, i| {
+                    slot.* = @intCast(position[expert]);
+                    if (out_held) |oh| if (held_map != null) {
+                        oh[i] = counts[expert] == 1;
+                    };
+                }
+                // Restore `route_scratch.counts` sparse-clear invariant (`all 0`).
+                if (held_map != null) {
+                    for (resolutions[0..count], 0..) |resolution, g| {
+                        for (resolution.bindings) |binding| {
+                            counts[gl.groups.base[g] + binding.expert] = 0;
+                        }
+                    }
+                }
             } else {
                 for (occurrences, 0..) |expert, i| {
                     const g = gl.groups.groupOf(expert);
@@ -674,6 +854,17 @@ pub fn PrepareFor(comptime Deps: type) type {
                     if (raw < 0) return error.ExpertBindingMissing;
                     remapped[i] = @intCast(gl.slot_base[g] + @as(u32, @intCast(raw)));
                 }
+                if (held_map) |hm| if (out_held) |oh| {
+                    const hit_flags = self.route_scratch.position[0..self.geometry.experts];
+                    for (resolutions[0..count], 0..) |resolution, g| {
+                        for (resolution.bindings) |binding| {
+                            hit_flags[gl.groups.base[g] + binding.expert] = if (binding.hit) 1 else 0;
+                        }
+                    }
+                    for (occurrences, remapped, 0..) |expert, global_slot, i| {
+                        oh[i] = hit_flags[expert] == 1 and cache_mod.specPickHeld(hm, expert, global_slot);
+                    }
+                };
             }
 
             if (!use_union) {
@@ -951,10 +1142,10 @@ pub fn PrepareFor(comptime Deps: type) type {
             if (!self.layers[layer_index].active) return error.ExpertLayerAbsent;
             self.prefetchWait(layer_index);
             self.drainPendingReaders();
-            return prepareSlab(self, layer_index, occurrences, true);
+            return prepareSlab(self, layer_index, occurrences, true, null, null);
         }
 
-        fn prepareSlab(self: *Engine, layer_index: u16, occurrences: []const u16, wide: bool) !Prepared {
+        fn prepareSlab(self: *Engine, layer_index: u16, occurrences: []const u16, wide: bool, held_map: ?[]const i32, out_held: ?[]bool) !Prepared {
             const layer = &self.layers[layer_index];
             if (!layer.active) return error.ExpertLayerAbsent;
             for (occurrences) |expert| if (self.isDropped(layer_index, expert)) return error.ExpertDropped;
@@ -964,9 +1155,9 @@ pub fn PrepareFor(comptime Deps: type) type {
                     const clamped = try self.allocator.alloc(u16, occurrences.len);
                     defer self.allocator.free(clamped);
                     try slabs_mod.clampGroupedToReady(self.allocator, grouped, occurrences, clamped);
-                    return prepareGrouped(self, layer_index, grouped, clamped, wide);
+                    return prepareGrouped(self, layer_index, grouped, clamped, wide, null, null);
                 }
-                return prepareGrouped(self, layer_index, grouped, occurrences, wide);
+                return prepareGrouped(self, layer_index, grouped, occurrences, wide, held_map, out_held);
             }
             const n = self.store.componentCount();
             if (layer.slabs.len != n) return error.MissingExpertSlab;

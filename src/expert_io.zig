@@ -89,6 +89,7 @@ pub const FillSpan = struct {
     offset: u64,
     len: u64,
     dst: [*]u8,
+    mirror_dst: ?[*]u8 = null,
     tile: ?TileShape = null,
     strided: ?Strided = null,
 };
@@ -775,6 +776,7 @@ pub const FillPool = struct {
                             }
                             reshuffled += sl;
                         }
+                        if (s1.mirror_dst) |m| if (sl > 0) io_util.fastCopy(m[0..sl], s1.dst[0..sl]);
                     }
                     written += fl;
                     continue;
@@ -788,16 +790,30 @@ pub const FillPool = struct {
                         const r_end = timeline.nowNs();
                         if (r_end > r_t0) reshuffle_ns += r_end - r_t0;
                     }
+                    if (s1.mirror_dst) |m| if (sl > 0) io_util.fastCopy(m[0..sl], s1.dst[0..sl]);
                     reshuffled += sl;
                     written += sl;
                     continue;
                 };
                 io_util.fastCopy(s1.dst[0..take], target[head + written .. head + written + take]);
+                if (s1.mirror_dst) |m| if (take > 0) io_util.fastCopy(m[0..take], s1.dst[0..take]);
                 written += sl;
             }
             if (tl_on) {
                 const copy_end = timeline.nowNs();
                 if (copy_end > tl_copy_t0) timeline.recordBounceCopyEx(worker, tl_copy_t0, copy_end - tl_copy_t0, plan.layer, delivered, reshuffle_ns);
+            }
+        } else {
+            var written: usize = 0;
+            var k: usize = 0;
+            while (k < job.count and written < delivered) : (k += 1) {
+                const s1 = plan.spans[job.first + k];
+                const sl: usize = @intCast(s1.len);
+                if (s1.mirror_dst) |m| {
+                    const take = @min(sl, delivered - written);
+                    if (take > 0) io_util.fastCopy(m[0..take], s1.dst[0..take]);
+                }
+                written += sl;
             }
         }
         self.mu.lockUncancelable(io);
@@ -3363,4 +3379,144 @@ test "expert io: checkedRoundUp avoids u64 intermediate overflow and effectiveCo
     try t.expectEqual(@as(u64, 16 * 1024 * 1024), effectiveCoalesceBound(&huge, 16 * 1024 * 1024));
     // Early return when requested <= window (256 KiB <= 512 KiB).
     try t.expectEqual(@as(u64, 256 * 1024), effectiveCoalesceBound(&huge, 256 * 1024));
+}
+
+test "expert io FillSpan mirror_dst copies exact bytes on direct, bounced, coalesced, strided, tile-reshuffled, and short-read jobs" {
+    const t = std.testing;
+    const page = pageSize();
+    var file = try TestFile.make(t.allocator, "mirror.bin", page * 4, 0x51a7);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+    const pool = try FillPool.create(t.allocator, .{ .workers = 1, .bounce_cap = 1 << 20 });
+    defer pool.destroy();
+
+    // 1. Direct single page-aligned span with mirror_dst.
+    const d1 = try alignedDest(t.allocator, page);
+    defer t.allocator.free(d1);
+    const m1 = try t.allocator.alloc(u8, page);
+    defer t.allocator.free(m1);
+    @memset(m1, 0xaa);
+    {
+        const spans = [_]FillSpan{.{ .file = 0, .offset = 0, .len = page, .dst = d1.ptr, .mirror_dst = m1.ptr }};
+        var plan = try FillPlan.init(t.allocator, &spans, 64 << 20, 1, false);
+        defer plan.deinit();
+        try t.expect(plan.jobs[0].direct);
+        try pool.run(&.{fd}, &plan);
+        try t.expectEqualSlices(u8, file.bytes[0..page], d1[0..page]);
+        try t.expectEqualSlices(u8, file.bytes[0..page], m1);
+    }
+
+    // 2. Direct coalesced two contiguous page-aligned spans with mirror_dst on both.
+    const d2 = try alignedDest(t.allocator, page * 2);
+    defer t.allocator.free(d2);
+    const m2a = try t.allocator.alloc(u8, page);
+    defer t.allocator.free(m2a);
+    const m2b = try t.allocator.alloc(u8, page);
+    defer t.allocator.free(m2b);
+    @memset(m2a, 0xbb);
+    @memset(m2b, 0xcc);
+    {
+        const spans = [_]FillSpan{
+            .{ .file = 0, .offset = 0, .len = page, .dst = d2.ptr, .mirror_dst = m2a.ptr },
+            .{ .file = 0, .offset = page, .len = page, .dst = d2[page..].ptr, .mirror_dst = m2b.ptr },
+        };
+        var plan = try FillPlan.init(t.allocator, &spans, 64 << 20, 1, false);
+        defer plan.deinit();
+        try t.expectEqual(@as(usize, 1), plan.jobs.len);
+        try t.expect(plan.jobs[0].direct);
+        try pool.run(&.{fd}, &plan);
+        try t.expectEqualSlices(u8, file.bytes[0..page], m2a);
+        try t.expectEqualSlices(u8, file.bytes[page .. page * 2], m2b);
+    }
+
+    // 3. Bounced unaligned span + coalesced neighbor (one mirrored, one unmirrored).
+    var b_left: [300]u8 = @splat(0);
+    var b_right: [200]u8 = @splat(0);
+    var b_mirror: [300]u8 = @splat(0xdd);
+    {
+        const spans = [_]FillSpan{
+            .{ .file = 0, .offset = 17, .len = b_left.len, .dst = &b_left, .mirror_dst = &b_mirror },
+            .{ .file = 0, .offset = 17 + b_left.len, .len = b_right.len, .dst = &b_right },
+        };
+        var plan = try FillPlan.init(t.allocator, &spans, 64 << 20, 1, false);
+        defer plan.deinit();
+        try t.expectEqual(@as(usize, 1), plan.jobs.len);
+        try t.expect(!plan.jobs[0].direct);
+        try pool.run(&.{fd}, &plan);
+        try t.expectEqualSlices(u8, file.bytes[17..][0..b_left.len], &b_left);
+        try t.expectEqualSlices(u8, file.bytes[17..][0..b_left.len], &b_mirror);
+        try t.expectEqualSlices(u8, file.bytes[17 + b_left.len ..][0..b_right.len], &b_right);
+    }
+
+    // 4. Strided span with mirror_dst.
+    const st_cfg = Strided{ .outer = 4, .piece = 32, .stride = 96 };
+    var st_dst: [128]u8 = @splat(0);
+    var st_mirror: [128]u8 = @splat(0xee);
+    {
+        const spans = [_]FillSpan{.{ .file = 0, .offset = 53, .len = st_dst.len, .dst = &st_dst, .mirror_dst = &st_mirror, .strided = st_cfg }};
+        var plan = try FillPlan.init(t.allocator, &spans, 64 << 20, 1, false);
+        defer plan.deinit();
+        try t.expect(!plan.jobs[0].direct);
+        try pool.run(&.{fd}, &plan);
+        for (0..st_cfg.outer) |o| {
+            try t.expectEqualSlices(u8, file.bytes[53 + o * st_cfg.stride ..][0..st_cfg.piece], st_dst[o * st_cfg.piece ..][0..st_cfg.piece]);
+        }
+        try t.expectEqualSlices(u8, &st_dst, &st_mirror);
+    }
+
+    // 5. Tile-reshuffled span with mirror_dst.
+    const it = 2;
+    const ot = 4;
+    const n = 4;
+    var tl_dst: [it * ot * n * 2]u8 = @splat(0);
+    var tl_mirror: [tl_dst.len]u8 = @splat(0x77);
+    {
+        const spans = [_]FillSpan{.{ .file = 0, .offset = 211, .len = tl_dst.len, .dst = &tl_dst, .mirror_dst = &tl_mirror, .tile = .{ .it = it, .ot = ot, .n = n } }};
+        var plan = try FillPlan.init(t.allocator, &spans, 64 << 20, 1, false);
+        defer plan.deinit();
+        try t.expect(!plan.jobs[0].direct);
+        try pool.run(&.{fd}, &plan);
+        var want: [tl_dst.len]u8 = undefined;
+        layout.tileMajor(u8, &want, file.bytes[211..][0..tl_dst.len], it, ot, n * 2);
+        try t.expectEqualSlices(u8, &want, &tl_dst);
+        try t.expectEqualSlices(u8, &want, &tl_mirror);
+    }
+
+    // 6. Short-read (past EOF) on direct coalesced spans: mirrors only delivered bytes, leaves tail sentinel untouched.
+    const eof_off = page * 3;
+    const d6 = try alignedDest(t.allocator, page * 2);
+    defer t.allocator.free(d6);
+    const m6a = try t.allocator.alloc(u8, page);
+    defer t.allocator.free(m6a);
+    const m6b = try t.allocator.alloc(u8, page);
+    defer t.allocator.free(m6b);
+    @memset(m6a, 0x11);
+    @memset(m6b, 0x22);
+    {
+        const spans = [_]FillSpan{
+            .{ .file = 0, .offset = eof_off, .len = page, .dst = d6.ptr, .mirror_dst = m6a.ptr },
+            .{ .file = 0, .offset = eof_off + page, .len = page, .dst = d6[page..].ptr, .mirror_dst = m6b.ptr },
+        };
+        var plan = try FillPlan.init(t.allocator, &spans, 64 << 20, 1, false);
+        defer plan.deinit();
+        try t.expect(plan.jobs[0].direct);
+        try expectError(error.FillSpanPastEof, pool.run(&.{fd}, &plan));
+        try t.expectEqualSlices(u8, file.bytes[eof_off..][0..page], m6a);
+        for (m6b) |b| try t.expectEqual(@as(u8, 0x22), b);
+    }
+
+    // 7. Short-read (past EOF) on bounced span: mirrors only delivered prefix, leaves tail sentinel untouched.
+    const avail: usize = 123;
+    var b7_dst: [256]u8 = @splat(0x33);
+    var b7_mirror: [256]u8 = @splat(0x44);
+    {
+        const spans = [_]FillSpan{.{ .file = 0, .offset = file.bytes.len - avail, .len = b7_dst.len, .dst = &b7_dst, .mirror_dst = &b7_mirror }};
+        var plan = try FillPlan.init(t.allocator, &spans, 64 << 20, 1, false);
+        defer plan.deinit();
+        try t.expect(!plan.jobs[0].direct);
+        try expectError(error.FillSpanPastEof, pool.run(&.{fd}, &plan));
+        try t.expectEqualSlices(u8, file.bytes[file.bytes.len - avail ..], b7_mirror[0..avail]);
+        for (b7_mirror[avail..]) |b| try t.expectEqual(@as(u8, 0x44), b);
+    }
 }

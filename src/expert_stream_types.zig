@@ -821,6 +821,9 @@ pub const DecodeOverlapClient = struct {
     total_evictions: u64 = 0,
     total_union_members: u64 = 0,
     fill_bytes: u64 = 0,
+    overflowed: bool = false,
+    hit_entries: [max_picks]AdmittedMiss = undefined,
+    n_hit_entries: usize = 0,
 
     pub fn cacheBank(self: *const DecodeOverlapClient) *const Ragged {
         return &self.gl.cache_ragged;
@@ -836,6 +839,10 @@ pub const DecodeOverlapClient = struct {
 
     pub fn missPositions(self: *const DecodeOverlapClient) []const u32 {
         return self.miss_positions[0..self.n_miss_positions];
+    }
+
+    pub fn materializeUnionHits(self: *const DecodeOverlapClient, engine: *EngineClient) void {
+        call_mod.call("es_decodeOverlapMaterializeUnionHits", .{ @as(*const anyopaque, @ptrCast(self)), @as(*anyopaque, @ptrCast(engine)) });
     }
 
     pub fn deinit(self: *DecodeOverlapClient) void {
@@ -1075,9 +1082,9 @@ pub const EngineClient = struct {
         return call_mod.call("es_awaitAsyncWarmCache", .{@as(*anyopaque, @ptrCast(self))});
     }
 
-    pub fn beginDecodeOverlap(self: *EngineClient, layer_index: u16, occurrences: []const u16) !?SelfMod.DecodeOverlapClient {
+    pub fn beginDecodeOverlap(self: *EngineClient, layer_index: u16, occurrences: []const u16, rows: usize) !?SelfMod.DecodeOverlapClient {
         var out: SelfMod.DecodeOverlapClient = undefined;
-        if (!try call_mod.call("es_beginDecodeOverlap", .{ @as(*anyopaque, @ptrCast(self)), layer_index, occurrences, @as(*anyopaque, @ptrCast(&out)) })) return null;
+        if (!try call_mod.call("es_beginDecodeOverlap", .{ @as(*anyopaque, @ptrCast(self)), layer_index, occurrences, rows, @as(*anyopaque, @ptrCast(&out)) })) return null;
         return out;
     }
 
@@ -1310,6 +1317,16 @@ pub const EngineClient = struct {
         var out: PreparedClient = undefined;
         try call_mod.call("es_prepareHost", .{ @as(*anyopaque, @ptrCast(self)), layer_index, occurrences, @as(*anyopaque, @ptrCast(&out)) });
         return out;
+    }
+
+    pub fn prepareHostForRedo(self: *EngineClient, layer_index: u16, occurrences: []const u16, held_map: []const i32, out_held: []bool) !PreparedClient {
+        var out: PreparedClient = undefined;
+        try call_mod.call("es_prepareHostForRedo", .{ @as(*anyopaque, @ptrCast(self)), layer_index, occurrences, held_map, out_held, @as(*anyopaque, @ptrCast(&out)) });
+        return out;
+    }
+
+    pub fn materializeUnionHits(self: *EngineClient, layer_index: u16, occurrences: []const u16, held_map: []const i32, prepared: *const PreparedClient) !void {
+        return call_mod.call("es_materializeUnionHits", .{ @as(*anyopaque, @ptrCast(self)), layer_index, occurrences, held_map, @as(*const anyopaque, @ptrCast(prepared)) });
     }
 
     pub fn prepareHostStaged(self: *EngineClient, layer_index: u16, occurrences: []const u16) !PreparedClient {

@@ -806,20 +806,22 @@ pub fn stqRoutedKept(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
 /// `stqRouted` over the slots `host_slots` (flat, as `slots`), reusing the planes `kept` holds for every pick not in `bad`
 /// (flat positions): the same bytes, with only the picks that changed recomputed. Null where the chain keeps no planes.
 pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *const exl3.Ragged, x: A, slots: A, host_slots: []const u16, wts: A, sh_op: SharedOp, kept: exl3.rate_groups.Kept, bad: []const u32) !?A {
-    if (sh_op != .layer or dim(x, 0) > exl3.kernels.DECODE_ROWS_MAX) return null;
-    const sl = sh_op.layer;
+    if (dim(x, 0) > exl3.kernels.DECODE_ROWS_MAX) return null;
     const L = dim(x, 0);
     const k: c_int = @intCast(dim(slots, 1));
     const flat = try sc.reshape(try sc.astype(slots, .uint32), &.{ci(L) * k});
     const scores = try sc.reshape(try sc.astype(wts, .float32), &.{ci(L) * k});
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
-    const out_dt: mlx.mlx_dtype = if (tp.on()) sl.act else .float32;
     if (kept.pre_shared) {
-        if (tp.on()) return null;
+        if (tp.on() or sh_op.expandOf() != null) return null;
         const y = try exl3.rate_groups.moeDecodeClampedPreSharedRedo(sc.s, x, rb, flat, host_slots, scores, k, .float32, limit, kept, bad) orelse return null;
         return try sc.reshape(try sc.keep(y), &.{ ci(L), ci(dim(x, 1)) });
     }
+    if (sh_op != .layer) return null;
+    const sl = sh_op.layer;
+    if (sl.expand != null) return null;
+    const out_dt: mlx.mlx_dtype = if (tp.on()) sl.act else .float32;
     const se = w_mod.sharedBank(sl.ly) orelse return null;
     const y = try exl3.rate_groups.moeDecodeClampedSharedRedo(sc.s, x, rb, flat, host_slots, scores, k, out_dt, se, limit, kept, bad) orelse return null;
     return try sc.reshape(try sc.keep(y), &.{ ci(L), ci(dim(x, 1)) });

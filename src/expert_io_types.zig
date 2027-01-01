@@ -76,6 +76,7 @@ pub const FillSpan = struct {
     offset: u64,
     len: u64,
     dst: [*]u8,
+    mirror_dst: ?[*]u8 = null,
     tile: ?TileShape = null,
     strided: ?Strided = null,
 };
