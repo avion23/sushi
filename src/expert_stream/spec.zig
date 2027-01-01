@@ -209,7 +209,8 @@ pub fn SpecFor(comptime Engine: type) type {
                 const layer_biased = layer_delta > 0;
                 const target = groupedLayer(self, @intCast(li)) orelse routeLayer(self, @intCast(li)) orelse (if (layer_biased and !self.plan.resident) uniformLayer(self, @intCast(li)) else null) orelse continue;
                 target.spec_fixed = true;
-                const missing_idle = target.spec_slots_idle.ctx == null or target.spec_raw_idle.ctx == null;
+                const need_raw = target.grouped == null;
+                const missing_idle = target.spec_slots_idle.ctx == null or (need_raw and target.spec_raw_idle.ctx == null);
                 const missing_pen = layer_biased and (target.spec_pen.ctx == null or target.spec_pen_idle.ctx == null);
                 if (target.spec_slots.ctx != null and (missing_idle or missing_pen)) {
                     target.freeSpecMaps();

@@ -69,12 +69,14 @@ pub fn BulkFor(comptime Engine: type) type {
                 self.kept_scales_preloaded = true;
                 return;
             }
-            const Owned = struct { bytes: []u8, entry: *?[]u8 };
-            var owners: std.ArrayList(Owned) = .empty;
-            defer owners.deinit(self.allocator);
-            var reads: std.ArrayList(io_mod.BatchRead) = .empty;
-            defer reads.deinit(self.allocator);
-            errdefer for (owners.items) |owned| self.allocator.free(owned.bytes);
+            std.debug.assert(k.backing.len == 0);
+            const PlannedEntry = struct { entry: *?[]u8, old: ?[]u8, offset: usize, len: usize };
+            const ReadSpec = struct { fd: std.c.fd_t, offset: u64, dst_offset: usize, len: usize };
+            var planned: std.ArrayList(PlannedEntry) = .empty;
+            defer planned.deinit(self.allocator);
+            var specs: std.ArrayList(ReadSpec) = .empty;
+            defer specs.deinit(self.allocator);
+            var total_bytes: usize = 0;
 
             for (self.layers, 0..) |layer, li| {
                 if (!layer.active or layer.grouped == null) continue;
@@ -83,7 +85,6 @@ pub fn BulkFor(comptime Engine: type) type {
                     const expert: u16 = @intCast(e);
                     if (self.isDropped(layer_index, expert)) continue;
                     const entry = k.at(layer_index, expert);
-                    if (entry.* != null) continue;
                     var lens: [quant.component_count]usize = @splat(0);
                     var total: usize = 0;
                     var usable = true;
@@ -99,25 +100,41 @@ pub fn BulkFor(comptime Engine: type) type {
                         total += @intCast(source.len);
                     }
                     if (!usable or total == 0) continue;
-                    const bytes = try self.allocator.alloc(u8, total);
-                    owners.append(self.allocator, .{ .bytes = bytes, .entry = entry }) catch |err| {
-                        self.allocator.free(bytes);
-                        return err;
-                    };
+                    if (entry.*) |old| {
+                        if (old.len != total) continue;
+                        try planned.append(self.allocator, .{ .entry = entry, .old = old, .offset = total_bytes, .len = total });
+                        total_bytes += total;
+                        continue;
+                    }
+                    const base = total_bytes;
+                    try planned.append(self.allocator, .{ .entry = entry, .old = null, .offset = base, .len = total });
                     var at: usize = 0;
                     for (0..quant.component_count) |ci| {
                         if (ci % 3 == 0 or lens[ci] == 0) continue;
                         const source = self.store.spanAt(layer_index, expert, ci);
-                        try reads.append(self.allocator, .{
+                        try specs.append(self.allocator, .{
                             .fd = self.fds[source.file],
                             .offset = source.offset,
-                            .dst = bytes[at..][0..lens[ci]],
+                            .dst_offset = base + at,
+                            .len = lens[ci],
                         });
                         at += lens[ci];
                     }
+                    total_bytes += total;
                 }
             }
-            if (reads.items.len != 0) {
+            if (total_bytes == 0) {
+                self.kept_scales_preloaded = true;
+                return;
+            }
+            const slab = try self.allocator.alloc(u8, total_bytes);
+            errdefer self.allocator.free(slab);
+            if (specs.items.len != 0) {
+                const reads = try self.allocator.alloc(io_mod.BatchRead, specs.items.len);
+                defer self.allocator.free(reads);
+                for (specs.items, reads) |sp, *r| {
+                    r.* = .{ .fd = sp.fd, .offset = sp.offset, .dst = slab[sp.dst_offset..][0..sp.len] };
+                }
                 const batchReadLess = struct {
                     fn less(_: void, a: io_mod.BatchRead, b: io_mod.BatchRead) bool {
                         if (a.fd != b.fd) return a.fd < b.fd;
@@ -126,15 +143,23 @@ pub fn BulkFor(comptime Engine: type) type {
                         return @intFromPtr(a.dst.ptr) < @intFromPtr(b.dst.ptr);
                     }
                 }.less;
-                std.mem.sortUnstable(io_mod.BatchRead, reads.items, {}, batchReadLess);
+                std.mem.sortUnstable(io_mod.BatchRead, reads, {}, batchReadLess);
                 const workers = if (self.io_pool) |p| p.opts.workers else FILL_WORKERS;
-                try io_mod.preadBatch(self.allocator, reads.items, workers);
+                try io_mod.preadBatch(self.allocator, reads, workers);
             }
-            for (owners.items) |owned| {
-                owned.entry.* = owned.bytes;
-                k.bytes += owned.bytes.len;
-                k.read += 1;
+            for (planned.items) |p| {
+                const dst = slab[p.offset..][0..p.len];
+                if (p.old) |old| {
+                    @memcpy(dst, old);
+                    self.allocator.free(old);
+                    p.entry.* = dst;
+                } else {
+                    p.entry.* = dst;
+                    k.bytes += p.len;
+                    k.read += 1;
+                }
             }
+            k.backing = slab;
             self.kept_scales_preloaded = true;
         }
 
@@ -427,7 +452,7 @@ pub fn BulkFor(comptime Engine: type) type {
         /// Starts `bulkFillGrouped(.warm_cache)` on a background thread so SSD reads overlap with pipeline preload,
         /// model init, and vision encoder init. Joined by `warmCache()`, `awaitAsyncWarmCache()`, or `deinit()`.
         pub fn startAsyncWarmCache(self: *Engine) !void {
-            if (self.plan.resident or self.async_task != null or self.warm_done_async or (self.warmSlotsPerLayer() == 0 and !hasAnyFullLayer(self)) or !canBulkFillGrouped(self)) return;
+            if (self.plan.resident or self.async_task != null or self.warm_done_async or self.warmed or (self.warmSlotsPerLayer() == 0 and !hasAnyFullLayer(self)) or !canBulkFillGrouped(self)) return;
             const task = try self.allocator.create(AsyncTask);
             errdefer self.allocator.destroy(task);
             task.* = .{ .thread = undefined, .kind = .warm_cache };
@@ -501,6 +526,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 try err.unwrap();
                 if (handled) {
                     try finishResidentMaps(self, bytes, elapsed_ns);
+                    if (self.io_pool) |p| p.trimBounce(0);
                     return;
                 }
                 return loadResident(self);
@@ -509,18 +535,35 @@ pub fn BulkFor(comptime Engine: type) type {
             try loadResident(self);
         }
 
+        /// Frees the pack's `expert_usage.json` counts once warm-cache ranking finishes.
+        fn releaseWarmUsage(self: *Engine) void {
+            if (self.warm_usage) |*u| {
+                u.deinit();
+                self.warm_usage = null;
+            }
+        }
+
+        fn finishWarm(self: *Engine) void {
+            releaseWarmUsage(self);
+            if (self.io_pool) |p| p.trimBounce(0);
+            self.warmed = true;
+        }
+
         pub fn warmCache(self: *Engine) !void {
             try awaitAsyncWarmCacheUntimed(self);
+            if (self.warmed) return;
             if (self.warm_done_async) {
                 self.warm_done_async = false;
                 self.prefetchQuiesce();
                 try preloadKeptScales(self);
+                finishWarm(self);
                 return;
             }
             self.prefetchQuiesce();
             const warm_count = self.warmSlotsPerLayer();
             if (warm_count == 0 and !hasAnyFullLayer(self)) {
                 try preloadKeptScales(self);
+                finishWarm(self);
                 return;
             }
             self.drainPendingReaders();
@@ -528,6 +571,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 try preloadKeptScales(self);
                 try buildFullLayerResidentMaps(self);
                 reportLoadReads(self);
+                finishWarm(self);
                 return;
             }
 
@@ -561,6 +605,7 @@ pub fn BulkFor(comptime Engine: type) type {
             try preloadKeptScales(self);
             try buildFullLayerResidentMaps(self);
             reportLoadReads(self);
+            finishWarm(self);
         }
 
         fn finishResidentMaps(self: *Engine, bytes: u64, elapsed_ns: u64) !void {
@@ -582,6 +627,7 @@ pub fn BulkFor(comptime Engine: type) type {
             if (try bulkFillGrouped(self, .resident)) {
                 const elapsed_ns: u64 = @intCast(@max(@as(i96, 0), t0.untilNow(io, .awake).nanoseconds));
                 try finishResidentMaps(self, self.fill_bytes_total - before, elapsed_ns);
+                if (self.io_pool) |p| p.trimBounce(0);
                 return;
             }
             const all = try self.allocator.alloc(u16, self.geometry.kept());
@@ -601,6 +647,7 @@ pub fn BulkFor(comptime Engine: type) type {
                 try buildResidentMap(self, @intCast(li));
             }
             reportLoadReads(self);
+            if (self.io_pool) |p| p.trimBounce(0);
             const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
             log.info("[expert-stream] resident: read {d:.3} GB of routed experts in {d} ms; routes read no SSD\n", .{ @as(f64, @floatFromInt(self.fill_bytes_total - before)) / 1e9, ms });
         }
