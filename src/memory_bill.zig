@@ -1402,8 +1402,8 @@ pub fn compute(
     // Resolve MTP / drafter before probing `--lora` so `--no-mtp` skips MTP LoRA billing accurately.
     const mtp_choice = model_settings.MtpChoice.resolve(opts.mtp_flag, null, model_settings.default_mtp);
     const has_mtp_tensors = arch_memory_bill.hasMtpTensors(&config, &catalog);
-    const mtp_on = mtp_choice.on and has_mtp_tensors and !arch_config.fact(&config, "no_mtp_head");
     const streamed_mtp_supported = if (streaming_layout) |lay| arch_admission.streamedMtpHead(&config, lay) else false;
+    const mtp_on = mtp_choice.on and has_mtp_tensors and (!arch_config.fact(&config, "no_mtp_head") or streamed_mtp_supported);
     config.stream_mtp_head = mtp_on and streamed_mtp_supported;
     if (!mtp_on) {
         billing_env.mtp_flag = false;

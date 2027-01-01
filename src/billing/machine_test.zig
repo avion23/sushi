@@ -401,14 +401,26 @@ test "the settle wait is bounded on every reading shape, and a figure that was r
     try testing.expectEqual(@as(?u64, 60 * gib), dropped.avail);
     try testing.expectEqual(SettleEnd.stalled, dropped.end);
     try testing.expectEqual(@as(usize, stall_polls), drop.i);
-    // A reading that swings up and down rises at every other poll and never stalls: the total cap ends it.
+    // A reading that swings between 60 and 70 GiB sets one new peak (70 GiB) at poll 1, then stalls after `settle_stall_ms`.
     var swing_seq: [total_polls + 8]?u64 = undefined;
     for (&swing_seq, 0..) |*v, i| v.* = if (i % 2 == 0) 60 * gib else 70 * gib;
     var swing = Fake{ .seq = &swing_seq };
     const swung = settleFresh(69 * gib, 100 * gib, &swing);
-    try testing.expectEqual(SettleEnd.capped, swung.end);
-    try testing.expectEqual(settle_total_ms, swung.waited_ms);
-    try testing.expectEqual(@as(usize, total_polls), swing.i);
+    try testing.expectEqual(SettleEnd.stalled, swung.end);
+    try testing.expectEqual(settle_stall_ms, swung.flat_ms);
+    try testing.expectEqual(@as(?u64, 70 * gib), swung.avail);
+    try testing.expectEqual((stall_polls + 2) * settle_poll_ms, swung.waited_ms);
+    try testing.expectEqual(@as(usize, stall_polls + 2), swing.i);
+    // Sawtooth VM jitter below the initial peak (42 GiB / 42 GiB - 10 MiB) stalls at `settle_stall_ms`, not `settle_total_ms`.
+    var saw_seq: [total_polls + 8]?u64 = undefined;
+    for (&saw_seq, 0..) |*v, i| v.* = if (i % 2 == 0) 42 * gib - (10 << 20) else 42 * gib;
+    var saw = Fake{ .seq = &saw_seq };
+    const sawed = settleFresh(42 * gib, 51 * gib, &saw);
+    try testing.expectEqual(SettleEnd.stalled, sawed.end);
+    try testing.expectEqual(settle_stall_ms, sawed.waited_ms);
+    try testing.expectEqual(settle_stall_ms, sawed.flat_ms);
+    try testing.expectEqual(@as(?u64, 42 * gib), sawed.avail);
+    try testing.expectEqual(@as(usize, stall_polls), saw.i);
     // A short figure, then a read that fails: the preflight still refuses on the figure it read.
     var lost = Fake{ .seq = &.{ 80 * gib, null } };
     const after = settleFresh(69 * gib, 100 * gib, &lost);

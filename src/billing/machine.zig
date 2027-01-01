@@ -699,6 +699,7 @@ pub const Settled = struct {
 /// (`reader.shutdownAsked()`) ends it at the next poll: a load's wait never holds the server past its drain.
 pub fn settleAvailableBytes(first: ?u64, needed: u64, budget: *SettleBudget, reader: anytype) Settled {
     var out = Settled{ .avail = first, .end = .enough, .first = first, .needed = needed };
+    var peak: u64 = first orelse 0;
     while (out.avail) |now| {
         if (now >= needed) break;
         if (reader.shutdownAsked()) {
@@ -723,7 +724,12 @@ pub fn settleAvailableBytes(first: ?u64, needed: u64, budget: *SettleBudget, rea
             out.end = .unread;
             break;
         };
-        out.flat_ms = if (next > now) 0 else out.flat_ms + settle_poll_ms;
+        if (next > peak) {
+            peak = next;
+            out.flat_ms = 0;
+        } else {
+            out.flat_ms += settle_poll_ms;
+        }
         out.avail = next;
     }
     budget.spent_ms += out.waited_ms;

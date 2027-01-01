@@ -1951,3 +1951,91 @@ test "memory-bill: compute ignores the ambient server ssm_checkpoint_stride" {
     try testing.expectEqual(x.host_restore_points_bytes, y.host_restore_points_bytes);
     try testing.expectEqual(x.model_bill_bytes, y.model_bill_bytes);
 }
+
+test "memory-bill: deepseek_v41 bills DSpark weights under --mtp and omits them under --no-mtp" {
+    if (comptime !@hasField(arch_registry.Tag, "dsv41")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const cfg_json =
+        \\{"model_type": "deepseek_v41", "image_token_id": 129264,
+        \\ "text_config": {"vocab_size": 256, "hidden_size": 256, "moe_intermediate_size": 128, "num_hidden_layers": 8,
+        \\  "num_attention_heads": 2, "num_key_value_heads": 1, "hidden_act": "silu", "head_dim": 128, "qk_rope_head_dim": 16,
+        \\  "q_lora_rank": 128, "o_lora_rank": 128, "o_groups": 2, "swiglu_limit": 1.0, "rms_norm_eps": 1e-20,
+        \\  "max_position_embeddings": 128, "rope_theta": 10000.0,
+        \\  "rope_scaling": {"rope_type": "yarn", "factor": 4, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 64},
+        \\  "n_routed_experts": 2, "n_shared_experts": 1, "num_experts_per_tok": 2, "scoring_func": "sqrtsoftplus",
+        \\  "topk_method": "noaux_tc", "norm_topk_prob": true, "routed_scaling_factor": 1.5, "sliding_window": 8,
+        \\  "compress_ratios": [0, 0, 2, 2, 2, 1, 1, 1, 0, 0, 0], "compress_rope_theta": 40000.0, "kv_source_layer_ids": [2, 5],
+        \\  "index_source_layer_ids": [2, 5, 7], "index_n_heads": 8, "index_head_dim": 128, "index_topk": 4,
+        \\  "candidate_source_layer_id": 5, "candidate_topk_blocks": 3, "candidate_block_size": 2, "hc_mult": 4,
+        \\  "hc_sinkhorn_iters": 20, "hc_eps": 1e-06, "engram_layer_ids": [1, 2], "engram_max_ngram_size": 4,
+        \\  "engram_vocab_size": 50, "engram_n_heads": 2, "engram_head_dim": 64, "engram_pad_token_id": 2,
+        \\  "engram_compressed_vocab_size": 256, "engram_num_embeddings": [384, 552], "num_nextn_predict_layers": 3,
+        \\  "dspark_block_size": 4, "dspark_noise_token_id": 255, "dspark_target_layer_ids": [5, 6, 7], "dspark_markov_rank": 32,
+        \\  "dspark_n_routed_experts": 4, "dspark_num_experts_per_tok": 2}}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+
+    const trunk_bytes: u64 = 16 * MiB;
+    const dspark_part_bytes: u64 = 8 * MiB;
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    var idx: std.Io.Writer.Allocating = .init(a);
+    defer idx.deinit();
+    var off: u64 = 0;
+    try hdr.writer.writeAll("{");
+    try idx.writer.writeAll("{\"weight_map\":{");
+    try hdr.writer.print("\"model.embed_tokens.weight\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ trunk_bytes / 2, off, off + trunk_bytes });
+    try idx.writer.writeAll("\"model.embed_tokens.weight\":\"model-00001-of-00001.safetensors\"");
+    off += trunk_bytes;
+    for ([_][]const u8{ "mtp.0.main_proj.weight", "mtp.0.fc.weight" }) |name| {
+        try hdr.writer.print(",\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ name, dspark_part_bytes / 2, off, off + dspark_part_bytes });
+        try idx.writer.print(",\"{s}\":\"model-00001-of-00001.safetensors\"", .{name});
+        off += dspark_part_bytes;
+    }
+    for (0..8) |layer| {
+        for (0..2) |expert| {
+            const projs = [_]struct { w: u8, out_rows: u64, in_dim: u64 }{
+                .{ .w = '1', .out_rows = 128, .in_dim = 256 },
+                .{ .w = '3', .out_rows = 128, .in_dim = 256 },
+                .{ .w = '2', .out_rows = 256, .in_dim = 128 },
+            };
+            for (projs) |p| {
+                const w_cols = p.in_dim / 2;
+                const w_bytes = p.out_rows * w_cols;
+                try hdr.writer.print(",\"layers.{d}.ffn.experts.{d}.w{c}.weight\":{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, expert, p.w, p.out_rows, w_cols, off, off + w_bytes });
+                try idx.writer.print(",\"layers.{d}.ffn.experts.{d}.w{c}.weight\":\"model-00001-of-00001.safetensors\"", .{ layer, expert, p.w });
+                off += w_bytes;
+                const s_cols = p.in_dim / 32;
+                const s_bytes = p.out_rows * s_cols;
+                try hdr.writer.print(",\"layers.{d}.ffn.experts.{d}.w{c}.scale\":{{\"dtype\":\"U8\",\"shape\":[{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, expert, p.w, p.out_rows, s_cols, off, off + s_bytes });
+                try idx.writer.print(",\"layers.{d}.ffn.experts.{d}.w{c}.scale\":\"model-00001-of-00001.safetensors\"", .{ layer, expert, p.w });
+                off += s_bytes;
+            }
+        }
+    }
+    try hdr.writer.writeAll("}");
+    try idx.writer.writeAll("}}");
+    try writeSparseSafetensors(io, tmp.dir, "model-00001-of-00001.safetensors", hdr.written(), off);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx.written() });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const m_128 = MachineProfile.fromSynthetic("applegpu_g17s", 128 * GiB, 121 * GiB, 121 * GiB);
+
+    var r_on = try compute(a, io, dir_path, .{ .pack = dir_path, .mtp_flag = true, .vision_flag = false }, m_128);
+    defer r_on.deinit(a);
+    try testing.expect(r_on.fits);
+    try testing.expect(r_on.mtp_on);
+    try testing.expectEqual(2 * dspark_part_bytes, r_on.weights_mtp_bytes);
+
+    var r_off = try compute(a, io, dir_path, .{ .pack = dir_path, .mtp_flag = false, .vision_flag = false }, m_128);
+    defer r_off.deinit(a);
+    try testing.expect(r_off.fits);
+    try testing.expect(!r_off.mtp_on);
+    try testing.expectEqual(@as(u64, 0), r_off.weights_mtp_bytes);
+    try testing.expect(r_on.weights_resident_total_bytes > r_off.weights_resident_total_bytes);
+}
