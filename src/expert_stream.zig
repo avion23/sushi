@@ -342,6 +342,12 @@ pub const Engine = struct {
     prefill_task: ?*PrefillTask = null,
     prefill_prep: ?Prepared = null,
     prefill_spans: ?[]io_mod.FillSpan = null,
+    min_bounce: usize = 0,
+    prev_forward_wide: bool = false,
+    narrow_streak: u32 = 0,
+    warmed: bool = false,
+
+    const wide_to_decode_trim_streak: u32 = 8;
 
     pub const remapped_inline_cap: usize = 32;
     pub const remapped_pool_slots: usize = 32;
@@ -515,6 +521,7 @@ pub const Engine = struct {
         engine.fds = fds;
         const max_span_padded = try std.math.add(u64, engine.store.maxSpanBytes(), @as(u64, @intCast(io_mod.pageSize())));
         const min_bounce: usize = std.math.cast(usize, try io_mod.checkedPageRoundUp(max_span_padded)) orelse return error.Overflow;
+        engine.min_bounce = min_bounce;
         const bounce_cap = @max(opts.bounce_size, min_bounce);
         const coalesce_max = @max(COALESCE_MAX, @as(u64, bounce_cap));
         engine.io_pool = try io_mod.FillPool.create(allocator, .{
@@ -961,6 +968,18 @@ pub const Engine = struct {
 
     pub fn finishForward(self: *Engine, rows: usize) void {
         self.forward_count += 1;
+        const is_wide = rows > expert_bias_ctrl.decode_max_rows;
+        if (is_wide) {
+            self.prev_forward_wide = true;
+            self.narrow_streak = 0;
+        } else if (self.prev_forward_wide and !self.warm_cache_only) {
+            self.narrow_streak += 1;
+            if (self.narrow_streak >= wide_to_decode_trim_streak) {
+                self.prev_forward_wide = false;
+                self.narrow_streak = 0;
+                if (self.io_pool) |p| p.trimBounce(@max(2 * 1024 * 1024, self.min_bounce));
+            }
+        }
         const wall_ns = self.forward_clock.lap() -| self.hosted_overshoot_ns_forward;
         // Drop encode holds and drain Phase-2 unadmitted waste before harvesting so both land in this
         // forward's signals before the next beginForward clears the traces.

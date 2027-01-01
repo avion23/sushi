@@ -410,6 +410,32 @@ pub const FillPool = struct {
         allocator.destroy(self);
     }
 
+    pub fn trimBounce(self: *FillPool, retain_bytes: usize) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.plan != null) return;
+        for (self.workers) |*w| {
+            if (w.bounce.len > retain_bytes) {
+                self.allocator.free(w.bounce);
+                w.bounce = &.{};
+            }
+            if (retain_bytes == 0 and w.scratch.len != 0) {
+                self.allocator.free(w.scratch);
+                w.scratch = &.{};
+            }
+        }
+    }
+
+    pub fn bounceBytesHeld(self: *FillPool) usize {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        var total: usize = 0;
+        for (self.workers) |w| total += w.bounce.len;
+        return total;
+    }
+
     pub fn resetStats(self: *FillPool) void {
         const io = std.Io.Threaded.global_single_threaded.io();
         self.mu.lockUncancelable(io);
@@ -1782,6 +1808,96 @@ test "expert io fill keeps a worker fed while it is reading" {
     try pool.run(&.{fd}, &plan);
     try t.expectEqualSlices(u8, file.bytes, dst[0 .. chunk * 2]);
     try t.expectEqual(@as(usize, 2), pool.maxQueueDepth());
+}
+
+test "expert io FillPool trimBounce frees idle buffers, retains within cap, reallocates lazily, and no-ops in flight" {
+    const t = std.testing;
+    const State = struct {
+        var entered: std.atomic.Value(bool) = .init(false);
+        var done: std.atomic.Value(bool) = .init(false);
+        fn hold(_: *FillPool, index: usize) void {
+            if (index != 0) return;
+            entered.store(true, .release);
+            for (0..1000) |_| {
+                if (done.load(.acquire)) return;
+                std.Io.sleep(std.testing.io, .fromMilliseconds(1), .real) catch {};
+            }
+        }
+    };
+    const page = pageSize();
+    const job_len = page * 4;
+    var file = try TestFile.make(t.allocator, "trim.bin", job_len + 64, 0x7a1);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+
+    // Unaligned offset (17) forces the bounce path.
+    const dst = try t.allocator.alloc(u8, job_len);
+    defer t.allocator.free(dst);
+    const spans = [_]FillSpan{
+        .{ .file = 0, .offset = 17, .len = job_len, .dst = dst.ptr },
+    };
+    var plan = try FillPlan.init(t.allocator, &spans, job_len, 1, false);
+    defer plan.deinit();
+    const pool = try FillPool.create(t.allocator, .{ .workers = 1, .bounce_cap = page * 8 });
+    defer pool.destroy();
+
+    try t.expectEqual(@as(usize, 0), pool.bounceBytesHeld());
+    try pool.run(&.{fd}, &plan);
+    try t.expectEqualSlices(u8, file.bytes[17..][0..job_len], dst);
+    const held = pool.bounceBytesHeld();
+    try t.expect(held >= job_len);
+
+    // Allocate worker scratch so trimBounce(0) proves scratch is freed too, while non-zero retain keeps it.
+    try t.expect(pool.scratchFor(0) != null);
+
+    // retain >= held keeps both bounce and scratch.
+    pool.trimBounce(held);
+    try t.expectEqual(held, pool.bounceBytesHeld());
+    try t.expect(pool.workers[0].scratch.len != 0);
+
+    // retain < held (non-zero) frees bounce but keeps scratch.
+    pool.trimBounce(held - 1);
+    try t.expectEqual(@as(usize, 0), pool.bounceBytesHeld());
+    try t.expect(pool.workers[0].scratch.len != 0);
+
+    // Lazy reallocation works cleanly on the next bounced read.
+    @memset(dst, 0);
+    try pool.run(&.{fd}, &plan);
+    try t.expectEqualSlices(u8, file.bytes[17..][0..job_len], dst);
+    try t.expectEqual(held, pool.bounceBytesHeld());
+
+    // In-flight trimBounce is a safe no-op while a plan is active.
+    const fds = [_]std.c.fd_t{fd};
+    State.entered.store(false, .release);
+    State.done.store(false, .release);
+    pool.job_hook = State.hold;
+    var submitted = false;
+    defer {
+        State.done.store(true, .release);
+        if (submitted) pool.join() catch {};
+        pool.job_hook = null;
+    }
+    @memset(dst, 0);
+    try pool.submit(&fds, &plan);
+    submitted = true;
+    var wait_entered: @import("test_wait.zig").Bounded = .{ .what = "FillPool worker 0 entering job_hook" };
+    while (!State.entered.load(.acquire)) try wait_entered.tick();
+    const inflight_held = pool.bounceBytesHeld();
+    pool.trimBounce(0);
+    try t.expectEqual(inflight_held, pool.bounceBytesHeld());
+    try t.expect(pool.workers[0].scratch.len != 0);
+    State.done.store(true, .release);
+    try pool.join();
+    submitted = false;
+    pool.job_hook = null;
+    try t.expectEqualSlices(u8, file.bytes[17..][0..job_len], dst);
+    try t.expect(pool.bounceBytesHeld() >= job_len);
+
+    // Idle trimBounce(0) frees both bounce and scratch.
+    pool.trimBounce(0);
+    try t.expectEqual(@as(usize, 0), pool.bounceBytesHeld());
+    try t.expectEqual(@as(usize, 0), pool.workers[0].scratch.len);
 }
 
 pub const Dtype = enum { bf16, f16, u8, u16, u32, f32, f8e4m3, other };

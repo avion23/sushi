@@ -551,6 +551,7 @@ pub const KeptScales = struct {
     bytes: u64 = 0,
     read: u64 = 0,
     served: u64 = 0,
+    backing: []u8 = &.{},
 };
 
 pub const FillScratch = struct {
@@ -1005,6 +1006,10 @@ pub const EngineClient = struct {
     prefill_task: ?*anyopaque = null,
     prefill_prep: ?PreparedClient = null,
     prefill_spans: ?[]io_types.FillSpan = null,
+    min_bounce: usize = 0,
+    prev_forward_wide: bool = false,
+    narrow_streak: u32 = 0,
+    warmed: bool = false,
 
     pub fn logPrefetchOn(tag: []const u8, pct: u8, auto: bool, probe: ProbeReadingClient, lead_rows: ?u8) void {
         call_mod.call("es_logPrefetchOn", .{ tag, pct, auto, @as(*const anyopaque, @ptrCast(&probe)), lead_rows });

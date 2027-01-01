@@ -250,13 +250,26 @@ pub const KeptScales = struct {
     read: u64 = 0,
     /// Misses filled from here.
     served: u64 = 0,
+    /// Contiguous backing slab holding all entries populated by `preloadKeptScales`.
+    backing: []u8 = &.{},
 
     pub fn at(self: *KeptScales, layer: u16, expert: usize) *?[]u8 {
         return &self.entries[@as(usize, layer) * self.experts + expert];
     }
 
     pub fn deinit(self: *KeptScales, allocator: std.mem.Allocator) void {
-        for (self.entries) |entry| if (entry) |bytes| allocator.free(bytes);
+        if (self.backing.len != 0) {
+            const b_start = @intFromPtr(self.backing.ptr);
+            const b_end = b_start + self.backing.len;
+            for (self.entries) |entry| if (entry) |bytes| {
+                const addr = @intFromPtr(bytes.ptr);
+                if (addr >= b_start and addr < b_end) continue;
+                allocator.free(bytes);
+            };
+            allocator.free(self.backing);
+        } else {
+            for (self.entries) |entry| if (entry) |bytes| allocator.free(bytes);
+        }
         allocator.free(self.entries);
     }
 };
@@ -595,8 +608,9 @@ pub const LayerState = struct {
             const slots_target = if (swap_slots) self.spec_slots_idle else self.spec_slots;
             const slots_dst = std.mem.bytesAsSlice(i32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(slots_target))));
             for (slots_dst, self.spec_host) |*dst, host| dst.* = @max(host, 0);
-            const swap_raw = self.spec_raw.ctx != null and self.spec_raw_idle.ctx != null;
-            if (self.spec_raw.ctx != null) {
+            const need_raw = self.grouped == null;
+            const swap_raw = need_raw and self.spec_raw.ctx != null and self.spec_raw_idle.ctx != null;
+            if (need_raw and self.spec_raw.ctx != null) {
                 const raw_target = if (swap_raw) self.spec_raw_idle else self.spec_raw;
                 const raw_dst = std.mem.bytesAsSlice(i32, @as([]align(4) u8, @alignCast(try mlx.engine.hostWritable(raw_target))));
                 @memcpy(raw_dst, self.spec_host);
@@ -648,13 +662,18 @@ pub const LayerState = struct {
                 pen_idle = try mlx.newData(host_pen.ptr, &[_]c_int{@intCast(experts)}, .float32);
             }
         }
-        const raw = try makeSpecMap(allocator, self.spec_host, false);
-        if (raw.ctx == null) return error.ExpertSpecMapAlloc;
-        errdefer _ = mlx.mlx_array_free(raw);
-        const raw_idle: mlx.mlx_array = if (self.spec_fixed) try makeSpecMap(allocator, self.spec_host, false) else .{ .ctx = null };
-        errdefer if (raw_idle.ctx != null) {
-            _ = mlx.mlx_array_free(raw_idle);
-        };
+        const need_raw = self.grouped == null;
+        var raw: mlx.mlx_array = .{ .ctx = null };
+        var raw_idle: mlx.mlx_array = .{ .ctx = null };
+        errdefer {
+            if (raw.ctx != null) _ = mlx.mlx_array_free(raw);
+            if (raw_idle.ctx != null) _ = mlx.mlx_array_free(raw_idle);
+        }
+        if (need_raw) {
+            raw = try makeSpecMap(allocator, self.spec_host, false);
+            if (raw.ctx == null) return error.ExpertSpecMapAlloc;
+            if (self.spec_fixed) raw_idle = try makeSpecMap(allocator, self.spec_host, false);
+        }
         self.freeSpecMaps();
         self.spec_slots = fresh;
         self.spec_slots_idle = fresh_idle;
@@ -1272,5 +1291,62 @@ test "GroupedLayer preserves eviction policy across deinitCaches and initCaches 
     for (slru_layer.caches[0..slru_layer.caches_made]) |c| {
         try t.expectEqual(cache_mod.EvictionPolicy.slru, c.policy);
         try t.expect(c.protected_cap > 0);
+    }
+}
+
+test "expert stream: grouped fixed spec map skips spec_raw and refreshes under a closed Cooler pool" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.isEnabled();
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+    const s = mlx.engine.stream();
+
+    var groups: quant.LayerGroups = .{ .count = 2 };
+    groups.experts[0..2].* = .{ 3, 5 };
+    groups.base[1] = 3;
+    var gl: GroupedLayer = .{ .groups = groups, .hidden = 0, .inter = 0 };
+    gl.slots[0..2].* = .{ 2, 3 };
+    gl.slot_base[1] = 2;
+    gl.caches[0] = try GroupCache.init(t.allocator, 2, 3);
+    gl.caches[1] = try GroupCache.init(t.allocator, 3, 5);
+    gl.caches_made = 2;
+    defer gl.deinitCaches();
+
+    var layer = LayerState{ .cache = try GroupCache.init(t.allocator, 1, 1), .grouped = &gl, .spec_fixed = true };
+    defer {
+        layer.freeSpecMaps();
+        t.allocator.free(layer.spec_host);
+        layer.cache.deinit();
+    }
+
+    var first0 = try gl.caches[0].resolve(t.allocator, &.{1});
+    defer first0.deinit(t.allocator);
+    var first1 = try gl.caches[1].resolve(t.allocator, &.{ 0, 3 });
+    defer first1.deinit(t.allocator);
+    markResolvedReady(&gl.caches[0], &first0);
+    markResolvedReady(&gl.caches[1], &first1);
+
+    try layer.refreshSpec(t.allocator, s, 0.25);
+    const live_slots = layer.spec_slots;
+    const idle_slots = layer.spec_slots_idle;
+    try t.expect(live_slots.ctx != null and idle_slots.ctx != null and live_slots.ctx != idle_slots.ctx);
+    try t.expect(layer.spec_raw.ctx == null);
+    try t.expect(layer.spec_raw_idle.ctx == null);
+    try t.expect(layer.spec_pen.ctx != null and layer.spec_pen_idle.ctx != null);
+
+    mlx.engine.gatePool(.refuse);
+    defer mlx.engine.gatePool(.open);
+
+    var next0 = try gl.caches[0].resolve(t.allocator, &.{2});
+    defer next0.deinit(t.allocator);
+    markResolvedReady(&gl.caches[0], &next0);
+    try layer.refreshSpec(t.allocator, s, 0.25);
+    try t.expectEqual(idle_slots.ctx, layer.spec_slots.ctx);
+    try t.expectEqual(live_slots.ctx, layer.spec_slots_idle.ctx);
+    try t.expect(layer.spec_raw.ctx == null);
+    try t.expect(layer.spec_raw_idle.ctx == null);
+    for (layer.spec_host, 0..) |host, e| {
+        try t.expectEqual(@max(host, 0), mlx.mlx_array_data_int32(layer.spec_slots).?[e]);
     }
 }

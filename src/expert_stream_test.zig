@@ -1218,6 +1218,391 @@ test "expert stream: a streamed warm preloads every routed expert's kept scales,
     try t.expect(k > 0);
 }
 
+const GroupedTestFixture = struct {
+    tmp: std.testing.TmpDir,
+    path_buf: [std.fs.max_path_bytes]u8 = undefined,
+    path_len: usize = 0,
+    s: mlx.mlx_stream = undefined,
+    geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 },
+    streamed_budget: u64 = 0,
+
+    fn open(self: *GroupedTestFixture, usage_json: ?[]const u8) !void {
+        const t = std.testing;
+        self.* = .{
+            .tmp = t.tmpDir(.{}),
+            .geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .trellis_n = 48 },
+        };
+        errdefer self.tmp.cleanup();
+        try writeGroupedTrellisFixture(self.tmp.dir);
+        if (usage_json) |json| {
+            try self.tmp.dir.writeFile(t.io, .{ .sub_path = "expert_usage.json", .data = json });
+        }
+        self.path_len = try self.tmp.dir.realPath(t.io, &self.path_buf);
+        self.s = mlx.engine.stream();
+        errdefer _ = mlx.mlx_stream_free(self.s);
+        var full = try Engine.initWithOptions(t.allocator, self.path(), self.geometry, 64 << 20, self.s, .{ .layout = .trellis_k4, .defer_resident_load = true, .io_workers = 1 });
+        self.streamed_budget = full.plan.cache_bytes / 2;
+        full.deinit();
+    }
+
+    fn path(self: *const GroupedTestFixture) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+
+    fn openStreamed(self: *const GroupedTestFixture, allocator: std.mem.Allocator) !Engine {
+        return self.openStreamedWith(allocator, .{});
+    }
+
+    fn openStreamedWith(self: *const GroupedTestFixture, allocator: std.mem.Allocator, opts: Options) !Engine {
+        var o = opts;
+        o.layout = .trellis_k4;
+        o.io_workers = 1;
+        return Engine.initWithOptions(allocator, self.path(), self.geometry, self.streamed_budget, self.s, o);
+    }
+
+    fn close(self: *GroupedTestFixture) void {
+        _ = mlx.mlx_stream_free(self.s);
+        self.tmp.cleanup();
+    }
+};
+
+fn runBouncedRead(allocator: std.mem.Allocator, pool: *io_mod.FillPool, fd: std.c.fd_t, dst: []u8, len: usize) !usize {
+    const spans = [_]io_mod.FillSpan{.{ .file = 0, .offset = 17, .len = len, .dst = dst.ptr }};
+    var plan = try io_mod.FillPlan.init(allocator, &spans, len, pool.opts.workers, false);
+    defer plan.deinit();
+    try pool.run(&.{fd}, &plan);
+    return pool.bounceBytesHeld();
+}
+
+test "KeptScales packs preloadKeptScales into one contiguous backing slab and frees dynamic keepRead entries separately" {
+    const t = std.testing;
+    var fx: GroupedTestFixture = undefined;
+    try fx.open(null);
+    defer fx.close();
+
+    var eng = try fx.openStreamed(t.allocator);
+    defer eng.deinit();
+    try eng.keepScales();
+    try eng.preloadKeptScales();
+
+    const k = &eng.kept.?;
+    try t.expect(k.backing.len > 0);
+    try t.expectEqual(@as(u64, k.backing.len), k.bytes);
+    const b_start = @intFromPtr(k.backing.ptr);
+    const b_end = b_start + k.backing.len;
+    for ([_]u16{ 1, 2 }) |li| {
+        for (0..4) |e| {
+            const entry = k.at(li, e).* orelse return error.TestUnexpectedResult;
+            const addr = @intFromPtr(entry.ptr);
+            try t.expect(addr >= b_start and addr + entry.len <= b_end);
+        }
+    }
+
+    // Subsequent keepRead for an unkept slot allocates outside `backing` and deinit frees both cleanly.
+    var dyn_src = [_]u8{ 1, 2, 3, 4 };
+    var sr: slabs_mod.ScaleRead = .{ .expert = 0 };
+    sr.dst[1] = &dyn_src;
+    try @import("expert_stream/bulk.zig").BulkFor(Engine).keepRead(&eng, 0, &.{sr});
+    const dyn_entry = k.at(0, 0).* orelse return error.TestUnexpectedResult;
+    const dyn_addr = @intFromPtr(dyn_entry.ptr);
+    try t.expect(dyn_addr < b_start or dyn_addr >= b_end);
+    try t.expectEqualSlices(u8, &dyn_src, dyn_entry);
+    try t.expectEqual(@as(u64, k.backing.len + dyn_src.len), k.bytes);
+}
+
+test "warmCache frees warm_usage immediately and repeat call is idempotent on ranked packs" {
+    const t = std.testing;
+    var fx: GroupedTestFixture = undefined;
+    // Usage favors experts 1 (group 0) and 3 (group 1), unlike unranked lowest-ID pick 0.
+    try fx.open("{\"version\":1,\"source\":\"test\",\"layers\":[[1,9,2,8],[1,9,2,8]]}");
+    defer fx.close();
+
+    // Sync warmCache path + repeat idempotency.
+    {
+        var eng = try fx.openStreamed(t.allocator);
+        defer eng.deinit();
+        try t.expect(eng.warm_usage != null);
+        try eng.warmCache();
+        try t.expect(eng.warmed);
+        try t.expect(eng.warm_usage == null);
+
+        const fills_before = eng.fill_experts_total;
+        const bytes_before = eng.fill_bytes_total;
+        const bulk_before = eng.bulk_bytes_read;
+        const ssd_before = eng.fillStats().bytes_read;
+        for ([_]u16{ 1, 2 }) |li| {
+            const gl = eng.layers[li].grouped.?;
+            try t.expectEqual(@as(i32, 0), gl.caches[0].expert_to_slot[1]);
+            try t.expect(gl.caches[0].ready[0]);
+            try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[0]);
+        }
+
+        try eng.warmCache();
+        try t.expectEqual(fills_before, eng.fill_experts_total);
+        try t.expectEqual(bytes_before, eng.fill_bytes_total);
+        try t.expectEqual(bulk_before, eng.bulk_bytes_read);
+        try t.expectEqual(ssd_before, eng.fillStats().bytes_read);
+        for ([_]u16{ 1, 2 }) |li| {
+            const gl = eng.layers[li].grouped.?;
+            try t.expectEqual(@as(i32, 0), gl.caches[0].expert_to_slot[1]);
+            try t.expect(gl.caches[0].ready[0]);
+            try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[0]);
+        }
+    }
+
+    // Async warmCache path + repeat startAsyncWarmCache/warmCache idempotency.
+    {
+        var eng = try fx.openStreamed(t.allocator);
+        defer eng.deinit();
+        try t.expect(eng.warm_usage != null);
+        try eng.startAsyncWarmCache();
+        try eng.warmCache();
+        try t.expect(eng.warmed);
+        try t.expect(eng.warm_usage == null);
+
+        const fills_before = eng.fill_experts_total;
+        const bytes_before = eng.fill_bytes_total;
+        const bulk_before = eng.bulk_bytes_read;
+        try eng.startAsyncWarmCache();
+        try t.expect(eng.async_task == null);
+        try t.expect(!eng.warm_done_async);
+        try eng.warmCache();
+        try t.expect(eng.async_task == null);
+        try t.expect(!eng.warm_done_async);
+        try t.expectEqual(fills_before, eng.fill_experts_total);
+        try t.expectEqual(bytes_before, eng.fill_bytes_total);
+        try t.expectEqual(bulk_before, eng.bulk_bytes_read);
+        for ([_]u16{ 1, 2 }) |li| {
+            const gl = eng.layers[li].grouped.?;
+            try t.expectEqual(@as(i32, 0), gl.caches[0].expert_to_slot[1]);
+            try t.expect(gl.caches[0].ready[0]);
+            try t.expectEqual(@as(i32, -1), gl.caches[0].expert_to_slot[0]);
+        }
+    }
+}
+
+test "KeptScales repacks keepRead entries written by warmCache into backing slab without double counting" {
+    const t = std.testing;
+    var fx: GroupedTestFixture = undefined;
+    try fx.open(null);
+    defer fx.close();
+    const source_file = try fx.tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(1 << 20));
+    defer t.allocator.free(source_file);
+
+    // Sync and async warmCache populate warmed experts via keepRead before preloadKeptScales runs.
+    for ([_]bool{ false, true }) |use_async| {
+        var eng = try fx.openStreamed(t.allocator);
+        defer eng.deinit();
+        try eng.keepScales();
+        if (use_async) {
+            try eng.startAsyncWarmCache();
+            try eng.warmCache();
+        } else {
+            try eng.warmCache();
+        }
+        try t.expect(eng.kept_scales_preloaded);
+        const k = &eng.kept.?;
+        try t.expect(k.backing.len > 0);
+        try t.expectEqual(@as(u64, k.backing.len), k.bytes);
+        try t.expectEqual(@as(u64, 8), k.read);
+        const b_start = @intFromPtr(k.backing.ptr);
+        const b_end = b_start + k.backing.len;
+        for ([_]u16{ 1, 2 }) |li| {
+            for (0..4) |e| {
+                const entry = k.at(li, e).* orelse return error.TestUnexpectedResult;
+                const addr = @intFromPtr(entry.ptr);
+                try t.expect(addr >= b_start and addr + entry.len <= b_end);
+                var expected: usize = 0;
+                for (0..quant.component_count) |ci| {
+                    if (ci % 3 == 0) continue;
+                    const span = eng.store.spanAt(li, @intCast(e), ci);
+                    const want_bytes = source_file[@intCast(span.offset)..][0..@intCast(span.len)];
+                    try t.expectEqualSlices(u8, want_bytes, entry[expected..][0..@intCast(span.len)]);
+                    expected += @intCast(span.len);
+                }
+                try t.expectEqual(expected, entry.len);
+            }
+        }
+    }
+
+    // Repack-only case (specs.items.len == 0) + OOM rollback sweep when p.old != null.
+    {
+        var failing = std.testing.FailingAllocator.init(t.allocator, .{});
+        var eng = try fx.openStreamed(failing.allocator());
+        defer eng.deinit();
+        try eng.keepScales();
+        const bulk = @import("expert_stream/bulk.zig").BulkFor(Engine);
+        var expected_bytes: u64 = 0;
+        var orig_ptrs: [2][4]usize = undefined;
+        for ([_]u16{ 1, 2 }, 0..) |li, idx| {
+            for (0..4) |e| {
+                var sr: slabs_mod.ScaleRead = .{ .expert = @intCast(e) };
+                for (0..quant.component_count) |ci| {
+                    if (ci % 3 == 0) continue;
+                    const span = eng.store.spanAt(li, @intCast(e), ci);
+                    sr.dst[ci] = @constCast(source_file[@intCast(span.offset)..][0..@intCast(span.len)]);
+                    expected_bytes += span.len;
+                }
+                try bulk.keepRead(&eng, li, &.{sr});
+                orig_ptrs[idx][e] = @intFromPtr(eng.kept.?.at(li, e).*.?.ptr);
+            }
+        }
+        try t.expectEqual(@as(usize, 0), eng.kept.?.backing.len);
+        try t.expectEqual(expected_bytes, eng.kept.?.bytes);
+        try t.expectEqual(@as(u64, 8), eng.kept.?.read);
+
+        var fail_step: usize = 0;
+        while (true) : (fail_step += 1) {
+            failing.has_induced_failure = false;
+            failing.resize_fail_index = failing.resize_index;
+            failing.fail_index = failing.alloc_index + fail_step;
+            const res = eng.preloadKeptScales();
+            failing.fail_index = std.math.maxInt(usize);
+            failing.resize_fail_index = std.math.maxInt(usize);
+            if (res) |_| {
+                break;
+            } else |err| {
+                try t.expectEqual(error.OutOfMemory, err);
+                try t.expect(!eng.kept_scales_preloaded);
+                try t.expectEqual(@as(usize, 0), eng.kept.?.backing.len);
+                try t.expectEqual(expected_bytes, eng.kept.?.bytes);
+                try t.expectEqual(@as(u64, 8), eng.kept.?.read);
+                for ([_]u16{ 1, 2 }, 0..) |li, idx| {
+                    for (0..4) |e| {
+                        const entry = eng.kept.?.at(li, e).* orelse return error.TestUnexpectedResult;
+                        try t.expectEqual(orig_ptrs[idx][e], @intFromPtr(entry.ptr));
+                    }
+                }
+            }
+            if (!failing.has_induced_failure) break;
+        }
+        try t.expect(fail_step > 0);
+        try t.expect(eng.kept_scales_preloaded);
+
+        const k = &eng.kept.?;
+        try t.expectEqual(expected_bytes, @as(u64, k.backing.len));
+        try t.expectEqual(expected_bytes, k.bytes);
+        try t.expectEqual(@as(u64, 8), k.read);
+        const b_start = @intFromPtr(k.backing.ptr);
+        const b_end = b_start + k.backing.len;
+        for ([_]u16{ 1, 2 }) |li| {
+            for (0..4) |e| {
+                const entry = k.at(li, e).* orelse return error.TestUnexpectedResult;
+                const addr = @intFromPtr(entry.ptr);
+                try t.expect(addr >= b_start and addr + entry.len <= b_end);
+                var expected: usize = 0;
+                for (0..quant.component_count) |ci| {
+                    if (ci % 3 == 0) continue;
+                    const span = eng.store.spanAt(li, @intCast(e), ci);
+                    const want_bytes = source_file[@intCast(span.offset)..][0..@intCast(span.len)];
+                    try t.expectEqualSlices(u8, want_bytes, entry[expected..][0..@intCast(span.len)]);
+                    expected += @intCast(span.len);
+                }
+            }
+        }
+    }
+}
+
+test "Engine.finishForward trims bounce after wide-to-decode hysteresis without thrashing interleaved prefill" {
+    const t = std.testing;
+    var fx: GroupedTestFixture = undefined;
+    try fx.open(null);
+    defer fx.close();
+
+    var eng = try fx.openStreamed(t.allocator);
+    defer eng.deinit();
+    const pool = eng.io_pool.?;
+    const retain = @max(@as(usize, 2 * 1024 * 1024), eng.min_bounce);
+    const big_len = retain + io_mod.pageSize();
+    try t.expect(pool.opts.bounce_cap >= big_len);
+
+    // Create a scratch file and run a bounced read > retain so bounce grows past the threshold.
+    const big_data = try t.allocator.alloc(u8, big_len + 64);
+    defer t.allocator.free(big_data);
+    @memset(big_data, 0x5a);
+    try fx.tmp.dir.writeFile(t.io, .{ .sub_path = "bounce.bin", .data = big_data });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const file_path = try std.fmt.bufPrint(&path_buf, "{s}/bounce.bin\x00", .{fx.path()});
+    const fd = std.c.open(@ptrCast(file_path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    const dst = try t.allocator.alloc(u8, big_len);
+    defer t.allocator.free(dst);
+    const big_held = try runBouncedRead(t.allocator, pool, fd, dst, big_len);
+    try t.expect(big_held > retain);
+
+    // Interleaved chunked prefill + decode must NOT trim and resets the narrow streak on each wide forward.
+    for (0..4) |_| {
+        eng.beginForward();
+        eng.finishForward(64);
+        try t.expect(eng.prev_forward_wide);
+        try t.expectEqual(@as(u32, 0), eng.narrow_streak);
+        try t.expectEqual(big_held, pool.bounceBytesHeld());
+        for (0..7) |_| {
+            eng.beginForward();
+            eng.finishForward(1);
+            try t.expect(eng.prev_forward_wide);
+            try t.expectEqual(big_held, pool.bounceBytesHeld());
+        }
+    }
+
+    // 8th consecutive narrow forward transitions to decode and trims once.
+    eng.beginForward();
+    eng.finishForward(1);
+    try t.expect(!eng.prev_forward_wide);
+    try t.expectEqual(@as(u32, 0), eng.narrow_streak);
+    try t.expectEqual(@as(usize, 0), pool.bounceBytesHeld());
+
+    // Bounce <= retain is kept across wide -> 8x narrow transition.
+    const small_held = try runBouncedRead(t.allocator, pool, fd, dst, io_mod.pageSize());
+    try t.expect(small_held > 0 and small_held <= retain);
+    eng.beginForward();
+    eng.finishForward(64);
+    for (0..8) |_| {
+        eng.beginForward();
+        eng.finishForward(1);
+    }
+    try t.expect(!eng.prev_forward_wide);
+    try t.expectEqual(small_held, pool.bounceBytesHeld());
+}
+
+test "Engine.fixSpecMaps on rate-grouped layers skips unused spec_raw and spec_raw_idle" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.setEnabled(true);
+    defer _ = mlx.engine.setEnabled(was);
+    const saved_tol = plan_mod.shared().pick_tolerance;
+    defer plan_mod.shared().pick_tolerance = saved_tol;
+    plan_mod.shared().pick_tolerance = 0;
+
+    var fx: GroupedTestFixture = undefined;
+    try fx.open(null);
+    defer fx.close();
+
+    var eng = try fx.openStreamedWith(t.allocator, .{ .cache_bias = 0.25 });
+    defer eng.deinit();
+    try eng.warmCache();
+    try eng.fixSpecMaps();
+    for ([_]u16{ 1, 2 }) |li| {
+        const layer = &eng.layers[li];
+        try t.expect(layer.spec_fixed);
+        try t.expect(layer.spec_slots.ctx != null);
+        try t.expect(layer.spec_slots_idle.ctx != null);
+        try t.expect(layer.spec_pen.ctx != null);
+        try t.expect(layer.spec_pen_idle.ctx != null);
+        try t.expect(layer.spec_raw.ctx == null);
+        try t.expect(layer.spec_raw_idle.ctx == null);
+    }
+    const saved_slots = eng.layers[1].spec_slots.ctx;
+    const saved_slots_idle = eng.layers[1].spec_slots_idle.ctx;
+    // A second fixSpecMaps() marks spec_dirty and ping-pong swaps the existing buffers (no free/realloc).
+    try eng.fixSpecMaps();
+    try t.expectEqual(saved_slots_idle, eng.layers[1].spec_slots.ctx);
+    try t.expectEqual(saved_slots, eng.layers[1].spec_slots_idle.ctx);
+    try t.expect(eng.layers[1].spec_raw.ctx == null);
+    try t.expect(eng.layers[1].spec_raw_idle.ctx == null);
+}
+
 test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting warmCache" {
     const t = std.testing;
     const load_clock = @import("load_clock.zig");
