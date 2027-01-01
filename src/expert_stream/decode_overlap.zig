@@ -57,6 +57,9 @@ pub const DecodeOverlap = struct {
     total_evictions: u64 = 0,
     total_union_members: u64 = 0,
     fill_bytes: u64 = 0,
+    overflowed: bool = false,
+    hit_entries: [max_picks]AdmittedMiss = undefined,
+    n_hit_entries: usize = 0,
 
     pub fn cacheBank(self: *const DecodeOverlap) *const Ragged {
         return &self.gl.cache_ragged;
@@ -72,6 +75,24 @@ pub const DecodeOverlap = struct {
 
     pub fn missPositions(self: *const DecodeOverlap) []const u32 {
         return self.miss_positions[0..self.n_miss_positions];
+    }
+
+    /// Copies the remaining 8 components (all except `down_svh`) of overflowed HITs
+    /// from `layer.slabs` into `engine.grouped_union` when `stqRoutedRedo` declines.
+    /// Both slab sets must remain `.leased` across this CPU write before the fallback GPU encode.
+    pub fn materializeUnionHits(self: *const DecodeOverlap, engine: anytype) void {
+        if (!self.overflowed) return;
+        const layer = &engine.layers[self.layer_index];
+        const gl = self.gl;
+        for (engine.grouped_union) |op| std.debug.assert(op.slab.?.stateOf() == .leased);
+        for (layer.slabs) |op| std.debug.assert(op.slab.?.stateOf() == .leased);
+        var copy_clock = Clock.init();
+        for (self.hit_entries[0..self.n_hit_entries]) |entry| {
+            engine.copy_bytes_total += slabs_mod.copyUnionHitExceptDownSvh(gl, engine.grouped_union, layer.slabs, entry.g, entry.cache_slot, entry.union_pos);
+        }
+        const copied = copy_clock.lap();
+        layer.stats.copy_ns += copied;
+        engine.copy_ns_total += copied;
     }
 
     pub fn deinit(self: *DecodeOverlap) void {
@@ -101,15 +122,17 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
         }
 
         /// Starts an asynchronous `FillPool` read of ONLY the missed experts in `occurrences` into `self.grouped_union`
-        /// when `0 < misses < occurrences.len` and no rate group overflows its pool. `layer.slabs` is neither locked
-        /// nor marked in `fill_marks`, so the caller can immediately dispatch HITs on `ov.cacheBank()` (`cache_ragged`)
-        /// without triggering `error.ReadsFillingSlab`. Returns `null` (leaving caches untouched) when all picks hit,
-        /// all picks miss, any group overflows, `grouped_union` is absent, or the async coordinator is busy.
-        pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16) !?DecodeOverlap {
+        /// when `0 < misses < occurrences.len` (including overflowing rate groups, where HITs keep `cache_ragged` and
+        /// `stqRoutedRedo` runs on `union_ragged`). `layer.slabs` is neither locked nor marked in `fill_marks`, so the
+        /// caller can immediately dispatch HITs on `ov.cacheBank()` (`cache_ragged`) without triggering
+        /// `error.ReadsFillingSlab`. Returns `null` (leaving caches untouched) when all picks hit, all picks miss,
+        /// `grouped_union` is absent, `rows > 1` without an unused ready slot for miss positions, or the async
+        /// coordinator is busy.
+        pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16, rows: usize) !?DecodeOverlap {
             const tl_on = timeline.enabled();
             const tl_t0 = if (tl_on) timeline.nowNs() else 0;
             if (!canDecodeOverlap(self, layer_index)) return null;
-            if (occurrences.len < 2 or occurrences.len > DecodeOverlap.max_picks) return null;
+            if (rows == 0 or occurrences.len < 2 or occurrences.len > DecodeOverlap.max_picks) return null;
             if (self.io_pool == null or self.prefill_prep != null) return null;
             self.drainPendingReaders();
             self.prefetchClaimRoute(layer_index, occurrences);
@@ -132,12 +155,11 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             }
 
             // Read-only pre-partition: bail out cleanly before mutating any cache when 0 misses, 0 hits,
-            // dropped/out-of-range picks, or any rate group would overflow into `use_union`.
+            // or dropped/out-of-range picks occur. Overflowing groups run via `stqRoutedRedo` on `union_ragged`.
             var first_hit_slot: ?u16 = null;
             var n_hit_picks: usize = 0;
             var n_miss_picks: usize = 0;
-            var distinct_per_group: [quant.rate_group_limit]usize = @splat(0);
-            for (occurrences, 0..) |expert, i| {
+            for (occurrences) |expert| {
                 if (expert >= self.geometry.experts or self.isDropped(layer_index, expert)) return null;
                 const g = gl.groups.groupOf(expert);
                 const local = expert - gl.groups.base[g];
@@ -151,14 +173,24 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
                 } else {
                     n_miss_picks += 1;
                 }
-                if (std.mem.indexOfScalar(u16, occurrences[0..i], expert) == null) {
-                    distinct_per_group[g] += 1;
-                }
             }
             if (n_hit_picks == 0 or n_miss_picks == 0) return null;
-            for (0..count) |g| {
-                if (distinct_per_group[g] > gl.caches[g].slot_to_expert.len) return null;
+
+            // Prefer an unused ready cached slot for miss positions so multi-row grouped kernels never see
+            // an inflated multiplicity on a real hit slot; reusing `first_hit_slot` is safe only when
+            // `rows == 1` (where `policy.raggedGroup` and `wide_snax` always keep `dp.group == 0`).
+            var unused_ready_slot: ?u16 = null;
+            find_unused: for (0..count) |g| {
+                const cache = &gl.caches[g];
+                for (cache.slot_to_expert, cache.ready, 0..) |local_e, ready, slot| {
+                    if (!ready or local_e == std.math.maxInt(u16)) continue;
+                    const global_e: u16 = @intCast(gl.groups.base[g] + @as(u32, local_e));
+                    if (std.mem.indexOfScalar(u16, occurrences, global_e) != null) continue;
+                    unused_ready_slot = @intCast(gl.slot_base[g] + @as(u32, @intCast(slot)));
+                    break :find_unused;
+                }
             }
+            const fallback_hit: u16 = unused_ready_slot orelse if (rows == 1) first_hit_slot.? else return null;
 
             const task = Deps.ensurePrefillTask(self) catch return null;
             var ov: DecodeOverlap = .{
@@ -173,7 +205,6 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
 
             // Record `hit_slots` (using `fallback_hit` for miss positions so GPU HIT dispatch NEVER reads an evicted
             // victim slot!) and `miss_positions` before `resolveInto` assigns victim slots.
-            const fallback_hit = first_hit_slot.?;
             for (occurrences, 0..) |expert, i| {
                 const g = gl.groups.groupOf(expert);
                 const local = expert - gl.groups.base[g];
@@ -208,13 +239,12 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
                 use_union = use_union or resolutions[resolved].workspace;
                 resolved += 1;
             }
-            std.debug.assert(!use_union);
+            ov.overflowed = use_union;
 
             // Mark ONLY `grouped_union` as filling — `layer.slabs` stays unmarked and readable by GPU HIT kernels!
             ov.union_set_idx = try ov.txn.beginSlabs(self.grouped_union, .all);
 
-            // Component index of `down.svh` (`slabs_mod.slabTriple(..., 2)[2]`, part 2 = svh, projection 2 = down).
-            const down_svh_ci: usize = 6 + 2;
+            const down_svh_ci = slabs_mod.down_svh_ci;
             const position = self.route_scratch.position[0..self.geometry.experts];
             var copy_clock = Clock.init();
             for (resolutions[0..count], 0..) |resolution, g| {
@@ -225,17 +255,23 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
                 for (resolution.bindings, 0..) |binding, pos| {
                     const global = gl.groups.base[g] + binding.expert;
                     position[global] = @intCast(gl.union_base[g] + pos);
-                    const cache_slot = binding.slot orelse return error.ExpertBindingMissing;
                     if (binding.hit) {
+                        const cache_slot = binding.slot orelse return error.ExpertBindingMissing;
                         // `stqRoutedRedo` (`reduceFused`) reads `union_ragged.svh[2]` for every pick (including HITs
                         // whose down-inner plane comes from `kept.down`); copy only that small scale vector.
                         const dst = gl.unionRegion(&self.grouped_union[down_svh_ci], g, down_svh_ci, pos);
                         @memcpy(dst, gl.cacheRegion(&layer.slabs[down_svh_ci], g, down_svh_ci, cache_slot));
                         self.copy_bytes_total += dst.len;
+                        if (use_union) {
+                            ov.hit_entries[ov.n_hit_entries] = .{ .g = @intCast(g), .cache_slot = cache_slot, .union_pos = @intCast(pos) };
+                            ov.n_hit_entries += 1;
+                        }
                         continue;
                     }
-                    ov.admitted[ov.n_admitted] = .{ .g = @intCast(g), .cache_slot = cache_slot, .union_pos = @intCast(pos) };
-                    ov.n_admitted += 1;
+                    if (binding.slot) |cache_slot| {
+                        ov.admitted[ov.n_admitted] = .{ .g = @intCast(g), .cache_slot = cache_slot, .union_pos = @intCast(pos) };
+                        ov.n_admitted += 1;
+                    }
                     var read: ScaleRead = .{ .expert = global };
                     for (0..n) |ci| {
                         const source = self.store.spanAt(layer_index, global, ci);
@@ -258,11 +294,13 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
 
             for (occurrences, 0..) |expert, i| {
                 ov.union_slots[i] = @intCast(position[expert]);
-                const g = gl.groups.groupOf(expert);
-                const local = expert - gl.groups.base[g];
-                const raw = gl.caches[g].expert_to_slot[local];
-                if (raw < 0) return error.ExpertBindingMissing;
-                ov.cache_slots[i] = @intCast(gl.slot_base[g] + @as(u32, @intCast(raw)));
+                if (!ov.overflowed) {
+                    const g = gl.groups.groupOf(expert);
+                    const local = expert - gl.groups.base[g];
+                    const raw = gl.caches[g].expert_to_slot[local];
+                    if (raw < 0) return error.ExpertBindingMissing;
+                    ov.cache_slots[i] = @intCast(gl.slot_base[g] + @as(u32, @intCast(raw)));
+                }
             }
             for (self.fill_scratch.spans.items) |span_value| ov.fill_bytes += span_value.len;
             std.debug.assert(self.fill_scratch.spans.items.len > 0);
@@ -312,27 +350,34 @@ pub fn DecodeOverlapFor(comptime Deps: type) type {
             try Deps.keepRead(self, ov.layer_index, ov.scale_reads[0..ov.n_scale_reads]);
             try ov.txn.publishAndLease(ov.union_set_idx);
 
+            // Always lease `layer.slabs` across `finishDecodeOverlap` (H2-1 invariant) so fallback reads and
+            // `materializeUnionHits` stay reader-leased against concurrent `Prefetcher` fills.
             var copy_clock = Clock.init();
             const cache_set_idx = try ov.txn.beginSlabs(layer.slabs, .all);
-            ov.txn.markIoStarted();
-            for (ov.admitted[0..ov.n_admitted]) |entry| {
-                for (0..n) |ci| {
-                    const dst = gl.cacheRegion(&layer.slabs[ci], entry.g, ci, entry.cache_slot);
-                    @memcpy(dst, gl.unionRegion(&self.grouped_union[ci], entry.g, ci, entry.union_pos));
-                    self.copy_bytes_total += dst.len;
+            if (ov.n_admitted > 0) {
+                ov.txn.markIoStarted();
+                for (ov.admitted[0..ov.n_admitted]) |entry| {
+                    for (0..n) |ci| {
+                        const dst = gl.cacheRegion(&layer.slabs[ci], entry.g, ci, entry.cache_slot);
+                        @memcpy(dst, gl.unionRegion(&self.grouped_union[ci], entry.g, ci, entry.union_pos));
+                        self.copy_bytes_total += dst.len;
+                    }
+                    gl.caches[entry.g].markReady(entry.cache_slot);
                 }
-                gl.caches[entry.g].markReady(entry.cache_slot);
             }
             try ov.txn.publishAndLease(cache_set_idx);
-            const back = copy_clock.lap();
-            layer.stats.copy_ns += back;
-            self.copy_ns_total += back;
+            if (ov.n_admitted > 0) {
+                const back = copy_clock.lap();
+                layer.stats.copy_ns += back;
+                self.copy_ns_total += back;
+            }
 
             const remapped = try self.allocator.alloc(u16, ov.n_picks);
             @memcpy(remapped, ov.union_slots[0..ov.n_picks]);
 
             self.fill_experts_total += ov.total_misses;
             self.fill_bytes_total += ov.fill_bytes;
+            if (ov.overflowed) layer.stats.unions += 1;
             layer.stats.union_members += ov.total_union_members;
             layer.stats.hits += ov.total_hits;
             layer.stats.misses += ov.total_misses;

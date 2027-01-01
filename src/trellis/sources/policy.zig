@@ -189,9 +189,15 @@ pub const Geometry = struct {
     hidden: c_int,
     inter: c_int,
     experts: c_int = 0,
+    /// Model-level expert count for sparse-pool policy thresholds (0 falls back to `experts`).
+    model_experts: c_int = 0,
     topk: c_int = 0,
     tile_major: bool = false,
     prefill_only: bool = false,
+
+    pub fn policyExperts(self: Geometry) c_int {
+        return if (self.model_experts != 0) self.model_experts else self.experts;
+    }
 };
 
 /// Preparation schedule selected for a `.gated_rider` ragged decode chain.
@@ -744,7 +750,7 @@ pub fn groupedMinRows(geo: Geometry) c_int {
 pub fn preparedGroupedWindowOn(geo: Geometry, rows: c_int) bool {
     if (isNarrow2048Geometry(geo.hidden, geo.inter)) return rows >= 2 and rows <= PREPARED_GROUPED_ROWS_MAX;
     if (isNarrowGatedGeometry(geo.hidden, geo.inter)) return rows >= ROUTED_NAX_MIN_ROWS and rows <= PREPARED_GROUPED_ROWS_MAX;
-    if (isSquare1536Geometry(geo) and geo.experts >= 512) return rows >= 2 and rows <= PREPARED_GROUPED_ROWS_MAX;
+    if (isSquare1536Geometry(geo) and geo.policyExperts() >= 512) return rows >= 2 and rows <= PREPARED_GROUPED_ROWS_MAX;
     return false;
 }
 
@@ -981,7 +987,7 @@ pub fn routedNaxPrefillOn(
     // Empirical M5 Ultra (Class.d) crossover: on large sparse expert pools (E >= 384, e.g. DS4.1 top_k=6),
     // decode-width `rows <= 16` with `nslots < 128` has low per-expert reuse (`mean_mult <= 1.8`) so
     // single-dispatch `group = 2` SIMD decode beats multi-group sorted BF16 NAX by 1.21x-1.60x.
-    if (profile.class == .d and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX)) and geo.experts >= 384 and nslots < 128) return false;
+    if (profile.class == .d and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX)) and geo.policyExperts() >= 384 and nslots < 128) return false;
     if (geo.hidden <= 0 or geo.inter <= 0 or @rem(geo.hidden, 128) != 0 or @rem(geo.inter, 128) != 0) return false;
     if (geo.experts <= 0 or geo.experts > GPU_WINDOW_MAX_EXPERTS) return false;
     if (geo.topk < 1 or geo.topk > maxTopkFor(mode)) return false;
@@ -1011,7 +1017,7 @@ pub fn routedNaxI8PrefillOn(
     };
     if (rows < ROUTED_NAX_I8_MIN_ROWS or rows > max_rows) return false;
     // Preserve Class.d (M5 Ultra) sparse-pool guard (`E >= 384`, `rows <= 16`, `nslots < 128`).
-    if (profile.class == .d and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX)) and geo.experts >= 384 and nslots < 128) return false;
+    if (profile.class == .d and rows <= @as(c_int, @intCast(DECODE_ROWS_MAX)) and geo.policyExperts() >= 384 and nslots < 128) return false;
     if (geo.hidden <= 0 or geo.inter <= 0 or @rem(geo.hidden, 128) != 0 or @rem(geo.inter, 128) != 0) return false;
     if (geo.experts <= 0 or geo.experts > GPU_WINDOW_MAX_EXPERTS) return false;
     if (geo.topk < 1 or geo.topk > maxTopkFor(mode)) return false;
@@ -1020,7 +1026,7 @@ pub fn routedNaxI8PrefillOn(
     // Sparse `E=256..384` at `rows=5..8` stays on FP GEMV, and sparse `rows=9..16` (`M_expert < 5`,
     // memory-bandwidth bound) stays on `routedNaxPrefillOn` FP16 NAX with zero extra quantize overhead.
     if (rows <= @as(c_int, @intCast(DECODE_ROWS_MAX))) {
-        return @as(i64, nslots) >= 5 * @as(i64, geo.experts);
+        return @as(i64, nslots) >= 5 * @as(i64, geo.policyExperts());
     }
     return nslots >= ROUTED_NAX_MIN_SLOTS;
 }
@@ -1165,7 +1171,7 @@ pub fn decodePolicy(
     }
 
     // The wide SNAX ladder keeps both output tiles even for a lone leader.
-    const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.experts >= 384 and
+    const wide_snax = shared_nax and profile.class == .d and geo.tile_major and geo.policyExperts() >= 384 and
         geo.topk == 6 and rows >= ROUTED_NAX_MIN_ROWS and nslots < 128 and group == 2 and overrides.group == null;
     const final_group: c_int = if (wide_snax) 4 else group;
     const shared_linear = shared_nax or shared_smat;
@@ -3225,4 +3231,31 @@ test "exl3 policy: default-ON M5 Ultra K6 5120-hidden TP2 trunk and lm_head over
     _ = env.setenv(k6_env, "0", 1);
     try t.expect(!m5uK6TrunkOn());
     try t.expectEqual(@as(c_int, 10), rowsGeometry(5120, 64640, 5, 1, 96, mode, prof_m5_ultra, null, null, .{}).nsplit);
+}
+
+test "policy: model_experts aligns cache_ragged and union_ragged reduction params on Class.d rows 9..16" {
+    const t = std.testing;
+    const cache_geo: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 75, .model_experts = 384, .topk = 6, .tile_major = true };
+    const union_geo: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 384, .model_experts = 384, .topk = 6, .tile_major = true };
+    const unaligned_cache_geo: Geometry = .{ .hidden = 5120, .inter = 2304, .experts = 75, .topk = 6, .tile_major = true };
+
+    var rows: c_int = 9;
+    while (rows <= 16) : (rows += 1) {
+        const nslots = rows * 6;
+        const dp_cache = decodePolicy(.ungated_fused, cache_geo, rows, nslots, prof_m5_ultra, true, .{});
+        const dp_union = decodePolicy(.ungated_fused, union_geo, rows, nslots, prof_m5_ultra, true, .{});
+        try t.expectEqual(dp_cache.group, dp_union.group);
+        try t.expectEqual(dp_cache.pair_nsplit, dp_union.pair_nsplit);
+        try t.expectEqual(dp_cache.pair_sgs, dp_union.pair_sgs);
+        try t.expectEqual(dp_cache.down_sgs, dp_union.down_sgs);
+        try t.expectEqual(dp_cache.routed_nax_prefill, dp_union.routed_nax_prefill);
+        try t.expect(!dp_cache.routed_nax_prefill);
+        try t.expectEqual(
+            routedNaxI8PrefillOn(.ungated_fused, cache_geo, rows, nslots, prof_m5_ultra, .{}),
+            routedNaxI8PrefillOn(.ungated_fused, union_geo, rows, nslots, prof_m5_ultra, .{}),
+        );
+        // Without `model_experts`, `experts=75` diverges from `experts=384` on `wide_snax` / `routed_nax_prefill`.
+        const dp_unaligned = decodePolicy(.ungated_fused, unaligned_cache_geo, rows, nslots, prof_m5_ultra, true, .{});
+        try t.expect(dp_unaligned.pair_nsplit != dp_union.pair_nsplit or dp_unaligned.pair_sgs != dp_union.pair_sgs or dp_unaligned.group != dp_union.group or dp_unaligned.routed_nax_prefill != dp_union.routed_nax_prefill);
+    }
 }

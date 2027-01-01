@@ -1155,12 +1155,20 @@ pub const Engine = struct {
         return prepare_ops.prepareHost(self, layer_index, occurrences);
     }
 
+    pub fn prepareHostForRedo(self: *Engine, layer_index: u16, occurrences: []const u16, held_map: []const i32, out_held: []bool) !Prepared {
+        return prepare_ops.prepareHostForRedo(self, layer_index, occurrences, held_map, out_held);
+    }
+
+    pub fn materializeUnionHits(self: *Engine, layer_index: u16, occurrences: []const u16, held_map: []const i32, prepared: *const Prepared) !void {
+        return prepare_ops.materializeUnionHits(self, layer_index, occurrences, held_map, prepared);
+    }
+
     pub fn canDecodeOverlap(self: *const Engine, layer_index: u16) bool {
         return decode_overlap_ops.canDecodeOverlap(self, layer_index);
     }
 
-    pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16) !?DecodeOverlap {
-        return decode_overlap_ops.beginDecodeOverlap(self, layer_index, occurrences);
+    pub fn beginDecodeOverlap(self: *Engine, layer_index: u16, occurrences: []const u16, rows: usize) !?DecodeOverlap {
+        return decode_overlap_ops.beginDecodeOverlap(self, layer_index, occurrences, rows);
     }
 
     pub fn finishDecodeOverlap(self: *Engine, ov: *DecodeOverlap) !Prepared {

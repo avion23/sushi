@@ -743,6 +743,11 @@ pub const Impl = struct {
         ov.deinit();
     }
 
+    pub fn es_decodeOverlapMaterializeUnionHits(ov_ptr: *const anyopaque, eng: *anyopaque) void {
+        const ov: *const es_decode_overlap.DecodeOverlap = @ptrCast(@alignCast(ov_ptr));
+        ov.materializeUnionHits(asEng(eng));
+    }
+
     // ── Expert Stream Engine ───────────────────────────────────────────────
     pub fn es_initWithOptions(allocator: std.mem.Allocator, model_dir: []const u8, geometry: expert_geometry.Geometry, requested_bytes: u64, s: Stream, opts_ptr: *const anyopaque, out_eng: *anyopaque) anyerror!void {
         const opts: *const expert_stream.Options = @ptrCast(@alignCast(opts_ptr));
@@ -778,9 +783,9 @@ pub const Impl = struct {
         return asEng(eng).awaitAsyncWarmCache();
     }
 
-    pub fn es_beginDecodeOverlap(eng: *anyopaque, layer_index: u16, occurrences: []const u16, out: *anyopaque) anyerror!bool {
+    pub fn es_beginDecodeOverlap(eng: *anyopaque, layer_index: u16, occurrences: []const u16, rows: usize, out: *anyopaque) anyerror!bool {
         const dst: *es_decode_overlap.DecodeOverlap = @ptrCast(@alignCast(out));
-        dst.* = (try asEng(eng).beginDecodeOverlap(layer_index, occurrences)) orelse return false;
+        dst.* = (try asEng(eng).beginDecodeOverlap(layer_index, occurrences, rows)) orelse return false;
         return true;
     }
 
@@ -1005,6 +1010,14 @@ pub const Impl = struct {
 
     pub fn es_prepareHost(eng: *anyopaque, layer_index: u16, occurrences: []const u16, out_p: *anyopaque) anyerror!void {
         asPrep(out_p).* = try asEng(eng).prepareHost(layer_index, occurrences);
+    }
+
+    pub fn es_prepareHostForRedo(eng: *anyopaque, layer_index: u16, occurrences: []const u16, held_map: []const i32, out_held: []bool, out_p: *anyopaque) anyerror!void {
+        asPrep(out_p).* = try asEng(eng).prepareHostForRedo(layer_index, occurrences, held_map, out_held);
+    }
+
+    pub fn es_materializeUnionHits(eng: *anyopaque, layer_index: u16, occurrences: []const u16, held_map: []const i32, p: *const anyopaque) anyerror!void {
+        return asEng(eng).materializeUnionHits(layer_index, occurrences, held_map, @ptrCast(@alignCast(p)));
     }
 
     pub fn es_prepareHostStaged(eng: *anyopaque, layer_index: u16, occurrences: []const u16, out_p: *anyopaque) anyerror!void {

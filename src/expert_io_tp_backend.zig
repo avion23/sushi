@@ -149,6 +149,7 @@ pub const es_preparedDeinit = Impl.es_preparedDeinit;
 pub const es_preparedDeinitImmediate = Impl.es_preparedDeinitImmediate;
 pub const es_preparedFreeRemapped = Impl.es_preparedFreeRemapped;
 pub const es_decodeOverlapDeinit = Impl.es_decodeOverlapDeinit;
+pub const es_decodeOverlapMaterializeUnionHits = Impl.es_decodeOverlapMaterializeUnionHits;
 
 pub const es_initWithOptions = Impl.es_initWithOptions;
 pub const es_deinit = Impl.es_deinit;
@@ -210,6 +211,8 @@ pub const es_prefetchVisit = Impl.es_prefetchVisit;
 pub const es_prepareDry = Impl.es_prepareDry;
 pub const es_prepareDrySplit = Impl.es_prepareDrySplit;
 pub const es_prepareHost = Impl.es_prepareHost;
+pub const es_prepareHostForRedo = Impl.es_prepareHostForRedo;
+pub const es_materializeUnionHits = Impl.es_materializeUnionHits;
 pub const es_prepareHostStaged = Impl.es_prepareHostStaged;
 pub const es_prepareHostStagedRanged = Impl.es_prepareHostStagedRanged;
 pub const es_prepareHostWide = Impl.es_prepareHostWide;

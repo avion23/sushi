@@ -27,6 +27,32 @@ const Ragged = sushi_trellis.Ragged;
 pub const HELD_MAX: usize = 2 * quant.component_count;
 pub const PENDING_READERS_MAX: usize = 2 * HELD_MAX;
 
+/// Component index of `down.svh` (stored in the `down_b` slot for trellis packs).
+pub const down_svh_ci: usize = @intFromEnum(quant.Component.down_b);
+comptime {
+    std.debug.assert(down_svh_ci == 6 + 2);
+}
+
+/// Copies every component except `down_svh_ci` from `src_slabs` (at `cache_slot`) into
+/// `dst_slabs` (at `union_pos`), returning total bytes copied. Callers must hold `.leased` on both sets.
+pub fn copyUnionHitExceptDownSvh(
+    gl: *const GroupedLayer,
+    dst_slabs: []const SlabOperand,
+    src_slabs: []const SlabOperand,
+    g: usize,
+    cache_slot: u64,
+    union_pos: u64,
+) u64 {
+    var bytes: u64 = 0;
+    for (0..quant.component_count) |ci| {
+        if (ci == down_svh_ci) continue;
+        const dst = gl.unionRegion(&dst_slabs[ci], g, ci, union_pos);
+        @memcpy(dst, gl.cacheRegion(&src_slabs[ci], g, ci, cache_slot));
+        bytes += dst.len;
+    }
+    return bytes;
+}
+
 pub const SharedState = cells.ExpertStreamSlabsSharedState;
 pub const state_cell = cells.expert_stream_slabs_state_cell;
 pub inline fn shared() *SharedState {

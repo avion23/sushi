@@ -4,7 +4,6 @@ const std = @import("std");
 const mlx = @import("../tensor.zig");
 const expert_plan = @import("../expert_plan_types.zig");
 const stream = @import("../expert_stream_types.zig");
-const expert_cache = @import("../expert_stream_types.zig");
 const expert_metrics = @import("../expert_stream_types.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const model = @import("dsv41_model.zig");
@@ -18,6 +17,7 @@ const Scope = sc_mod.Scope;
 const Config = cfg_mod.Config;
 const exl3 = @import("sushi_trellis");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const tp = @import("../tp_types.zig");
 
 pub fn geometry(cfg: *const Config) expert_plan.Geometry {
     return .{
@@ -807,6 +807,11 @@ pub const StqStream = struct {
         const ids = try sc_mod.hostResultI32Async(idx, @intCast(self.cfg.experts));
         const host = try self.fillPicks(gpa, ids);
         const dry = plan_api.current().mode == .dry;
+        var held_stack: [256]bool = undefined;
+        var held_heap: ?[]bool = null;
+        defer if (held_heap) |h| gpa.free(h);
+        var held_flags: []bool = &.{};
+        var used_redo_prep = false;
         var prepared = if (dry) blk: {
             const missed = plan_api.choose(@src(), bool, false);
             if (!missed) return null;
@@ -827,12 +832,16 @@ pub const StqStream = struct {
                     if (self.engine.tryConfirmSpecHit(@intCast(layer), host[0 .. self.verify_exact_rows * k_top], map)) return null;
                 }
             }
-            const p = try self.engine.prepareHost(@intCast(layer), host);
-            if (expert_cache.specMatches(map, host, p.remapped, p.workspace)) {
-                var pd = p;
-                pd.deinit();
-                return null;
-            }
+            const use_redo_prep = !self.engine.warm_cache_only and kept.down.ctx != null and host.len > 1;
+            const p = if (use_redo_prep) pblk: {
+                held_flags = if (host.len <= held_stack.len) held_stack[0..host.len] else hblk: {
+                    const h = try gpa.alloc(bool, host.len);
+                    held_heap = h;
+                    break :hblk h;
+                };
+                used_redo_prep = true;
+                break :pblk try self.engine.prepareHostForRedo(@intCast(layer), host, map, held_flags);
+            } else try self.engine.prepareHost(@intCast(layer), host);
             break :blk p;
         };
         defer prepared.deinit();
@@ -846,23 +855,28 @@ pub const StqStream = struct {
         var n_bad: usize = 0;
         var bounded: usize = 0;
         if (dry) {
-            const want_redo = !prepared.workspace and kept.down.ctx != null and host.len > 1 and plan_api.choose(@src(), bool, true);
+            const want_redo = kept.down.ctx != null and host.len > 1 and plan_api.choose(@src(), bool, true);
             n_bad = if (want_redo) host.len - 1 else host.len;
             for (bad[0..n_bad], 0..) |*b, bi| b.* = @intCast(bi);
-            if (!prepared.workspace and n_bad < host.len and kept.down.ctx != null) {
+            if (n_bad < host.len and kept.down.ctx != null) {
                 bounded = plan_api.bound(n_bad, host.len - 1);
             }
-        } else {
-            for (host, prepared.remapped, 0..) |expert, slot, i| {
-                if (expert_cache.specPickHeld(map, expert, slot)) continue;
+        } else if (used_redo_prep) {
+            for (held_flags, 0..) |is_held, i| {
+                if (is_held) continue;
                 bad[n_bad] = @intCast(i);
                 n_bad += 1;
             }
-            if (!prepared.workspace and n_bad < host.len and kept.down.ctx != null) {
+            if (n_bad == 0) return null;
+            if (n_bad < host.len and kept.down.ctx != null) {
                 bounded = plan_api.bound(n_bad, host.len - 1);
             }
+        } else {
+            // Without pre-resolution `held_flags` (`kept.down.ctx == null`, `host.len <= 1`, or `warm_cache_only`),
+            // `tryConfirmSpecHit` already handled all-hit routes; never infer hit status from post-prepare `remapped`.
+            n_bad = host.len;
         }
-        const can_redo = !prepared.workspace and n_bad < host.len and kept.down.ctx != null;
+        const can_redo = n_bad < host.len and kept.down.ctx != null;
         const local = try sc.ints(slots, mlx.getShape(idx));
         if (can_redo) {
             if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, prepared.remapped, wts, shared, kept, bad[0..bounded])) |out| {
@@ -873,6 +887,9 @@ pub const StqStream = struct {
                 }
                 return out;
             }
+        }
+        if (!dry and used_redo_prep and prepared.workspace) {
+            try self.engine.materializeUnionHits(@intCast(layer), host, map, &prepared);
         }
         if (!dry) moe_mod.shared().spec_redo_picks += host.len;
         const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, local, wts, shared);
@@ -941,7 +958,8 @@ pub const StqStream = struct {
         if (self.mode_banks != null) return error.Dsv41AdaptiveRequiresResidentStq;
         const gpa = self.engine.allocator;
         var clock = expert_metrics.Clock.init();
-        const wide = @as(usize, @intCast(mlx.getShape(x)[0])) > exl3.kernels.DECODE_ROWS_MAX;
+        const rows: usize = @intCast(mlx.getShape(x)[0]);
+        const wide = rows > exl3.kernels.DECODE_ROWS_MAX;
         const tolerance = expert_plan.shared().pick_tolerance;
         // The pick compares sqrt-softplus scores, the weights' own scale: log of the score is half log softplus.
         const scores: ?A = if (tolerance > 0 and !wide and logits.ctx != null)
@@ -974,7 +992,8 @@ pub const StqStream = struct {
             const k_top: usize = @intCast(mlx.getShape(idx)[1]);
             self.clampVerifyTailForLayer(layer, host, k_top);
         }
-        const can_overlap = !wide and self.overlap and shared == .layer and shared.layer.expand == null and !w_mod.sharedLora(shared.layer.ly) and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer));
+        const can_overlap = !wide and self.overlap and host.len > 1 and self.engine.canDecodeOverlap(@intCast(layer)) and
+            ((shared == .layer and shared.layer.expand == null and !w_mod.sharedLora(shared.layer.ly)) or (shared == .array and !tp.on()));
         if (dry and can_overlap and plan_api.choose(@src(), bool, false)) {
             var hit_prep = try self.engine.prepareDry(@intCast(layer), host, false);
             defer hit_prep.deinit();
@@ -991,15 +1010,17 @@ pub const StqStream = struct {
             const n_bad = host.len - 1;
             for (bad[0..n_bad], 0..) |*b, bi| b.* = @intCast(bi);
             const bounded = plan_api.bound(n_bad, host.len - 1);
-            if (kept.down.ctx != null) {
+            if (kept.down.ctx != null and plan_api.choose(@src(), bool, true)) {
                 if (try moe_mod.stqRoutedRedo(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), miss_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, miss_local, miss_prep.remapped, wts, shared, kept, bad[0..bounded])) |out| {
                     return out;
                 }
             }
-            return try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), hit_prep.ragged orelse return error.Dsv41StqLayerNotGrouped, x, hit_local, wts, shared);
+            const fb_ws = self.engine.routeMayOverflow(@intCast(layer), host.len) and plan_api.choose(@src(), bool, false);
+            const fb_rb = (if (fb_ws) miss_prep.ragged else hit_prep.ragged) orelse return error.Dsv41StqLayerNotGrouped;
+            return try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), fb_rb, x, if (fb_ws) miss_local else hit_local, wts, shared);
         }
         if (!dry and can_overlap) {
-            if (try self.engine.beginDecodeOverlap(@intCast(layer), host)) |ov_val| {
+            if (try self.engine.beginDecodeOverlap(@intCast(layer), host, rows)) |ov_val| {
                 var ov = ov_val;
                 defer ov.deinit();
                 errdefer _ = mlx.mlx_synchronize(sc.s);
@@ -1027,7 +1048,17 @@ pub const StqStream = struct {
                         return out;
                     }
                 }
-                // Fallback if `stqRoutedRedo` declined: all hits and newly admitted misses are ready in `cache_ragged`.
+                // Fallback if `stqRoutedRedo` declined: on overflow, copy the remaining hit components into
+                // `union_ragged`; otherwise all hits and newly admitted misses are ready in `cache_ragged`.
+                if (ov.overflowed) {
+                    ov.materializeUnionHits(self.engine);
+                    const union_slots = try self.fillSlots(gpa, prepared.remapped);
+                    const union_local = try sc.ints(union_slots, mlx.getShape(idx));
+                    const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), rb, x, union_local, wts, shared);
+                    const st_now = self.engine.layers[@intCast(layer)].stats;
+                    self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
+                    return out;
+                }
                 const cache_slots = try self.fillSlots(gpa, ov.cacheSlots());
                 const cache_local = try sc.ints(cache_slots, mlx.getShape(idx));
                 const out = try moe_mod.stqRoutedNoLora(sc, self.cfg.expert_dec.?, @intFromFloat(self.cfg.swiglu_limit), ov.cacheBank(), x, cache_local, wts, shared);

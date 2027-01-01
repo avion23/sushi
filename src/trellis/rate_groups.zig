@@ -1156,7 +1156,15 @@ fn sharedHasScales(se: SharedExpert) bool {
 }
 
 fn raggedGeometry(rb: *const Ragged, topk: c_int) policy.Geometry {
-    return .{ .hidden = rb.hidden, .inter = rb.inter, .experts = @intCast(rb.experts), .topk = topk, .tile_major = rb.tile_major, .prefill_only = rb.prefill_only };
+    return .{
+        .hidden = rb.hidden,
+        .inter = rb.inter,
+        .experts = @intCast(rb.experts),
+        .model_experts = @intCast(rb.policyExperts()),
+        .topk = topk,
+        .tile_major = rb.tile_major,
+        .prefill_only = rb.prefill_only,
+    };
 }
 
 fn raggedOverrides() policy.Overrides {
@@ -2014,11 +2022,14 @@ pub fn moeDecodeClampedSharedFusedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: 
     defer _ = mlx.mlx_array_free(down);
     const sdown = try getOut(down_ov, 1);
     defer _ = mlx.mlx_array_free(sdown);
-    if (opts.keep) |k| {
+    if (opts.keep) |k| if (!(dp.group > 2 and (dp.pair_sgs > 4 or dp.down_sgs > 4))) {
         k.hold(down, sdown, shared_down_nsplit);
+        k.pair_nsplit = @intCast(dp.pair_nsplit);
+        k.pair_sgs = @intCast(dp.pair_sgs);
+        k.down_sgs = @intCast(dp.down_sgs);
         k.shared_nax_off = opts.shared_nax_off;
         k.routed_nax_off = opts.routed_nax_off;
-    }
+    };
     if (valid_lora) |vl| if (vl.has_d) {
         const sl = opts.shared_lora.?;
         return try reduceFusedLora(s, down, rb, slots, scores, sdown, se, rows, topk, out_dtype, opts.expand, shared_down_nsplit, mid_d, sl.b_down.?, sl.scale_down, sl.sushi_down, vl.rd);
@@ -2041,7 +2052,9 @@ pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
     const max_slots = kernels.DECODE_ROWS_MAX * @as(usize, @intCast(kernels.REDUCE_MAX_TOPK));
     if (n != @as(usize, @intCast(rows * topk)) or n > max_slots or bad.len > n or mlx.mlx_array_size(kept.down) != n * @as(usize, @intCast(rb.hidden))) return null;
     const dp = policy.decodePolicy(.ungated_fused, geo, rows, @intCast(n), device.current(), sharedHasScales(se), ov);
-    if (!dp.eligible) return null;
+    // Decline where `group > 2` with `pair_sgs > 4` or `down_sgs > 4` (e.g. Class.d wide-SGS): `p1PreparedArm` multi-row vs single-row K-reduction strides diverge.
+    if (!dp.eligible or (dp.group > 2 and (dp.pair_sgs > 4 or dp.down_sgs > 4))) return null;
+    if (kept.pair_nsplit != 0 and (dp.pair_nsplit != kept.pair_nsplit or dp.pair_sgs != kept.pair_sgs or dp.down_sgs != kept.down_sgs)) return null;
     var pc: [max_groups]rg_kernels.RateClass = undefined;
     var dc: [max_groups]rg_kernels.RateClass = undefined;
     const pair = classesOf(rb, false, &pc);
@@ -2094,7 +2107,8 @@ pub fn moeDecodeClampedPreSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *c
     const hidden_u: usize = @intCast(rb.hidden);
     if (n != @as(usize, @intCast(rows * topk)) or n > max_slots or bad.len > n or mlx.mlx_array_size(kept.down) != n * hidden_u or mlx.mlx_array_size(kept.shared) != @as(usize, @intCast(rows)) * hidden_u) return null;
     const dp = policy.decodePolicy(.none, geo, rows, @intCast(n), device.current(), false, ov);
-    if (!dp.eligible or !dp.prepared) return null;
+    if (!dp.eligible or !dp.prepared or (dp.group > 2 and (dp.pair_sgs > 4 or dp.down_sgs > 4))) return null;
+    if (kept.pair_nsplit != 0 and (dp.pair_nsplit != kept.pair_nsplit or dp.pair_sgs != kept.pair_sgs or dp.down_sgs != kept.down_sgs)) return null;
     var pc: [max_groups]rg_kernels.RateClass = undefined;
     var dc: [max_groups]rg_kernels.RateClass = undefined;
     const pair = classesOf(rb, false, &pc);
@@ -2593,8 +2607,11 @@ pub fn moeDecodeClampedWith(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragg
         break :blk try downPreparedMixed(s, middle, rb, slots, downs, group, dp.down_sgs);
     } else try downMixed(s, inner, rb, slots, downs, limit, pair_nsplit);
     defer _ = mlx.mlx_array_free(down);
-    if (opts.keep) |k| if (opts.keep_shared_f32) |sh_f32| if (prepared and gate == null and shared != null) {
+    if (opts.keep) |k| if (opts.keep_shared_f32) |sh_f32| if (prepared and gate == null and shared != null and !(dp.group > 2 and (dp.pair_sgs > 4 or dp.down_sgs > 4))) {
         k.holdPreShared(down, sh_f32);
+        k.pair_nsplit = @intCast(dp.pair_nsplit);
+        k.pair_sgs = @intCast(dp.pair_sgs);
+        k.down_sgs = @intCast(dp.down_sgs);
         k.routed_nax_off = opts.routed_nax_off;
     };
     if (opts.expand) |e| {
