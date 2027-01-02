@@ -4901,7 +4901,7 @@ test "expert stream prefetch: 8-worker Prefetcher respects BOUNCE_BYTES, yields 
 
     const wide_shape = prefetch_mod.Prefetcher.poolShape(.{ .workers = 8, .bounce_cap = 16 * 1024 * 1024, .coalesce_max = 16 * 1024 * 1024 }, 15 * 1024 * 1024);
     try t.expectEqual(@as(usize, 4), wide_shape.workers);
-    try t.expectEqual(@as(usize, 16 * 1024 * 1024), wide_shape.bounce_cap);
+    try t.expectEqual(@as(usize, 15 * 1024 * 1024 + io_mod.pageSize()), wide_shape.bounce_cap);
     try t.expect(wide_shape.workers * wide_shape.bounce_cap <= prefetch_mod.SERVE_FILL_WORKERS * prefetch_mod.PREFETCH_BOUNCE_CAP);
     try t.expect(8 * 16 * 1024 * 1024 + wide_shape.workers * wide_shape.bounce_cap <= plan_mod.BOUNCE_BYTES);
 
